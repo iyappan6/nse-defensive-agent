@@ -20,6 +20,7 @@ from analysis import analyze_stock
 from notifications import (
     send_telegram_alert,
     build_stock_report,
+    corporate_actions,
 )
 
 from storage import (
@@ -88,8 +89,8 @@ def scan_watchlist(now, memory):
             info = snapshot.get("info", {})
 
             if ticker_obj is not None:
-                from notifications import corporate_actions_report
-                from notifications import corporate_actions
+                
+                
 
                 events = corporate_actions(
                     ticker_obj,
