@@ -1,5 +1,6 @@
 import os
 import math
+import time
 import urllib.parse
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -216,7 +217,7 @@ def get_corporate_actions(stock: yf.Ticker, info: dict, rss_entries: list) -> li
 
 
 def analyze_stock(ticker: str) -> dict | None:
-    """Evaluates NSE stock fundamentals, Graham MoS, news impact, and corporate actions."""
+    """Evaluates NSE stock fundamentals, Graham MoS, RSI/200-DMA entry signals, news impact, and corporate actions."""
     try:
         stock = yf.Ticker(ticker)
         info = stock.info
@@ -257,6 +258,32 @@ def analyze_stock(ticker: str) -> dict | None:
         roe_pass = (roe_pct is not None and roe_pct >= 12.0)
         debt_pass = True if is_financial else (de_clean is None or de_clean <= 1.0)
 
+        # Technical Entry Signals: 14-day RSI & 200-day Simple Moving Average
+        rsi = None
+        sma200 = None
+        tech_signal = "⚪ N/A"
+        try:
+            hist = stock.history(period="1y")
+            if not hist.empty:
+                closes = hist["Close"]
+                rsi = compute_rsi(closes, period=14)
+                if len(closes) >= 200:
+                    sma200 = round(float(closes.tail(200).mean()), 2)
+
+                above_200 = (sma200 is not None and price >= sma200)
+                if rsi is not None and rsi <= 35:
+                    tech_signal = "🟢 OVERSOLD ENTRY"
+                elif rsi is not None and rsi >= 70:
+                    tech_signal = "⚠️ OVERBOUGHT (WAIT)"
+                elif above_200 and rsi is not None and rsi <= 50:
+                    tech_signal = "📈 UPTREND PULLBACK"
+                elif above_200:
+                    tech_signal = "✅ ABOVE 200-DMA"
+                elif sma200 is not None:
+                    tech_signal = "📉 BELOW 200-DMA"
+        except Exception:
+            pass
+
         rss_entries = fetch_rss_entries(name, ticker)
         news_impact, news_headlines = analyze_news_impact(rss_entries)
         corp_actions = get_corporate_actions(stock, info, rss_entries)
@@ -273,6 +300,9 @@ def analyze_stock(ticker: str) -> dict | None:
             "div_yield": round(div_yield, 2),
             "basis": valuation_basis,
             "quality_pass": roe_pass and debt_pass,
+            "rsi": rsi if rsi is not None else "N/A",
+            "sma200": f"₹{sma200}" if sma200 is not None else "N/A",
+            "tech_signal": tech_signal,
             "news_impact": news_impact,
             "headlines": news_headlines,
             "corp_actions": corp_actions,
@@ -283,13 +313,14 @@ def analyze_stock(ticker: str) -> dict | None:
 
 
 def format_stock_block(item: dict) -> str:
-    """Formats a single equity card using sector-appropriate metrics."""
+    """Formats a single equity card using sector-appropriate metrics and technical entry signals."""
     status_icon = "🟢" if (item["mos"] > 0 and item["quality_pass"]) else "🟡" if item["mos"] > -15 else "🔴"
     metric_str = f"P/B: {item['pb']}x" if item["is_financial"] else f"D/E: {item['de']}"
 
     block = [
         f"{status_icon} <b>{item['ticker']}</b> — ₹{item['price']} (Ceiling: ₹{item['ceiling']} | {item['basis']})",
         f"   MoS: <b>{item['mos']}%</b> | ROE: {item['roe']}% | {metric_str} | Div: {item['div_yield']}%",
+        f"   Tech: <b>{item['tech_signal']}</b> (RSI: {item['rsi']} | 200-DMA: {item['sma200']})",
         f"   News Impact: <b>{item['news_impact']}</b>",
     ]
     for action in item["corp_actions"]:
@@ -301,7 +332,7 @@ def format_stock_block(item: dict) -> str:
 
 
 def send_telegram_message(text: str) -> None:
-    """Sends formatted alert message to Telegram, splitting automatically if > 4000 chars."""
+    """Sends formatted alert message to Telegram, splitting safely under the 4096-char limit."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("Telegram credentials missing. Printing output locally:\n")
         print(text)
@@ -313,22 +344,25 @@ def send_telegram_message(text: str) -> None:
 
     for block in text.split("\n\n"):
         if len(current_chunk) + len(block) + 2 > 4000:
-            chunks.append(current_chunk.strip())
+            if current_chunk.strip():
+                chunks.append(current_chunk.strip())
             current_chunk = block + "\n\n"
         else:
             current_chunk += block + "\n\n"
     if current_chunk.strip():
         chunks.append(current_chunk.strip())
 
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks):
         payload = {
             "chat_id": TELEGRAM_CHAT_ID,
-            "text": chunk,
+            "text": chunk[:4090],
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
         response = requests.post(url, json=payload, timeout=15)
         response.raise_for_status()
+        if idx < len(chunks) - 1:
+            time.sleep(0.5)
 
 
 def main():
@@ -338,6 +372,8 @@ def main():
         data = analyze_stock(ticker)
         if data:
             results.append(data)
+        # Gentle pacing to avoid Yahoo Finance 429 rate limits in GitHub Actions
+        time.sleep(0.3)
 
     green_stocks = [r for r in results if r["mos"] > 0 and r["quality_pass"]]
     corp_action_stocks = [r for r in results if r["corp_actions"]]
@@ -351,7 +387,9 @@ def main():
 
     financials = sorted([r for r in results if r["is_financial"]], key=lambda x: x["mos"], reverse=True)
     non_financials = sorted([r for r in results if not r["is_financial"]], key=lambda x: x["mos"], reverse=True)
+    total_parts = 2 if non_financials else 1
 
+    # --- MESSAGE 1: Header + Macro Pulse + Banks, NBFCs & InvITs ---
     trigger_summary = (
         f"🔔 <b>Triggers:</b> {len(green_stocks)} Buy-Zone (🟢) | "
         f"{len(corp_action_stocks)} Corp Action(s)"
@@ -363,23 +401,32 @@ def main():
         get_macro_snapshot("GOLDBEES.NS", "Gold BeES ETF", prefix="₹"),
     ])
 
-    lines = [
-        f"<b>📊 NSE Multi-Asset &amp; MoS Scan ({len(results)}/{len(watchlist)})</b>",
+    msg1_lines = [
+        f"<b>📊 NSE Multi-Asset &amp; MoS Scan ({len(results)}/{len(watchlist)}) — Part 1/{total_parts}</b>",
         trigger_summary + "\n",
         macro_section + "\n",
     ]
 
     if financials:
-        lines.append(f"<b>2️⃣ 🏦 BANKS, NBFCs &amp; INVITs ({len(financials)})</b>\n")
+        msg1_lines.append(f"<b>2️⃣ 🏦 BANKS, NBFCs &amp; INVITs ({len(financials)})</b>\n")
         for item in financials:
-            lines.append(format_stock_block(item))
+            msg1_lines.append(format_stock_block(item))
+    else:
+        msg1_lines.append("<b>2️⃣ 🏦 BANKS, NBFCs &amp; INVITs (0)</b>\n<i>No financial stocks in watchlist.</i>\n")
 
+    send_telegram_message("\n".join(msg1_lines))
+
+    # --- MESSAGE 2: Non-Financial Operating Stocks ---
     if non_financials:
-        lines.append(f"<b>3️⃣ 🏭 NON-FINANCIAL STOCKS ({len(non_financials)})</b>\n")
+        time.sleep(0.5)
+        msg2_lines = [
+            f"<b>📊 NSE Multi-Asset &amp; MoS Scan — Part 2/{total_parts}</b>\n",
+            f"<b>3️⃣ 🏭 NON-FINANCIAL STOCKS ({len(non_financials)})</b>\n",
+        ]
         for item in non_financials:
-            lines.append(format_stock_block(item))
+            msg2_lines.append(format_stock_block(item))
 
-    send_telegram_message("\n".join(lines))
+        send_telegram_message("\n".join(msg2_lines))
 
 
 if __name__ == "__main__":
