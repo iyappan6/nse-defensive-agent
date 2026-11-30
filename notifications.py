@@ -465,3 +465,68 @@ def build_stock_report(
     report = "\n".join(lines)
 
     return report, buys, bearish, technical, market
+
+
+
+def corporate_actions(ticker_obj, now, info=None):
+    from datetime import timezone
+
+    info = info or {}
+    actions = []
+
+    timestamp = info.get("exDividendDate")
+
+    if timestamp:
+        try:
+            from config import IST
+
+            ex_date = datetime.fromtimestamp(
+                timestamp,
+                tz=timezone.utc,
+            ).astimezone(IST).date()
+
+            days = (ex_date - now.date()).days
+
+            if -7 <= days <= 14:
+                amount = info.get("dividendRate")
+                amount_text = (
+                    f"₹{float(amount):.2f}/share"
+                    if amount is not None
+                    else "Amount unavailable"
+                )
+
+                label = (
+                    "Upcoming ex-dividend"
+                    if days > 0
+                    else "Ex-dividend TODAY"
+                    if days == 0
+                    else "Recent ex-dividend"
+                )
+
+                actions.append(
+                    f"{label}: {ex_date:%d %b} "
+                    f"({amount_text})"
+                )
+
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    try:
+        splits = ticker_obj.splits
+
+        if splits is not None and not splits.empty:
+            split_date = splits.index[-1].date()
+            days = (split_date - now.date()).days
+
+            if 0 <= days <= 30:
+                actions.append(
+                    f"Recent split: "
+                    f"{float(splits.iloc[-1]):g}x "
+                    f"({split_date:%d %b})"
+                )
+
+    except Exception as exc:
+        logger.warning("Split data unavailable: %s", exc)
+
+    return actions
+
