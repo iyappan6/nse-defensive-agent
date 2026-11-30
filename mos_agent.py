@@ -4,6 +4,8 @@ import json
 import pytz
 import requests
 import yfinance as yf
+import xml.etree.ElementTree as ET
+from urllib.parse import quote
 from datetime import datetime, timezone
 
 # Credentials & Trigger Context from GitHub Actions Secrets
@@ -67,6 +69,24 @@ NSE_TICKERS = {
     "LT.NS": "Core",
 }
 
+# Financial News Sentiment Lexicon (Weighted for Indian Equities)
+BEARISH_KEYWORDS = {
+    "downgrade": -2, "sell rating": -2, "plunge": -2, "slump": -2, "crash": -2,
+    "fraud": -3, "scam": -3, "probe": -2, "rbi ban": -3, "penalty": -2,
+    "fine": -1, "loss": -2, "net loss": -3, "default": -3, "npa": -2,
+    "bad loan": -2, "miss": -2, "misses": -2, "weak": -1, "fall": -1,
+    "falls": -1, "drop": -1, "drops": -1, "decline": -1, "cut": -1,
+    "cuts": -1, "margin pressure": -2, "headwind": -1, "tariff": -2,
+    "layoff": -1, "resigns": -2, "recall": -2, "warning": -2, "bearish": -2
+}
+
+BULLISH_KEYWORDS = {
+    "upgrade": 2, "buy rating": 2, "surge": 2, "rally": 1, "jump": 2,
+    "profit jump": 2, "record": 2, "order win": 2, "wins order": 2,
+    "expansion": 1, "beat": 2, "beats": 2, "strong": 1, "growth": 1,
+    "approval": 2, "usfda nod": 2, "dividend": 1, "bonus": 2, "bullish": 2
+}
+
 # Benjamin Graham Defensive Investor Thresholds
 MIN_MOS = 0.25               # 25% Margin of Safety below Graham Number
 IDEAL_MOS = 0.35             # 35% deep-value accumulation floor
@@ -90,10 +110,11 @@ def load_memory():
             with open(STATE_FILE, "r") as f:
                 data = json.load(f)
                 if data.get("date") == today_str:
+                    data.setdefault("bearish_alerted", [])
                     return data
         except (json.JSONDecodeError, OSError):
             pass
-    return {"date": today_str, "alerted": [], "daily_summary_sent": False}
+    return {"date": today_str, "alerted": [], "bearish_alerted": [], "daily_summary_sent": False}
 
 
 def save_memory(memory):
@@ -121,6 +142,114 @@ def send_telegram_alert(message):
         print("Network error while contacting Telegram API.")
 
 
+def fetch_headlines(ticker_obj, clean_ticker, company_name):
+    """
+    Fetches up to 5 latest headlines from yfinance, with Google News India RSS fallback.
+    """
+    headlines = []
+    try:
+        raw_news = ticker_obj.news or []
+        for item in raw_news[:5]:
+            title = item.get("title") or (item.get("content") or {}).get("title")
+            if title:
+                headlines.append(title.strip())
+    except Exception:
+        pass
+
+    # Fallback / supplement via Google News RSS if fewer than 3 headlines returned
+    if len(headlines) < 3:
+        query = quote(f"{company_name or clean_ticker} NSE stock news")
+        rss_url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
+        try:
+            resp = requests.get(rss_url, timeout=8)
+            if resp.status_code == 200:
+                root = ET.fromstring(resp.text)
+                for item in root.findall(".//item")[:5]:
+                    title_el = item.find("title")
+                    if title_el is not None and title_el.text:
+                        clean_title = title_el.text.rsplit(" - ", 1)[0].strip()
+                        if clean_title not in headlines:
+                            headlines.append(clean_title)
+                    if len(headlines) >= 5:
+                        break
+        except Exception:
+            pass
+
+    return headlines[:5]
+
+
+def analyze_news_and_downside_risk(ticker_obj, info, clean_ticker, cmp):
+    """
+    Scores news sentiment and combines it with 5-day price momentum & 20-DMA
+    to warn if a stock is likely to move downward.
+    """
+    company_name = info.get("shortName") or clean_ticker
+    headlines = fetch_headlines(ticker_obj, clean_ticker, company_name)
+
+    score = 0
+    neg_triggers = []
+    pos_triggers = []
+    top_bearish_headline = ""
+
+    for h in headlines:
+        h_lower = h.lower()
+        h_score = 0
+        for kw, weight in BEARISH_KEYWORDS.items():
+            if kw in h_lower:
+                h_score += weight
+                if kw not in neg_triggers:
+                    neg_triggers.append(kw)
+        for kw, weight in BULLISH_KEYWORDS.items():
+            if kw in h_lower:
+                h_score += weight
+                if kw not in pos_triggers:
+                    pos_triggers.append(kw)
+        score += h_score
+        if h_score < 0 and not top_bearish_headline:
+            top_bearish_headline = h[:85] + ("..." if len(h) > 85 else "")
+
+    # Check short-term price momentum (5-day change & 20-day moving average)
+    pct_5d = 0.0
+    below_20dma = False
+    try:
+        hist = ticker_obj.history(period="1mo")
+        if len(hist) >= 5:
+            close_5d_ago = float(hist["Close"].iloc[-5])
+            pct_5d = ((cmp - close_5d_ago) / close_5d_ago) * 100
+        if len(hist) >= 20:
+            sma_20 = float(hist["Close"].tail(20).mean())
+            below_20dma = cmp < sma_20
+    except Exception:
+        pass
+
+    # Determine downside outlook
+    going_down = False
+    outlook_label = "Neutral"
+    reason_summary = ""
+
+    if score <= -2 or (score < 0 and pct_5d <= -2.0 and below_20dma):
+        going_down = True
+        outlook_label = "DOWN RISK"
+        kw_str = ", ".join(neg_triggers[:3]) if neg_triggers else "negative news"
+        reason_summary = f"Bearish news ({kw_str}) | 5D: {pct_5d:+.1f}%"
+    elif score >= 2 and pct_5d > 0:
+        outlook_label = "Bullish"
+        kw_str = ", ".join(pos_triggers[:2])
+        reason_summary = f"Positive news ({kw_str}) | 5D: {pct_5d:+.1f}%"
+    else:
+        reason_summary = f"Sentiment {score:+d} | 5D: {pct_5d:+.1f}%"
+
+    return {
+        "going_down": going_down,
+        "score": score,
+        "outlook": outlook_label,
+        "pct_5d": pct_5d,
+        "below_20dma": below_20dma,
+        "headline": top_bearish_headline or (headlines[0][:85] if headlines else "No major headlines"),
+        "reason_summary": reason_summary
+    }
+
+
 def get_corporate_action_highlights(ticker_obj, info, now_ist):
     """
     Detects upcoming/recent dividends (-7 to +14 days) and recent/upcoming
@@ -129,7 +258,6 @@ def get_corporate_action_highlights(ticker_obj, info, now_ist):
     highlights = []
     today_date = now_ist.date()
 
-    # 1. Check Ex-Dividend Date & Per-Share Payout
     ex_div_ts = info.get("exDividendDate")
     last_div = info.get("lastDividendValue") or info.get("dividendRate")
     if ex_div_ts:
@@ -147,7 +275,6 @@ def get_corporate_action_highlights(ticker_obj, info, now_ist):
         except Exception:
             pass
 
-    # 2. Check Bonus Issues & Stock Splits via ticker.splits
     try:
         splits = ticker_obj.splits
         if splits is not None and not splits.empty:
@@ -155,7 +282,6 @@ def get_corporate_action_highlights(ticker_obj, info, now_ist):
             ratio = float(splits.iloc[-1])
             days_since = (today_date - last_split_date).days
             if -30 <= days_since <= 30 and ratio > 1.0:
-                # Format multiplier (e.g., 2.0 -> 1:1 Bonus/Split, 5.0 -> 5:1 Split)
                 if ratio.is_integer():
                     mult = int(ratio)
                     ratio_str = "1:1 Bonus/Split" if mult == 2 else f"{mult - 1}:1 Bonus / {mult}:1 Split"
@@ -170,11 +296,6 @@ def get_corporate_action_highlights(ticker_obj, info, now_ist):
 
 
 def check_defensive_criteria(info):
-    """
-    Evaluates quality & valuation discipline with sector-aware rules:
-    - Banks / Financial Services: ROE >= 13%, P/B <= 2.2x, active dividend
-    - All Other Sectors: ROE >= 15%, D/E <= 0.50x, Current Ratio >= 1.5x, P/E * P/B <= 22.5
-    """
     sector = (info.get("sector") or "").lower()
     is_financial = "financial" in sector
 
@@ -191,7 +312,6 @@ def check_defensive_criteria(info):
 
     graham_product = pe * pb
 
-    # --- Branch 1: Banking & Financial Services ---
     if is_financial:
         if roe is None or roe < MIN_BANK_ROE:
             roe_disp = f"{roe * 100:.1f}%" if roe is not None else "N/A"
@@ -211,7 +331,6 @@ def check_defensive_criteria(info):
             "is_financial": True
         }
 
-    # --- Branch 2: Non-Financial Sectors (IT / Pharma / Auto-EV / FMCG / Infra) ---
     if roe is None or roe < MIN_ROE:
         roe_disp = f"{roe * 100:.1f}%" if roe is not None else "N/A"
         return False, {"reason": f"Low ROE ({roe_disp})"}
@@ -271,11 +390,13 @@ def run_scan():
     memory = load_memory()
     send_full_summary = is_daily_briefing_run(memory)
 
-    print(f"[{now_str}] Scanning {len(NSE_TICKERS)} instruments (10:30 AM Summary Mode: {send_full_summary})...")
+    print(f"[{now_str}] Scanning {len(NSE_TICKERS)} instruments + News Sentiment (10:30 AM Summary: {send_full_summary})...")
 
     all_evaluated = []
     new_buys = []
+    new_downside_alerts = []
     corp_actions_feed = []
+    downside_stocks = []
 
     for symbol, theme in NSE_TICKERS.items():
         clean_ticker = symbol.replace(".NS", "")
@@ -286,13 +407,31 @@ def run_scan():
             if not cmp:
                 continue
 
-            # Capture any upcoming/recent Dividend or Bonus/Split highlights
+            # 1. News Sentiment & Downside Risk Analysis
+            news_eval = analyze_news_and_downside_risk(ticker_obj, info, clean_ticker, cmp)
+            if news_eval["going_down"]:
+                downside_stocks.append({
+                    "ticker": clean_ticker,
+                    "theme": theme,
+                    "cmp": cmp,
+                    "news": news_eval
+                })
+                if clean_ticker not in memory["bearish_alerted"]:
+                    new_downside_alerts.append({
+                        "ticker": clean_ticker,
+                        "theme": theme,
+                        "cmp": cmp,
+                        "news": news_eval
+                    })
+                    memory["bearish_alerted"].append(clean_ticker)
+
+            # 2. Dividend & Bonus / Split Highlights
             actions = get_corporate_action_highlights(ticker_obj, info, now)
             if actions:
                 for act in actions:
                     corp_actions_feed.append(f"• *{clean_ticker}* `[{theme}]` — {act}")
 
-            # Handle ETFs and Infrastructure Investment Trusts (e.g., GOLDBEES, PGINVIT)
+            # 3. Handle ETFs and InvITs (e.g., GOLDBEES, PGINVIT)
             if info.get("quoteType") == "ETF" or theme == "InvIT":
                 high_52w = info.get("fiftyTwoWeekHigh") or cmp
                 disc_from_high = (1 - (cmp / high_52w)) * 100
@@ -310,6 +449,7 @@ def run_scan():
                     "is_special": True,
                     "special_note": label_note,
                     "actions": actions,
+                    "news": news_eval,
                     "details": {"reason": "ETF / InvIT"}
                 })
                 continue
@@ -334,6 +474,7 @@ def run_scan():
                 "passed": passed_defensive,
                 "is_special": False,
                 "actions": actions,
+                "news": news_eval,
                 "details": details
             }
             all_evaluated.append(item)
@@ -347,7 +488,7 @@ def run_scan():
 
     all_evaluated.sort(key=lambda x: x["mos"], reverse=True)
 
-    # 1. 10:30 AM IST Tiered Defensive Investor Briefing
+    # 1. 10:30 AM IST Tiered Defensive Investor Briefing (With News & Downside Radar)
     if send_full_summary and all_evaluated:
         buys = [s for s in all_evaluated if not s["is_special"] and s["cmp"] <= s["buy_high"] and s["passed"]]
         traps = [s for s in all_evaluated if not s["is_special"] and s["cmp"] <= s["buy_high"] and not s["passed"]]
@@ -359,10 +500,19 @@ def run_scan():
 
         lines = [
             f"🛡️ *NSE DEFENSIVE BRIEFING — {now.strftime('%d %b %Y (%I:%M %p)')}*\n",
-            f"📊 *Snapshot:* `{len(buys)} Buy` • `{len(watches)} Watch` • `{len(traps)} Traps` • `{len(passes)} Pass`\n"
+            f"📊 *Snapshot:* `{len(buys)} Buy` • `{len(watches)} Watch` • `{len(downside_stocks)} Down Risk` • `{len(traps)} Traps`\n"
         ]
 
-        # Highlighted Dividend & Bonus / Split Radar
+        if downside_stocks:
+            lines.append("━━━━━━━━━━━━━━━\n📉 *NEWS & DOWNSIDE RISK ALERT (Likely to Dip)*\n━━━━━━━━━━━━━━━")
+            for ds in downside_stocks[:6]:
+                nw = ds["news"]
+                lines.append(
+                    f"• *{ds['ticker']}* `[{ds['theme']}]` `₹{ds['cmp']:,.2f}` — ⚠️ *{nw['reason_summary']}*\n"
+                    f"  _\"{nw['headline']}\"_"
+                )
+            lines.append("")
+
         if corp_actions_feed:
             lines.append("━━━━━━━━━━━━━━━\n🎁 *DIVIDEND & BONUS / SPLIT HIGHLIGHTS*\n━━━━━━━━━━━━━━━")
             lines.extend(corp_actions_feed)
@@ -372,23 +522,25 @@ def run_scan():
             lines.append("━━━━━━━━━━━━━━━\n🟢 *BUY ZONE (≥25% MoS + Quality)*\n━━━━━━━━━━━━━━━")
             for idx, s in enumerate(buys, 1):
                 q_line = format_quality_line(s["details"])
-                action_badge = f" • 🎁 _{', '.join(s['actions'])}_" if s["actions"] else ""
+                nw = s["news"]
+                news_tag = f"⚠️ *DOWN RISK* ({nw['reason_summary']})" if nw["going_down"] else f"📰 {nw['reason_summary']}"
                 lines.append(
-                    f"*{idx}. {s['ticker']}* `[{s['theme']}]` `₹{s['cmp']:,.2f}`{action_badge}\n"
+                    f"*{idx}. {s['ticker']}* `[{s['theme']}]` `₹{s['cmp']:,.2f}`\n"
                     f"• *MoS:* `{s['mos']:.1f}%` _(Ceiling: ₹{s['graham_val']:,.0f})_\n"
                     f"• *Buy Range:* `₹{s['buy_low']:,.0f} – ₹{s['buy_high']:,.0f}`\n"
                     f"• *Quality:* {q_line}\n"
+                    f"• *News Outlook:* {news_tag}\n"
                 )
 
         if watches:
             lines.append("━━━━━━━━━━━━━━━\n🟡 *QUALITY WATCHLIST & INCOME TRUSTS*\n━━━━━━━━━━━━━━━")
             for s in watches:
-                action_badge = f" 🎁" if s["actions"] else ""
+                warn_icon = " 📉" if s["news"]["going_down"] else ""
                 if s["is_special"]:
-                    lines.append(f"• *{s['ticker']}* `[{s['theme']}]`{action_badge} `₹{s['cmp']:,.2f}` → {s['special_note']}")
+                    lines.append(f"• *{s['ticker']}* `[{s['theme']}]`{warn_icon} `₹{s['cmp']:,.2f}` → {s['special_note']}")
                 else:
                     lines.append(
-                        f"• *{s['ticker']}* `[{s['theme']}]`{action_badge} `₹{s['cmp']:,.0f}` → MoS `{s['mos']:.1f}%` | Target `≤ ₹{s['buy_high']:,.0f}`"
+                        f"• *{s['ticker']}* `[{s['theme']}]`{warn_icon} `₹{s['cmp']:,.0f}` → MoS `{s['mos']:.1f}%` | Target `≤ ₹{s['buy_high']:,.0f}`"
                     )
             lines.append("")
 
@@ -401,36 +553,47 @@ def run_scan():
             lines.append("")
 
         if passes:
-            pass_names = ", ".join(f"{s['ticker']} [{s['theme']}]" for s in passes[:8])
-            extra = f" +{len(passes) - 8} more" if len(passes) > 8 else ""
+            pass_names = ", ".join(f"{s['ticker']}" for s in passes[:10])
+            extra = f" +{len(passes) - 10} more" if len(passes) > 10 else ""
             lines.append(f"🔴 *{len(passes)} Overvalued / Above Ceiling:*\n`{pass_names}{extra}`")
 
         send_telegram_alert("\n".join(lines))
         memory["daily_summary_sent"] = True
-        print("10:30 AM Tiered Defensive Briefing sent!")
+        print("10:30 AM Tiered Defensive Briefing with News Sentiment sent!")
 
-    # 2. Intraday Alert for New Defensive Buy Zone Triggers
-    elif new_buys:
+    # 2. Intraday Alerts (New Buy Triggers or Fresh Bearish News)
+    elif new_buys or new_downside_alerts:
         lines = [
-            f"🛡️ *New Defensive Buy Alert (≥25% MoS)*",
+            f"🛡️ *Intraday NSE Alert & News Radar*",
             f"🕒 _{now_str}_\n"
         ]
-        for s in new_buys:
-            d = s["details"]
-            q_line = format_quality_line(d)
-            de_txt = "Bank/NBFC" if d["is_financial"] else f"D/E `{d['de_ratio']:.2f}x`"
-            action_line = f"\n   • 🎁 Corporate Action: *{', '.join(s['actions'])}*" if s["actions"] else ""
-            lines.append(
-                f"🟢 *{s['ticker']}* `[{s['theme']}]`\n"
-                f"   • CMP: *₹{s['cmp']:,.2f}* | Graham Ceiling: ₹{s['graham_val']:,.2f}\n"
-                f"   • Margin of Safety: *{s['mos']:.1f}%*\n"
-                f"   • Metrics: {q_line} | {de_txt}\n"
-                f"   • Target Buy Range: `₹{s['buy_low']:,.2f} - ₹{s['buy_high']:,.2f}`{action_line}"
-            )
+        if new_buys:
+            lines.append("🟢 *NEW DEFENSIVE BUY TRIGGERS:*")
+            for s in new_buys:
+                d = s["details"]
+                nw = s["news"]
+                q_line = format_quality_line(d)
+                news_warn = f"⚠️ *DOWN RISK:* {nw['reason_summary']}" if nw["going_down"] else f"📰 {nw['reason_summary']}"
+                lines.append(
+                    f"• *{s['ticker']}* `[{s['theme']}]` — CMP *₹{s['cmp']:,.2f}* | MoS *{s['mos']:.1f}%*\n"
+                    f"  {q_line} | Range: `₹{s['buy_low']:,.0f}–₹{s['buy_high']:,.0f}`\n"
+                    f"  {news_warn}"
+                )
+            lines.append("")
+
+        if new_downside_alerts:
+            lines.append("📉 *BEARISH NEWS / DOWNSIDE RISK WARNINGS:*")
+            for ds in new_downside_alerts:
+                nw = ds["news"]
+                lines.append(
+                    f"• *{ds['ticker']}* `[{ds['theme']}]` `₹{ds['cmp']:,.2f}` — ⚠️ *{nw['reason_summary']}*\n"
+                    f"  _\"{nw['headline']}\"_"
+                )
+
         send_telegram_alert("\n".join(lines))
-        print("Defensive Buy Zone alert sent!")
+        print("Intraday Buy/Downside alert sent!")
     else:
-        print("Scan complete. No new Defensive Investor buy triggers.")
+        print("Scan complete. No new buy or bearish news triggers.")
 
     save_memory(memory)
 
