@@ -65,16 +65,22 @@ def load_watchlist(filename: str = "watchlist.txt") -> list[str]:
 
 
 def compute_rsi(closes, period: int = 14) -> float | None:
-    """Computes 14-day Relative Strength Index from closing prices."""
-    if closes is None or len(closes) < period + 1:
+    """Computes 14-day Relative Strength Index from NaN-cleaned closing prices."""
+    if closes is None:
         return None
-    delta = closes.diff().dropna()
+    clean_closes = closes.dropna()
+    if len(clean_closes) < period + 1:
+        return None
+    delta = clean_closes.diff().dropna()
     gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    last_gain = float(gain.iloc[-1])
     last_loss = float(loss.iloc[-1])
+    if math.isnan(last_gain) or math.isnan(last_loss):
+        return None
     if last_loss == 0:
         return 100.0
-    rs = float(gain.iloc[-1]) / last_loss
+    rs = last_gain / last_loss
     return round(100 - (100 / (1 + rs)), 1)
 
 
@@ -85,16 +91,23 @@ def get_macro_snapshot(
     inr_conv_multiplier: float | None = None,
     inr_unit: str = "",
 ) -> tuple[str, bool]:
-    """Fetches price, 20/50-DMA trend, RSI, target rates, and optional INR futures equivalent."""
+    """Fetches NaN-cleaned price, 20/50-DMA trend, RSI, target rates, and optional INR futures equivalent."""
     safe_label = html.escape(label)
     try:
         hist = yf.Ticker(ticker).history(period="1y")
-        if hist.empty or len(hist) < 50:
+        if hist.empty or "Close" not in hist:
             return f"• <b>{safe_label}:</b> Data unavailable", False
 
-        closes = hist["Close"]
+        # Drop trailing/intraday NaN rows (common on NSE ETFs like GOLDBEES.NS and SILVERBEES.NS)
+        closes = hist["Close"].dropna()
+        if len(closes) < 50:
+            return f"• <b>{safe_label}:</b> Insufficient clean history", False
+
         curr = float(closes.iloc[-1])
         prev = float(closes.iloc[-2])
+        if math.isnan(curr) or math.isnan(prev) or prev == 0:
+            return f"• <b>{safe_label}:</b> Invalid price data", False
+
         chg_pct = ((curr - prev) / prev) * 100
         sma20 = float(closes.tail(20).mean())
         sma50 = float(closes.tail(50).mean())
@@ -123,7 +136,7 @@ def get_macro_snapshot(
             outlook = "⚖️ SIDEWAYS / CONSOLIDATING"
 
         inr_eq_str = ""
-        if inr_conv_multiplier:
+        if inr_conv_multiplier and not math.isnan(inr_conv_multiplier):
             inr_val = curr * inr_conv_multiplier
             inr_eq_str = f" (~₹{inr_val:,.0f}{html.escape(inr_unit)})"
 
@@ -262,22 +275,25 @@ def analyze_stock(ticker: str) -> dict | None:
         name = info.get("shortName", ticker)
         div_yield = (info.get("dividendYield") or 0) * 100
 
-        if not price or not bvps or bvps <= 0:
+        if not price or not bvps or bvps <= 0 or math.isnan(float(price)) or math.isnan(float(bvps)):
             return None
+
+        price = float(price)
+        bvps = float(bvps)
 
         is_invit = "INVIT" in ticker.upper()
         is_bank = (not is_invit) and ("Financial" in sector or "Bank" in industry)
         is_financial = is_invit or is_bank
 
-        roe_pct = (roe * 100) if roe is not None else None
-        de_clean = (de_ratio / 100) if de_ratio is not None else None
+        roe_pct = (roe * 100) if (roe is not None and not math.isnan(float(roe))) else None
+        de_clean = (de_ratio / 100) if (de_ratio is not None and not math.isnan(float(de_ratio))) else None
         pb_ratio = round(price / bvps, 2)
 
         raw_pe = info.get("trailingPE")
-        if raw_pe and raw_pe > 0:
+        if raw_pe and not math.isnan(float(raw_pe)) and float(raw_pe) > 0:
             pe_val = round(float(raw_pe), 1)
-        elif eps and eps > 0:
-            pe_val = round(price / eps, 1)
+        elif eps and not math.isnan(float(eps)) and float(eps) > 0:
+            pe_val = round(price / float(eps), 1)
         else:
             pe_val = None
 
@@ -310,9 +326,10 @@ def analyze_stock(ticker: str) -> dict | None:
             if div_yield <= 0:
                 fail_reasons.append("No Dividend")
         else:
-            if not eps or eps <= 0:
+            if not eps or math.isnan(float(eps)) or float(eps) <= 0:
                 return None
 
+            eps = float(eps)
             is_asset_light = (
                 roe_pct is not None
                 and roe_pct >= 25.0
@@ -341,8 +358,8 @@ def analyze_stock(ticker: str) -> dict | None:
                 fail_reasons.append(f"ROE {roe_pct:.1f}% < 12%" if roe_pct is not None else "No ROE")
             if de_clean is not None and de_clean > max_de:
                 fail_reasons.append(f"D/E {de_clean:.2f} > {max_de}")
-            if current_ratio is not None and current_ratio < 1.5:
-                fail_reasons.append(f"CR {current_ratio:.2f} < 1.5")
+            if current_ratio is not None and not math.isnan(float(current_ratio)) and float(current_ratio) < 1.5:
+                fail_reasons.append(f"CR {float(current_ratio):.2f} < 1.5")
             if div_yield <= 0:
                 fail_reasons.append("No Dividend")
 
@@ -350,17 +367,20 @@ def analyze_stock(ticker: str) -> dict | None:
         defensive_pass = len(fail_reasons) == 0
         defensive_badge = "🛡️ DEFENSIVE PASS" if defensive_pass else f"⚠️ FAIL ({', '.join(fail_reasons)})"
 
-        # 2. Technical Entry Signals: 14-day RSI & 200-day Simple Moving Average
+        # 2. Technical Entry Signals: NaN-cleaned 14-day RSI & 200-day Simple Moving Average
         rsi = None
         sma200 = None
         tech_signal = "⚪ N/A"
         try:
             hist = stock.history(period="1y")
-            if not hist.empty:
-                closes = hist["Close"]
-                rsi = compute_rsi(closes, period=14)
-                if len(closes) >= 200:
-                    sma200 = round(float(closes.tail(200).mean()), 2)
+            if not hist.empty and "Close" in hist:
+                closes = hist["Close"].dropna()
+                if not closes.empty:
+                    rsi = compute_rsi(closes, period=14)
+                    if len(closes) >= 200:
+                        sma200_val = float(closes.tail(200).mean())
+                        if not math.isnan(sma200_val):
+                            sma200 = round(sma200_val, 2)
 
                 above_200 = (sma200 is not None and price >= sma200)
                 if rsi is not None and rsi <= 35:
@@ -496,12 +516,16 @@ def main():
             results.append(data)
         time.sleep(0.3)
 
-    # Fetch live USD/INR first to compute INR/10g and INR/1kg equivalents for Gold & Silver Futures
+    # Fetch NaN-cleaned live USD/INR first to compute INR/10g and INR/1kg equivalents for Gold & Silver Futures
     usd_inr_rate = 84.40
     try:
         fx_hist = yf.Ticker("INR=X").history(period="5d")
-        if not fx_hist.empty:
-            usd_inr_rate = float(fx_hist["Close"].iloc[-1])
+        if not fx_hist.empty and "Close" in fx_hist:
+            fx_closes = fx_hist["Close"].dropna()
+            if not fx_closes.empty:
+                val = float(fx_closes.iloc[-1])
+                if not math.isnan(val) and val > 0:
+                    usd_inr_rate = val
     except Exception:
         pass
 
