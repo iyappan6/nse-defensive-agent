@@ -31,6 +31,9 @@ CORP_ACTION_KEYWORDS = (
     "sub-division", "interim dividend", "special dividend"
 )
 
+# Working-capital / GML-intensive industries allowed up to 1.5x D/E under defensive screening
+WORKING_CAPITAL_HEAVY_KEYWORDS = ("auto", "vehicle", "jewelry", "jewellery", "luxury")
+
 
 def load_watchlist(filename: str = "watchlist.txt") -> list[str]:
     """Reads NSE tickers exclusively from watchlist.txt, ignoring blank lines and # comments."""
@@ -232,7 +235,7 @@ def get_corporate_actions(stock: yf.Ticker, info: dict, rss_entries: list) -> li
 
 
 def analyze_stock(ticker: str) -> dict | None:
-    """Evaluates NSE stock fundamentals, Graham MoS, RSI/200-DMA entry signals, news impact, and corporate actions."""
+    """Evaluates NSE assets using ROE-scaled bank ceilings, 19x EPS for asset-light compounders, and Graham Number."""
     try:
         stock = yf.Ticker(ticker)
         info = stock.info
@@ -242,6 +245,7 @@ def analyze_stock(ticker: str) -> dict | None:
         bvps = info.get("bookValue")
         roe = info.get("returnOnEquity")
         de_ratio = info.get("debtToEquity")
+        current_ratio = info.get("currentRatio")
         sector = info.get("sector", "")
         industry = info.get("industry", "")
         name = info.get("shortName", ticker)
@@ -250,30 +254,92 @@ def analyze_stock(ticker: str) -> dict | None:
         if not price or not bvps or bvps <= 0:
             return None
 
-        is_financial = (
-            "Financial" in sector
-            or "Bank" in industry
-            or "INVIT" in ticker
-        )
+        is_invit = "INVIT" in ticker.upper()
+        is_bank = (not is_invit) and ("Financial" in sector or "Bank" in industry)
+        is_financial = is_invit or is_bank
 
-        if is_financial:
-            ceiling = 2.2 * bvps
-            valuation_basis = "2.2x BVPS"
-        else:
-            if not eps or eps <= 0:
-                return None
-            ceiling = math.sqrt(22.5 * eps * bvps)
-            valuation_basis = "Graham Number"
-
-        mos_pct = (1 - (price / ceiling)) * 100
         roe_pct = (roe * 100) if roe is not None else None
         de_clean = (de_ratio / 100) if de_ratio is not None else None
         pb_ratio = round(price / bvps, 2)
 
-        roe_pass = (roe_pct is not None and roe_pct >= 12.0)
-        debt_pass = True if is_financial else (de_clean is None or de_clean <= 1.0)
+        raw_pe = info.get("trailingPE")
+        if raw_pe and raw_pe > 0:
+            pe_val = round(float(raw_pe), 1)
+        elif eps and eps > 0:
+            pe_val = round(price / eps, 1)
+        else:
+            pe_val = None
 
-        # Technical Entry Signals: 14-day RSI & 200-day Simple Moving Average
+        # 1. Asset-Class Valuation Ceiling & Required Defensive Margin of Safety
+        fail_reasons = []
+        if is_invit:
+            ceiling = 1.4 * bvps
+            valuation_basis = "1.4x BVPS (InvIT)"
+            req_mos = 15.0
+            if div_yield < 8.0:
+                fail_reasons.append(f"Yield {div_yield:.1f}% < 8%")
+            if roe_pct is not None and roe_pct < 8.0:
+                fail_reasons.append(f"ROE {roe_pct:.1f}% < 8%")
+        elif is_bank:
+            if roe_pct is not None and roe_pct >= 16.0:
+                pb_mult = 2.2
+            elif roe_pct is not None and roe_pct >= 14.0:
+                pb_mult = 1.8
+            elif roe_pct is not None and roe_pct >= 12.0:
+                pb_mult = 1.35
+            else:
+                pb_mult = 1.0
+
+            ceiling = pb_mult * bvps
+            valuation_basis = f"{pb_mult}x BVPS (Bank)"
+            req_mos = 15.0
+
+            if roe_pct is None or roe_pct < 13.0:
+                fail_reasons.append(f"ROE {roe_pct:.1f}% < 13%" if roe_pct is not None else "No ROE")
+            if div_yield <= 0:
+                fail_reasons.append("No Dividend")
+        else:
+            if not eps or eps <= 0:
+                return None
+
+            is_asset_light = (
+                roe_pct is not None
+                and roe_pct >= 25.0
+                and de_clean is not None
+                and de_clean <= 0.20
+            )
+
+            if is_asset_light:
+                ceiling = 19.0 * eps
+                valuation_basis = "19x EPS (Asset-Light)"
+                req_mos = 15.0
+                max_pe = 20.0
+            else:
+                ceiling = math.sqrt(22.5 * eps * bvps)
+                valuation_basis = "Graham Number"
+                req_mos = 25.0
+                max_pe = 15.0
+
+            # Allow up to 1.5x D/E for Gold Jewellery (GML) & Auto working capital; 1.0x for others
+            ind_lower = f"{sector} {industry}".lower()
+            max_de = 1.5 if any(k in ind_lower for k in WORKING_CAPITAL_HEAVY_KEYWORDS) else 1.0
+
+            if pe_val is None or pe_val > max_pe:
+                fail_reasons.append(f"P/E {pe_val}x > {int(max_pe)}" if pe_val is not None else "No P/E")
+            if roe_pct is None or roe_pct < 12.0:
+                fail_reasons.append(f"ROE {roe_pct:.1f}% < 12%" if roe_pct is not None else "No ROE")
+            if de_clean is not None and de_clean > max_de:
+                fail_reasons.append(f"D/E {de_clean:.2f} > {max_de}")
+            if current_ratio is not None and current_ratio < 1.5:
+                fail_reasons.append(f"CR {current_ratio:.2f} < 1.5")
+            if div_yield <= 0:
+                fail_reasons.append("No Dividend")
+
+        mos_pct = (1 - (price / ceiling)) * 100
+        defensive_pass = len(fail_reasons) == 0
+        defensive_badge = "🛡️ DEFENSIVE PASS" if defensive_pass else f"⚠️ FAIL ({', '.join(fail_reasons)})"
+
+        # 2. Technical Entry Signals: 14-day RSI & 200-day Simple Moving Average
         rsi = None
         sma200 = None
         tech_signal = "⚪ N/A"
@@ -309,12 +375,15 @@ def analyze_stock(ticker: str) -> dict | None:
             "price": round(price, 2),
             "ceiling": round(ceiling, 2),
             "mos": round(mos_pct, 1),
+            "req_mos": req_mos,
+            "pe": pe_val if pe_val is not None else "N/A",
             "roe": round(roe_pct, 1) if roe_pct is not None else "N/A",
             "pb": pb_ratio,
             "de": round(de_clean, 2) if (de_clean is not None and not is_financial) else "N/A",
             "div_yield": round(div_yield, 2),
             "basis": valuation_basis,
-            "quality_pass": roe_pass and debt_pass,
+            "defensive_pass": defensive_pass,
+            "defensive_badge": defensive_badge,
             "rsi": rsi if rsi is not None else "N/A",
             "sma200": f"₹{sma200}" if sma200 is not None else "N/A",
             "tech_signal": tech_signal,
@@ -328,29 +397,38 @@ def analyze_stock(ticker: str) -> dict | None:
 
 
 def format_stock_block(item: dict) -> str:
-    """Formats a single equity card with strict HTML escaping for Telegram parse_mode='HTML'."""
-    status_icon = "🟢" if (item["mos"] >= 25.0 and item["quality_pass"]) else "🟡" if item["mos"] > 0 else "🔴"
+    """Formats a single Defensive Investor equity card with strict HTML escaping for Telegram."""
+    req_mos = item["req_mos"]
+    is_buy = (item["mos"] >= req_mos and item["defensive_pass"])
+    status_icon = "🟢" if is_buy else "🟡" if item["mos"] > 0 else "🔴"
     metric_str = f"P/B: {item['pb']}x" if item["is_financial"] else f"D/E: {item['de']}"
 
-    buy_zone_low = round(item["ceiling"] * 0.70, 2)
-    buy_zone_high = round(item["ceiling"] * 0.75, 2)
+    # Target Accumulation Band: [req_mos]% to [req_mos + 5]% discount below ceiling
+    high_mult = 1.0 - (req_mos / 100.0)
+    low_mult = 1.0 - ((req_mos + 5.0) / 100.0)
+    buy_zone_low = round(item["ceiling"] * low_mult, 2)
+    buy_zone_high = round(item["ceiling"] * high_mult, 2)
 
-    if item["price"] <= buy_zone_high:
-        zone_badge = "🎯 &gt;=25% MoS BUY ZONE"
+    if item["price"] <= buy_zone_high and item["defensive_pass"]:
+        zone_badge = f"🎯 &gt;={int(req_mos)}% MoS BUY ZONE"
+    elif item["price"] <= buy_zone_high:
+        zone_badge = "⚠️ CHEAP BUT FAILS QUALITY"
     elif item["price"] <= item["ceiling"]:
-        zone_badge = "🟡 UNDERVALUED (&lt;25% MoS)"
+        zone_badge = f"🟡 UNDERVALUED (&lt;{int(req_mos)}% MoS)"
     else:
         zone_badge = "⏳ ABOVE CEILING"
 
     safe_ticker = html.escape(str(item["ticker"]))
     safe_basis = html.escape(str(item["basis"]))
+    safe_defensive = html.escape(str(item["defensive_badge"]))
     safe_tech = html.escape(str(item["tech_signal"]))
     safe_impact = html.escape(str(item["news_impact"]))
 
     block = [
         f"{status_icon} <b>{safe_ticker}</b> — ₹{item['price']} (Ceiling: ₹{item['ceiling']} | {safe_basis})",
-        f"   Target Accumulate (25–30% MoS): <b>₹{buy_zone_low:.2f} – ₹{buy_zone_high:.2f}</b> [{zone_badge}]",
-        f"   MoS: <b>{item['mos']}%</b> | ROE: {item['roe']}% | {metric_str} | Div: {item['div_yield']}%",
+        f"   Defensive Check: <b>{safe_defensive}</b>",
+        f"   Target Accumulate ({int(req_mos)}–{int(req_mos + 5)}% MoS): <b>₹{buy_zone_low:.2f} – ₹{buy_zone_high:.2f}</b> [{zone_badge}]",
+        f"   MoS: <b>{item['mos']}%</b> | P/E: <b>{item['pe']}x</b> | ROE: {item['roe']}% | {metric_str} | Div: {item['div_yield']}%",
         f"   Tech: <b>{safe_tech}</b> (RSI: {item['rsi']} | 200-DMA: {item['sma200']})",
         f"   News Impact: <b>{safe_impact}</b>",
     ]
@@ -422,12 +500,12 @@ def main():
         if is_triggered:
             macro_triggers.append(short_name)
 
-    green_stocks = [r for r in results if r["mos"] >= 25.0 and r["quality_pass"]]
+    green_stocks = [r for r in results if r["mos"] >= r["req_mos"] and r["defensive_pass"]]
     corp_action_stocks = [r for r in results if r["corp_actions"]]
 
     if not green_stocks and not corp_action_stocks and not macro_triggers:
         print(
-            f"No actionable triggers found ({len(results)}/{len(watchlist)} scanned). "
+            f"No actionable defensive triggers found ({len(results)}/{len(watchlist)} scanned). "
             "Suppressing Telegram alert."
         )
         return
@@ -439,12 +517,12 @@ def main():
     # --- MESSAGE 1: Header + Macro Pulse + Banks, NBFCs & InvITs ---
     macro_badge = f" | Macro Zone: {html.escape(', '.join(macro_triggers))}" if macro_triggers else ""
     trigger_summary = (
-        f"🔔 <b>Triggers:</b> {len(green_stocks)} Buy-Zone (🟢 &gt;=25% MoS) | "
+        f"🔔 <b>Defensive Triggers:</b> {len(green_stocks)} Buy-Zone (🟢) | "
         f"{len(corp_action_stocks)} Corp Action(s){macro_badge}"
     )
 
     msg1_lines = [
-        f"<b>📊 NSE Multi-Asset &amp; MoS Scan ({len(results)}/{len(watchlist)}) — Part 1/{total_parts}</b>",
+        f"<b>🛡️ NSE Defensive Investor Scan ({len(results)}/{len(watchlist)}) — Part 1/{total_parts}</b>",
         trigger_summary + "\n",
         "\n".join(macro_blocks) + "\n",
     ]
@@ -462,7 +540,7 @@ def main():
     if non_financials:
         time.sleep(0.5)
         msg2_lines = [
-            f"<b>📊 NSE Multi-Asset &amp; MoS Scan — Part 2/{total_parts}</b>\n",
+            f"<b>🛡️ NSE Defensive Investor Scan — Part 2/{total_parts}</b>\n",
             f"<b>3️⃣ 🏭 NON-FINANCIAL STOCKS ({len(non_financials)})</b>\n",
         ]
         for item in non_financials:
