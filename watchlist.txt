@@ -1,4 +1,4 @@
-# IT & Tech
+# IT & US Exporters
 TCS
 WIPRO
 INFY
@@ -9,10 +9,29 @@ ICICIBANK
 KARURVYSYA
 FEDERALBNK
 
-# FMCG, Auto & InvITs
+# Passenger, Commercial & Electric Vehicles (PV / CV / EV)
+TMPV
+TMCV
+M&M
+MARUTI
+ASHOKLEY
+BAJAJ-AUTO
+EICHERMOT
+TVSMOTOR
+OLECTRA
+
+# Gold Jewellery & Retail
+TITAN
+KALYANKJIL
+SENCO
+
+# Healthcare & Pharmaceuticals
+SUNPHARMA
+DRREDDY
+CIPLA
+APOLLOHOSP
+
+# FMCG & InvITs
 JYOTHYLAB
 ITC
-TATAMOTORS
-M&M
 PGINVIT
-TITAN
