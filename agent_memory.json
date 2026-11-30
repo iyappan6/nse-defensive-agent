@@ -4,5 +4,11 @@
     "TMB",
     "SOUTHBANK"
   ],
-  "daily_summary_sent": true
+  "daily_summary_sent": true,
+  "bearish_alerted": [
+    "DRREDDY",
+    "BHARATFORG",
+    "TMCV",
+    "ITC"
+  ]
 }
