@@ -1,5 +1,8 @@
 {
-  "date": "2026-11-30",
-  "alerted": [],
+  "date": "2026-12-01",
+  "alerted": [
+    "TMB",
+    "SOUTHBANK"
+  ],
   "daily_summary_sent": true
 }
