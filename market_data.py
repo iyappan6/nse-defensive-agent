@@ -1,9 +1,8 @@
 
 import logging
 import math
-import random
 import time
-
+from datetime import datetime, timezone
 from urllib.parse import quote
 from xml.etree import ElementTree
 
@@ -16,31 +15,38 @@ from config import (
     HISTORY_INTERVAL,
     NEWS_LIMIT,
     REQUEST_TIMEOUT,
+    MAX_RETRIES,
+    RETRY_DELAY,
+    MARKET_SYMBOLS,
+    MIN_HISTORY_ROWS,
+    NEWS_LANGUAGE,
+    NEWS_COUNTRY,
+    NEWS_EDITION,
 )
 
 logger = logging.getLogger(__name__)
 
-MAX_RETRIES = 3
-RETRY_DELAY = 2
-USER_AGENT = "Mozilla/5.0 NSE-Investment-Agent/2.0"
-
-# Reuse HTTP connections for Google News.
-HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": USER_AGENT})
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": "Mozilla/5.0 NSE-Investment-Agent/2.0"
+})
 
 
-# --------------------------------------------------
+# ============================================================
 # 1. SAFE NUMBER CONVERSION
-# --------------------------------------------------
+# ============================================================
 
 def safe_number(value):
     """Return a finite float or None."""
 
     try:
-        number = float(value)
+        if value is None:
+            return None
 
-        if math.isfinite(number):
-            return number
+        result = float(value)
+
+        if math.isfinite(result):
+            return result
 
     except (TypeError, ValueError, OverflowError):
         pass
@@ -48,213 +54,203 @@ def safe_number(value):
     return None
 
 
-# --------------------------------------------------
-# 2. HISTORY NORMALIZATION
-# --------------------------------------------------
+# ============================================================
+# 2. DATA QUALITY HELPERS
+# ============================================================
 
-def normalize_history(history, symbol):
-    """Normalize Yahoo Finance historical data."""
+def assess_data_quality(info, history, news):
+    """Assess availability without confusing missing data with zero."""
 
-    if history is None or history.empty:
-        return pd.DataFrame()
+    info = info or {}
 
-    history = history.copy()
-
-    # Handle occasional MultiIndex columns.
-    if isinstance(history.columns, pd.MultiIndex):
-
-        try:
-            history.columns = history.columns.get_level_values(0)
-        except Exception:
-            pass
-
-    history.columns = [
-        str(column).strip().title()
-        for column in history.columns
-    ]
-
-    if "Close" not in history.columns:
-        logger.warning(
-            "%s: Close column missing. Columns: %s",
-            symbol,
-            list(history.columns),
-        )
-        return pd.DataFrame()
-
-    # Remove duplicate dates.
-    history = history[
-        ~history.index.duplicated(keep="last")
-    ]
-
-    history = history.sort_index()
-
-    # Convert price columns to numeric.
-    for column in (
-        "Open",
-        "High",
-        "Low",
-        "Close",
-        "Adj Close",
-        "Volume",
-    ):
-        if column in history.columns:
-            history[column] = pd.to_numeric(
-                history[column],
-                errors="coerce",
-            )
-
-    history = history.dropna(
-        subset=["Close"]
+    price_available = (
+        history is not None
+        and not history.empty
+        and "Close" in history.columns
     )
 
-    history = history[
-        history["Close"] > 0
+    fundamentals_fields = [
+        "returnOnEquity",
+        "dividendYield",
+        "trailingPE",
+        "priceToBook",
     ]
 
-    return history
+    available_fundamentals = sum(
+        safe_number(info.get(field)) is not None
+        for field in fundamentals_fields
+    )
+
+    fundamental_ratio = (
+        available_fundamentals / len(fundamentals_fields)
+    )
+
+    technical_available = (
+        history is not None
+        and len(history) >= MIN_HISTORY_ROWS
+    )
+
+    news_available = bool(news)
+
+    return {
+        "price_available": price_available,
+        "fundamentals_available": available_fundamentals > 0,
+        "fundamentals_completeness": round(
+            fundamental_ratio * 100, 1
+        ),
+        "technical_available": technical_available,
+        "news_available": news_available,
+        "history_rows": (
+            len(history) if history is not None else 0
+        ),
+    }
 
 
-# --------------------------------------------------
-# 3. RELIABLE HISTORICAL DATA
-# --------------------------------------------------
+# ============================================================
+# 3. RETRY HELPER
+# ============================================================
 
-def fetch_history(symbol, ticker=None):
-    """
-    Download historical prices with retries.
-
-    Returns a DataFrame.
-    Returns an empty DataFrame only when data
-    genuinely cannot be retrieved.
-    """
-
-    if ticker is None:
-        ticker = yf.Ticker(symbol)
+def retry_request(function, *args, **kwargs):
+    """Retry transient data-source errors."""
 
     for attempt in range(MAX_RETRIES):
 
         try:
-            logger.info(
-                "Downloading history: %s (attempt %d)",
-                symbol,
-                attempt + 1,
-            )
-
-            history = ticker.history(
-                period=HISTORY_PERIOD,
-                interval=HISTORY_INTERVAL,
-                auto_adjust=False,
-                actions=True,
-                raise_errors=True,
-            )
-
-            history = normalize_history(
-                history,
-                symbol,
-            )
-
-            if not history.empty:
-
-                logger.info(
-                    "%s: Retrieved %d historical rows.",
-                    symbol,
-                    len(history),
-                )
-
-                return history
-
-            logger.warning(
-                "%s: Yahoo returned empty history.",
-                symbol,
-            )
+            return function(*args, **kwargs)
 
         except Exception as exc:
 
             logger.warning(
-                "%s: History attempt %d failed: %s",
-                symbol,
+                "Attempt %s/%s failed: %s",
                 attempt + 1,
+                MAX_RETRIES,
                 exc,
             )
 
-        if attempt < MAX_RETRIES - 1:
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(RETRY_DELAY * (attempt + 1))
 
-            delay = (
-                RETRY_DELAY * (2 ** attempt)
-                + random.uniform(0, 1)
-            )
-
-            time.sleep(delay)
-
-    logger.error(
-        "%s: HISTORY UNAVAILABLE after %d attempts.",
-        symbol,
-        MAX_RETRIES,
-    )
-
-    return pd.DataFrame()
+    return None
 
 
-# --------------------------------------------------
-# 4. FUNDAMENTAL DATA
-# --------------------------------------------------
+# ============================================================
+# 4. HISTORICAL PRICE DATA
+# ============================================================
 
-def fetch_info(symbol, ticker=None):
-    """
-    Fetch company fundamentals.
+def fetch_history(symbol):
+    """Fetch and validate historical OHLCV data."""
 
-    Missing fundamentals are allowed.
-    They must not invalidate available price history.
-    """
+    def download():
 
-    if ticker is None:
+        return yf.Ticker(symbol).history(
+            period=HISTORY_PERIOD,
+            interval=HISTORY_INTERVAL,
+            auto_adjust=False,
+            actions=True,
+            raise_errors=True,
+        )
+
+    history = retry_request(download)
+
+    if history is None or history.empty:
+        logger.warning("No history available for %s", symbol)
+        return pd.DataFrame()
+
+    try:
+
+        history = history.copy()
+
+        history = history[
+            ~history.index.duplicated(keep="last")
+        ]
+
+        history = history.sort_index()
+
+        required_columns = ["Close"]
+
+        for column in required_columns:
+
+            if column not in history.columns:
+                logger.warning(
+                    "%s missing column %s",
+                    symbol,
+                    column,
+                )
+                return pd.DataFrame()
+
+        for column in [
+            "Open",
+            "High",
+            "Low",
+            "Close",
+            "Volume",
+        ]:
+
+            if column in history.columns:
+
+                history[column] = pd.to_numeric(
+                    history[column],
+                    errors="coerce",
+                )
+
+        history = history.dropna(subset=["Close"])
+
+        history = history[
+            history["Close"] > 0
+        ]
+
+        if history.empty:
+            return pd.DataFrame()
+
+        return history
+
+    except Exception as exc:
+
+        logger.error(
+            "History validation failed for %s: %s",
+            symbol,
+            exc,
+        )
+
+        return pd.DataFrame()
+
+
+# ============================================================
+# 5. COMPANY FUNDAMENTALS
+# ============================================================
+
+def fetch_info(symbol):
+    """Fetch Yahoo Finance company fundamentals."""
+
+    try:
+
         ticker = yf.Ticker(symbol)
 
-    for attempt in range(2):
+        info = retry_request(
+            lambda: ticker.info
+        )
 
-        try:
-            info = ticker.info
+        if not isinstance(info, dict):
+            return {}
 
-            if isinstance(info, dict) and info:
+        return info
 
-                logger.info(
-                    "%s: Fundamental information retrieved.",
-                    symbol,
-                )
+    except Exception as exc:
 
-                return info
+        logger.warning(
+            "Fundamentals unavailable for %s: %s",
+            symbol,
+            exc,
+        )
 
-            logger.warning(
-                "%s: Yahoo returned incomplete fundamentals.",
-                symbol,
-            )
-
-        except Exception as exc:
-
-            logger.warning(
-                "%s: Fundamental attempt %d failed: %s",
-                symbol,
-                attempt + 1,
-                exc,
-            )
-
-            if attempt == 0:
-                time.sleep(2)
-
-    logger.warning(
-        "%s: Fundamentals unavailable. "
-        "Continuing with price data.",
-        symbol,
-    )
-
-    return {}
+        return {}
 
 
-# --------------------------------------------------
-# 5. NEWS COLLECTION
-# --------------------------------------------------
+# ============================================================
+# 6. NEWS COLLECTION
+# ============================================================
 
 def fetch_news(symbol, company_name):
-    """Fetch Yahoo Finance and Google News headlines."""
 
     headlines = []
     seen = set()
@@ -274,17 +270,21 @@ def fetch_news(symbol, company_name):
         key = title.lower()
 
         if key not in seen:
+
             seen.add(key)
             headlines.append(title)
 
-    # Yahoo Finance news.
+    # Yahoo Finance headlines.
+
     try:
 
         ticker = yf.Ticker(symbol)
 
-        raw_news = ticker.news or []
+        raw_news = retry_request(
+            lambda: ticker.news
+        ) or []
 
-        for item in raw_news:
+        for item in raw_news[:NEWS_LIMIT]:
 
             content = item.get("content") or {}
 
@@ -295,34 +295,34 @@ def fetch_news(symbol, company_name):
 
             add_headline(title)
 
-            if len(headlines) >= NEWS_LIMIT:
-                break
-
     except Exception as exc:
 
         logger.warning(
-            "%s: Yahoo news unavailable: %s",
+            "Yahoo news unavailable for %s: %s",
             symbol,
             exc,
         )
 
-    # Google News fallback.
+    # Google News RSS fallback.
+
     if len(headlines) < NEWS_LIMIT:
 
-        query = (
+        query = quote(
             f'"{company_name}" NSE stock India'
+        )
+
+        url = (
+            "https://news.google.com/rss/search?"
+            f"q={query}"
+            f"&hl={NEWS_LANGUAGE}"
+            f"&gl={NEWS_COUNTRY}"
+            f"&ceid={NEWS_EDITION}"
         )
 
         try:
 
-            response = HTTP.get(
-                "https://news.google.com/rss/search",
-                params={
-                    "q": query,
-                    "hl": "en-IN",
-                    "gl": "IN",
-                    "ceid": "IN:en",
-                },
+            response = SESSION.get(
+                url,
                 timeout=REQUEST_TIMEOUT,
             )
 
@@ -339,8 +339,7 @@ def fetch_news(symbol, company_name):
                 if element is not None and element.text:
 
                     title = element.text.rsplit(
-                        " - ",
-                        1,
+                        " - ", 1
                     )[0]
 
                     add_headline(title)
@@ -351,289 +350,276 @@ def fetch_news(symbol, company_name):
         except Exception as exc:
 
             logger.warning(
-                "%s: Google News unavailable: %s",
+                "Google News RSS unavailable for %s: %s",
                 symbol,
                 exc,
             )
 
-    logger.info(
-        "%s: Retrieved %d headlines.",
-        symbol,
-        len(headlines),
-    )
-
     return headlines[:NEWS_LIMIT]
 
 
-# --------------------------------------------------
-# 6. MARKET DATA
-# --------------------------------------------------
+# ============================================================
+# 7. COMPLETE STOCK SNAPSHOT
+# ============================================================
+
+def get_company_snapshot(symbol):
+
+    logger.info("Fetching %s", symbol)
+
+    # Historical prices.
+    history = fetch_history(symbol)
+
+    if history.empty:
+        logger.warning(
+            "Skipping %s: price history unavailable",
+            symbol,
+        )
+        return None
+
+    closes = history["Close"].dropna()
+
+    if len(closes) < 2:
+        logger.warning(
+            "Skipping %s: insufficient closing prices",
+            symbol,
+        )
+        return None
+
+    cmp = safe_number(closes.iloc[-1])
+
+    previous = safe_number(closes.iloc[-2])
+
+    if cmp is None or cmp <= 0:
+        return None
+
+    if previous is None or previous <= 0:
+        return None
+
+    # Fundamentals.
+    info = fetch_info(symbol)
+
+    company_name = (
+        info.get("shortName")
+        or info.get("longName")
+        or symbol.replace(".NS", "")
+    )
+
+    # News.
+    news = fetch_news(
+        symbol,
+        company_name,
+    )
+
+    # Data quality.
+    quality = assess_data_quality(
+        info,
+        history,
+        news,
+    )
+
+    # Historical price date.
+    history_date = str(
+        history.index[-1]
+    )
+
+    # Time-aware timestamp.
+    fetched_at = datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    return {
+        "symbol": symbol,
+        "name": company_name,
+
+        "info": info,
+        "history": history,
+
+        "cmp": cmp,
+        "previous_close": previous,
+
+        "price_change_pct": (
+            cmp / previous - 1
+        ) * 100,
+
+        "history_date": history_date,
+        "fetched_at": fetched_at,
+
+        "news": news,
+
+        "data_quality": quality,
+
+        # Reusable ticker instance for corporate actions.
+        "ticker": yf.Ticker(symbol),
+    }
+
+
+# ============================================================
+# 8. MARKET OVERVIEW
+# ============================================================
 
 def fetch_market_data():
-    """
-    Fetch market indices, currency and gold.
-
-    Each instrument is handled independently.
-    One failed instrument cannot stop the others.
-    """
-
-    symbols = {
-        "^NSEI": "Nifty 50",
-        "^NSEBANK": "Bank Nifty",
-        "^INDIAVIX": "India VIX",
-        "INR=X": "USD/INR",
-        "GC=F": "Gold Futures",
-    }
 
     results = {}
 
-    for symbol, name in symbols.items():
+    for symbol, name in MARKET_SYMBOLS.items():
 
-        try:
+        logger.info(
+            "Fetching market indicator: %s",
+            name,
+        )
 
-            ticker = yf.Ticker(symbol)
+        history = fetch_history(symbol)
 
-            history = fetch_history(
-                symbol,
-                ticker,
-            )
-
-            if history.empty or len(history) < 2:
-
-                results[name] = {
-                    "available": False,
-                    "reason": "Insufficient historical data",
-                }
-
-                continue
-
-            closes = history["Close"].dropna()
-
-            if len(closes) < 2:
-
-                results[name] = {
-                    "available": False,
-                    "reason": "Insufficient valid closing prices",
-                }
-
-                continue
-
-            current = safe_number(
-                closes.iloc[-1]
-            )
-
-            previous = safe_number(
-                closes.iloc[-2]
-            )
-
-            if (
-                current is None
-                or previous is None
-                or previous <= 0
-            ):
-
-                results[name] = {
-                    "available": False,
-                    "reason": "Invalid closing price",
-                }
-
-                continue
-
-            change_pct = (
-                (current / previous) - 1
-            ) * 100
-
-            results[name] = {
-                "available": True,
-                "price": current,
-                "previous_close": previous,
-                "change_pct": change_pct,
-                "date": str(history.index[-1]),
-                "source": "Yahoo Finance",
-            }
-
-            logger.info(
-                "%s: %.2f (%+.2f%%)",
-                name,
-                current,
-                change_pct,
-            )
-
-        except Exception as exc:
-
-            logger.exception(
-                "Market data failed for %s",
-                name,
-            )
+        if history.empty or len(history) < 2:
 
             results[name] = {
                 "available": False,
-                "reason": str(exc)[:150],
+                "price": None,
+                "change_pct": None,
             }
+
+            continue
+
+        close = safe_number(
+            history["Close"].iloc[-1]
+        )
+
+        previous = safe_number(
+            history["Close"].iloc[-2]
+        )
+
+        if (
+            close is None
+            or previous is None
+            or previous <= 0
+        ):
+
+            results[name] = {
+                "available": False,
+                "price": None,
+                "change_pct": None,
+            }
+
+            continue
+
+        results[name] = {
+            "available": True,
+            "price": close,
+            "previous_close": previous,
+            "change_pct": (
+                close / previous - 1
+            ) * 100,
+            "date": str(history.index[-1]),
+        }
 
     return results
 
 
-# --------------------------------------------------
-# 7. COMPLETE COMPANY SNAPSHOT
-# --------------------------------------------------
+# ============================================================
+# 9. CORPORATE ACTION DATA
+# ============================================================
 
-def get_company_snapshot(symbol):
-    """
-    Get the complete stock snapshot.
+def fetch_corporate_actions(snapshot):
 
-    Critical rule:
-    Valid historical prices are sufficient to create
-    a snapshot. Missing fundamentals or news do not
-    automatically make the stock unavailable.
-    """
+    ticker = snapshot.get("ticker")
 
-    logger.info(
-        "Starting company snapshot: %s",
-        symbol,
-    )
+    info = snapshot.get("info") or {}
+
+    actions = []
+
+    if ticker is None:
+        return actions
 
     try:
 
-        # Create only one ticker object.
-        ticker = yf.Ticker(symbol)
+        dividends = ticker.dividends
 
-        # Step 1: Historical price data.
-        history = fetch_history(
-            symbol,
-            ticker,
-        )
+        if dividends is not None and not dividends.empty:
 
-        if history.empty:
+            latest = dividends.iloc[-1]
 
-            logger.error(
-                "%s: No valid historical prices.",
-                symbol,
-            )
-
-            return None
-
-        closes = history["Close"].dropna()
-
-        if len(closes) < 2:
-
-            logger.error(
-                "%s: Insufficient price history.",
-                symbol,
-            )
-
-            return None
-
-        cmp = safe_number(
-            closes.iloc[-1]
-        )
-
-        previous = safe_number(
-            closes.iloc[-2]
-        )
-
-        if (
-            cmp is None
-            or previous is None
-            or cmp <= 0
-            or previous <= 0
-        ):
-
-            logger.error(
-                "%s: Invalid market prices.",
-                symbol,
-            )
-
-            return None
-
-        # Step 2: Fundamentals.
-        # These are optional.
-        info = fetch_info(
-            symbol,
-            ticker,
-        )
-
-        # Step 3: Company name.
-        company_name = (
-            info.get("shortName")
-            or info.get("longName")
-            or symbol.replace(".NS", "")
-        )
-
-        # Step 4: News.
-        # News failures must not invalidate stock data.
-        news = fetch_news(
-            symbol,
-            company_name,
-        )
-
-        # Step 5: Data quality.
-        missing_fields = []
-
-        if not info:
-            missing_fields.append(
-                "Fundamentals unavailable"
-            )
-
-        if not news:
-            missing_fields.append(
-                "News unavailable"
-            )
-
-        if "Volume" not in history.columns:
-            missing_fields.append(
-                "Volume unavailable"
-            )
-
-        result = {
-            "symbol": symbol,
-            "name": company_name,
-
-            "ticker": ticker,
-
-            "info": info,
-
-            "history": history,
-
-            "cmp": cmp,
-
-            "previous_close": previous,
-
-            "price_change_pct": (
-                (cmp / previous) - 1
-            ) * 100,
-
-            "history_date": str(
-                history.index[-1]
-            ),
-
-            "news": news,
-
-            "data_quality": {
-                "price_available": True,
-                "fundamentals_available": bool(info),
-                "news_available": bool(news),
-                "missing_fields": missing_fields,
-            },
-        }
-
-        logger.info(
-            "%s: Snapshot successful. "
-            "CMP=%.2f | Fundamentals=%s | News=%d",
-            symbol,
-            cmp,
-            bool(info),
-            len(news),
-        )
-
-        return result
+            actions.append({
+                "type": "DIVIDEND",
+                "amount": safe_number(latest),
+                "date": str(dividends.index[-1].date()),
+            })
 
     except Exception as exc:
 
-        logger.exception(
-            "%s: Snapshot failed: %s",
-            symbol,
+        logger.warning(
+            "Dividend data unavailable: %s",
             exc,
         )
 
-        return None
+    try:
+
+        splits = ticker.splits
+
+        if splits is not None and not splits.empty:
+
+            latest_ratio = safe_number(
+                splits.iloc[-1]
+            )
+
+            actions.append({
+                "type": "SPLIT",
+                "ratio": latest_ratio,
+                "date": str(splits.index[-1].date()),
+            })
+
+    except Exception as exc:
+
+        logger.warning(
+            "Split data unavailable: %s",
+            exc,
+        )
+
+    # Ex-dividend date from fundamentals.
+    ex_dividend = info.get("exDividendDate")
+
+    if ex_dividend:
+
+        try:
+
+            date = datetime.fromtimestamp(
+                ex_dividend,
+                tz=timezone.utc,
+            ).date()
+
+            actions.append({
+                "type": "EX_DIVIDEND",
+                "date": str(date),
+                "amount": safe_number(
+                    info.get("lastDividendValue")
+                ),
+            })
+
+        except (ValueError, TypeError, OverflowError):
+            pass
+
+    return actions
+
+
+# ============================================================
+# 10. MARKET DATA QUALITY SUMMARY
+# ============================================================
+
+def market_data_quality(market_data):
+
+    available = sum(
+        1
+        for item in market_data.values()
+        if item.get("available")
+    )
+
+    total = len(market_data)
+
+    return {
+        "available": available,
+        "total": total,
+        "percentage": (
+            round(available / total * 100, 1)
+            if total
+            else 0
+        ),
+    }
