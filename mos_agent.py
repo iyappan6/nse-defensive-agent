@@ -78,8 +78,14 @@ def compute_rsi(closes, period: int = 14) -> float | None:
     return round(100 - (100 / (1 + rs)), 1)
 
 
-def get_macro_snapshot(ticker: str, label: str, prefix: str = "₹") -> tuple[str, bool]:
-    """Fetches price, 20/50-DMA trend, RSI, target rates, and whether the asset is in its Consider Rate zone."""
+def get_macro_snapshot(
+    ticker: str,
+    label: str,
+    prefix: str = "₹",
+    inr_conv_multiplier: float | None = None,
+    inr_unit: str = "",
+) -> tuple[str, bool]:
+    """Fetches price, 20/50-DMA trend, RSI, target rates, and optional INR futures equivalent."""
     safe_label = html.escape(label)
     try:
         hist = yf.Ticker(ticker).history(period="1y")
@@ -116,12 +122,17 @@ def get_macro_snapshot(ticker: str, label: str, prefix: str = "₹") -> tuple[st
         else:
             outlook = "⚖️ SIDEWAYS / CONSOLIDATING"
 
+        inr_eq_str = ""
+        if inr_conv_multiplier:
+            inr_val = curr * inr_conv_multiplier
+            inr_eq_str = f" (~₹{inr_val:,.0f}{html.escape(inr_unit)})"
+
         rsi_str = f" | RSI: {rsi}" if rsi is not None else ""
         text = (
-            f"• <b>{safe_label}:</b> {prefix}{curr:.2f} ({chg_pct:+.2f}%){rsi_str}\n"
+            f"• <b>{safe_label}:</b> {prefix}{curr:,.2f}{inr_eq_str} ({chg_pct:+.2f}%){rsi_str}\n"
             f"  <i>Outlook: {html.escape(outlook)}</i>\n"
-            f"  <i>Consider Rate: <b>{prefix}{buy_zone_low:.2f} – {prefix}{buy_zone_high:.2f}</b> "
-            f"(52W Low: {prefix}{low_52w:.2f} | Resistance: {prefix}{resistance_rate:.2f})</i>"
+            f"  <i>Consider Rate: <b>{prefix}{buy_zone_low:,.2f} – {prefix}{buy_zone_high:,.2f}</b> "
+            f"(52W Low: {prefix}{low_52w:,.2f} | Resistance: {prefix}{resistance_rate:,.2f})</i>"
         )
         return text, in_consider_rate
     except Exception as e:
@@ -485,65 +496,110 @@ def main():
             results.append(data)
         time.sleep(0.3)
 
-    # Evaluate Macro & Commodities so Consider Rate hits also trigger Telegram alerts
+    # Fetch live USD/INR first to compute INR/10g and INR/1kg equivalents for Gold & Silver Futures
+    usd_inr_rate = 84.40
+    try:
+        fx_hist = yf.Ticker("INR=X").history(period="5d")
+        if not fx_hist.empty:
+            usd_inr_rate = float(fx_hist["Close"].iloc[-1])
+    except Exception:
+        pass
+
+    # Conversion factors from USD/troy oz (31.1035g) to INR/10g and INR/1kg
+    gold_10g_mult = (usd_inr_rate / 31.1035) * 10.0
+    silver_1kg_mult = (usd_inr_rate / 31.1035) * 1000.0
+
     macro_specs = [
-        ("INR=X", "USD / INR Rate", "USD/INR"),
-        ("GOLDBEES.NS", "Gold BeES ETF", "Gold BeES"),
-        ("SILVERBEES.NS", "Silver BeES ETF", "Silver BeES"),
+        ("INR=X", "USD / INR Rate", "USD/INR", "₹", None, ""),
+        ("GC=F", "Gold Futures (COMEX)", "Gold Futures", "$", gold_10g_mult, "/10g"),
+        ("SI=F", "Silver Futures (COMEX)", "Silver Futures", "$", silver_1kg_mult, "/kg"),
+        ("GOLDBEES.NS", "Gold BeES ETF", "Gold BeES", "₹", None, ""),
+        ("SILVERBEES.NS", "Silver BeES ETF", "Silver BeES", "₹", None, ""),
     ]
-    macro_blocks = ["<b>1️⃣ 🌐 MACRO &amp; COMMODITIES (Trend &amp; RSI)</b>"]
+    macro_blocks = ["<b>1️⃣ 🌐 MACRO, FUTURES &amp; COMMODITIES (Trend &amp; RSI)</b>"]
     macro_triggers = []
 
-    for ticker, label, short_name in macro_specs:
-        block_text, is_triggered = get_macro_snapshot(ticker, label, prefix="₹")
+    for ticker, label, short_name, prefix, conv_mult, unit in macro_specs:
+        block_text, is_triggered = get_macro_snapshot(
+            ticker,
+            label,
+            prefix=prefix,
+            inr_conv_multiplier=conv_mult,
+            inr_unit=unit,
+        )
         macro_blocks.append(block_text)
         if is_triggered:
             macro_triggers.append(short_name)
 
+    # Include stocks that are EITHER in the Defensive Buy-Zone OR have an active Corporate Action
     green_stocks = [r for r in results if r["mos"] >= r["req_mos"] and r["defensive_pass"]]
     corp_action_stocks = [r for r in results if r["corp_actions"]]
+    actionable_stocks = [
+        r for r in results
+        if (r["mos"] >= r["req_mos"] and r["defensive_pass"]) or r["corp_actions"]
+    ]
 
-    if not green_stocks and not corp_action_stocks and not macro_triggers:
+    if not actionable_stocks and not macro_triggers:
         print(
-            f"No actionable defensive triggers found ({len(results)}/{len(watchlist)} scanned). "
+            f"No Buy-Zone stocks, Corporate Actions, or Macro triggers found ({len(results)}/{len(watchlist)} scanned). "
             "Suppressing Telegram alert."
         )
         return
 
-    financials = sorted([r for r in results if r["is_financial"]], key=lambda x: x["mos"], reverse=True)
-    non_financials = sorted([r for r in results if not r["is_financial"]], key=lambda x: x["mos"], reverse=True)
-    total_parts = 2 if non_financials else 1
+    # Sort Buy-Zone stocks first, then by highest Margin of Safety
+    def sort_key(item: dict):
+        is_buy = (item["mos"] >= item["req_mos"] and item["defensive_pass"])
+        return (is_buy, item["mos"])
 
-    # --- MESSAGE 1: Header + Macro Pulse + Banks, NBFCs & InvITs ---
+    actionable_financials = sorted(
+        [r for r in actionable_stocks if r["is_financial"]],
+        key=sort_key,
+        reverse=True,
+    )
+    actionable_non_financials = sorted(
+        [r for r in actionable_stocks if not r["is_financial"]],
+        key=sort_key,
+        reverse=True,
+    )
+    total_parts = 2 if (actionable_financials and actionable_non_financials) else 1
+
+    # --- MESSAGE 1: Header + Macro Pulse + Actionable Stocks ---
     macro_badge = f" | Macro Zone: {html.escape(', '.join(macro_triggers))}" if macro_triggers else ""
     trigger_summary = (
-        f"🔔 <b>Defensive Triggers:</b> {len(green_stocks)} Buy-Zone (🟢) | "
-        f"{len(corp_action_stocks)} Corp Action(s){macro_badge}"
+        f"🔔 <b>Triggers:</b> {len(green_stocks)} Buy-Zone (🟢) | "
+        f"{len(corp_action_stocks)} Corp Action(s){macro_badge} "
+        f"(Scanned: {len(results)}/{len(watchlist)})"
     )
 
     msg1_lines = [
-        f"<b>🛡️ NSE Defensive Investor Scan ({len(results)}/{len(watchlist)}) — Part 1/{total_parts}</b>",
+        f"<b>🛡️ NSE Defensive &amp; Corp Action Alert — Part 1/{total_parts}</b>",
         trigger_summary + "\n",
         "\n".join(macro_blocks) + "\n",
     ]
 
-    if financials:
-        msg1_lines.append(f"<b>2️⃣ 🏦 BANKS, NBFCs &amp; INVITs ({len(financials)})</b>\n")
-        for item in financials:
+    if actionable_financials:
+        msg1_lines.append(f"<b>2️⃣ 🏦 ACTIONABLE BANKS, NBFCs &amp; INVITs ({len(actionable_financials)})</b>\n")
+        for item in actionable_financials:
             msg1_lines.append(format_stock_block(item))
-    else:
-        msg1_lines.append("<b>2️⃣ 🏦 BANKS, NBFCs &amp; INVITs (0)</b>\n<i>No financial stocks in watchlist.</i>\n")
+
+    if actionable_non_financials and not actionable_financials:
+        msg1_lines.append(f"<b>2️⃣ 🏭 ACTIONABLE NON-FINANCIAL STOCKS ({len(actionable_non_financials)})</b>\n")
+        for item in actionable_non_financials:
+            msg1_lines.append(format_stock_block(item))
+
+    if not actionable_stocks:
+        msg1_lines.append("<i>No watchlist stocks are currently in their Buy-Zone or announcing corporate actions.</i>\n")
 
     send_telegram_message("\n".join(msg1_lines))
 
-    # --- MESSAGE 2: Non-Financial Operating Stocks ---
-    if non_financials:
+    # --- MESSAGE 2: Only sent if BOTH Actionable Financials AND Non-Financials exist ---
+    if actionable_financials and actionable_non_financials:
         time.sleep(0.5)
         msg2_lines = [
-            f"<b>🛡️ NSE Defensive Investor Scan — Part 2/{total_parts}</b>\n",
-            f"<b>3️⃣ 🏭 NON-FINANCIAL STOCKS ({len(non_financials)})</b>\n",
+            f"<b>🛡️ NSE Defensive &amp; Corp Action Alert — Part 2/{total_parts}</b>\n",
+            f"<b>3️⃣ 🏭 ACTIONABLE NON-FINANCIAL STOCKS ({len(actionable_non_financials)})</b>\n",
         ]
-        for item in non_financials:
+        for item in actionable_non_financials:
             msg2_lines.append(format_stock_block(item))
 
         send_telegram_message("\n".join(msg2_lines))
