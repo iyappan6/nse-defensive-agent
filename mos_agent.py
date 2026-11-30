@@ -1,4 +1,5 @@
 import os
+import html
 import math
 import time
 import urllib.parse
@@ -76,10 +77,11 @@ def compute_rsi(closes, period: int = 14) -> float | None:
 
 def get_macro_snapshot(ticker: str, label: str, prefix: str = "₹") -> tuple[str, bool]:
     """Fetches price, 20/50-DMA trend, RSI, target rates, and whether the asset is in its Consider Rate zone."""
+    safe_label = html.escape(label)
     try:
         hist = yf.Ticker(ticker).history(period="1y")
         if hist.empty or len(hist) < 50:
-            return f"• <b>{label}:</b> Data unavailable", False
+            return f"• <b>{safe_label}:</b> Data unavailable", False
 
         closes = hist["Close"]
         curr = float(closes.iloc[-1])
@@ -113,14 +115,14 @@ def get_macro_snapshot(ticker: str, label: str, prefix: str = "₹") -> tuple[st
 
         rsi_str = f" | RSI: {rsi}" if rsi is not None else ""
         text = (
-            f"• <b>{label}:</b> {prefix}{curr:.2f} ({chg_pct:+.2f}%){rsi_str}\n"
-            f"  <i>Outlook: {outlook}</i>\n"
+            f"• <b>{safe_label}:</b> {prefix}{curr:.2f} ({chg_pct:+.2f}%){rsi_str}\n"
+            f"  <i>Outlook: {html.escape(outlook)}</i>\n"
             f"  <i>Consider Rate: <b>{prefix}{buy_zone_low:.2f} – {prefix}{buy_zone_high:.2f}</b> "
             f"(52W Low: {prefix}{low_52w:.2f} | Resistance: {prefix}{resistance_rate:.2f})</i>"
         )
         return text, in_consider_rate
     except Exception as e:
-        return f"• <b>{label}:</b> Error ({e})", False
+        return f"• <b>{safe_label}:</b> Error ({html.escape(str(e))})", False
 
 
 def fetch_rss_entries(company_name: str, ticker: str) -> list:
@@ -326,7 +328,7 @@ def analyze_stock(ticker: str) -> dict | None:
 
 
 def format_stock_block(item: dict) -> str:
-    """Formats a single equity card with a 25%–30% Margin of Safety target accumulation range."""
+    """Formats a single equity card with strict HTML escaping for Telegram parse_mode='HTML'."""
     status_icon = "🟢" if (item["mos"] >= 25.0 and item["quality_pass"]) else "🟡" if item["mos"] > 0 else "🔴"
     metric_str = f"P/B: {item['pb']}x" if item["is_financial"] else f"D/E: {item['de']}"
 
@@ -334,23 +336,28 @@ def format_stock_block(item: dict) -> str:
     buy_zone_high = round(item["ceiling"] * 0.75, 2)
 
     if item["price"] <= buy_zone_high:
-        zone_badge = "🎯 >=25% MoS BUY ZONE"
+        zone_badge = "🎯 &gt;=25% MoS BUY ZONE"
     elif item["price"] <= item["ceiling"]:
-        zone_badge = "🟡 UNDERVALUED (<25% MoS)"
+        zone_badge = "🟡 UNDERVALUED (&lt;25% MoS)"
     else:
         zone_badge = "⏳ ABOVE CEILING"
 
+    safe_ticker = html.escape(str(item["ticker"]))
+    safe_basis = html.escape(str(item["basis"]))
+    safe_tech = html.escape(str(item["tech_signal"]))
+    safe_impact = html.escape(str(item["news_impact"]))
+
     block = [
-        f"{status_icon} <b>{item['ticker']}</b> — ₹{item['price']} (Ceiling: ₹{item['ceiling']} | {item['basis']})",
+        f"{status_icon} <b>{safe_ticker}</b> — ₹{item['price']} (Ceiling: ₹{item['ceiling']} | {safe_basis})",
         f"   Target Accumulate (25–30% MoS): <b>₹{buy_zone_low:.2f} – ₹{buy_zone_high:.2f}</b> [{zone_badge}]",
         f"   MoS: <b>{item['mos']}%</b> | ROE: {item['roe']}% | {metric_str} | Div: {item['div_yield']}%",
-        f"   Tech: <b>{item['tech_signal']}</b> (RSI: {item['rsi']} | 200-DMA: {item['sma200']})",
-        f"   News Impact: <b>{item['news_impact']}</b>",
+        f"   Tech: <b>{safe_tech}</b> (RSI: {item['rsi']} | 200-DMA: {item['sma200']})",
+        f"   News Impact: <b>{safe_impact}</b>",
     ]
     for action in item["corp_actions"]:
-        block.append(f"   <b>{action}</b>")
+        block.append(f"   <b>{html.escape(action)}</b>")
     for h in item["headlines"]:
-        block.append(f"   <i>{h}</i>")
+        block.append(f"   <i>{html.escape(h)}</i>")
 
     return "\n".join(block) + "\n"
 
@@ -384,6 +391,8 @@ def send_telegram_message(text: str) -> None:
             "disable_web_page_preview": True,
         }
         response = requests.post(url, json=payload, timeout=15)
+        if not response.ok:
+            print(f"Telegram API Error ({response.status_code}): {response.text}")
         response.raise_for_status()
         if idx < len(chunks) - 1:
             time.sleep(0.5)
@@ -428,9 +437,9 @@ def main():
     total_parts = 2 if non_financials else 1
 
     # --- MESSAGE 1: Header + Macro Pulse + Banks, NBFCs & InvITs ---
-    macro_badge = f" | Macro Zone: {', '.join(macro_triggers)}" if macro_triggers else ""
+    macro_badge = f" | Macro Zone: {html.escape(', '.join(macro_triggers))}" if macro_triggers else ""
     trigger_summary = (
-        f"🔔 <b>Triggers:</b> {len(green_stocks)} Buy-Zone (🟢 >=25% MoS) | "
+        f"🔔 <b>Triggers:</b> {len(green_stocks)} Buy-Zone (🟢 &gt;=25% MoS) | "
         f"{len(corp_action_stocks)} Corp Action(s){macro_badge}"
     )
 
