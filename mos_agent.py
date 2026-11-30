@@ -8,13 +8,6 @@ import requests
 import feedparser
 import yfinance as yf
 
-DEFAULT_WATCHLIST = [
-    "TCS.NS", "WIPRO.NS", "INFY.NS",
-    "HDFCBANK.NS", "ICICIBANK.NS", "KARURVYSYA.NS", "FEDERALBNK.NS",
-    "JYOTHYLAB.NS", "ITC.NS", "TATAMOTORS.NS", "M&M.NS",
-    "PGINVIT.NS", "TITAN.NS"
-]
-
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
@@ -39,11 +32,12 @@ CORP_ACTION_KEYWORDS = (
 
 
 def load_watchlist(filename: str = "watchlist.txt") -> list[str]:
-    """Reads NSE tickers from watchlist.txt, ignoring blank lines and # comments."""
+    """Reads NSE tickers exclusively from watchlist.txt, ignoring blank lines and # comments."""
     watchlist_path = Path(__file__).resolve().parent / filename
     if not watchlist_path.exists():
-        print(f"{filename} not found. Falling back to default watchlist.")
-        return DEFAULT_WATCHLIST
+        raise FileNotFoundError(
+            f"Required watchlist file '{filename}' not found at {watchlist_path}."
+        )
 
     tickers = []
     seen = set()
@@ -58,7 +52,12 @@ def load_watchlist(filename: str = "watchlist.txt") -> list[str]:
                 seen.add(line)
                 tickers.append(line)
 
-    return tickers if tickers else DEFAULT_WATCHLIST
+    if not tickers:
+        raise ValueError(
+            f"'{filename}' is empty or contains no valid tickers. Add at least one symbol."
+        )
+
+    return tickers
 
 
 def compute_rsi(closes, period: int = 14) -> float | None:
@@ -75,12 +74,12 @@ def compute_rsi(closes, period: int = 14) -> float | None:
     return round(100 - (100 / (1 + rs)), 1)
 
 
-def get_macro_snapshot(ticker: str, label: str, prefix: str = "₹") -> str:
-    """Fetches price, 20/50-DMA trend, RSI, and directional prediction for ETFs & FX."""
+def get_macro_snapshot(ticker: str, label: str, prefix: str = "₹") -> tuple[str, bool]:
+    """Fetches price, 20/50-DMA trend, RSI, target rates, and whether the asset is in its Consider Rate zone."""
     try:
-        hist = yf.Ticker(ticker).history(period="6mo")
+        hist = yf.Ticker(ticker).history(period="1y")
         if hist.empty or len(hist) < 50:
-            return f"• <b>{label}:</b> Data unavailable"
+            return f"• <b>{label}:</b> Data unavailable", False
 
         closes = hist["Close"]
         curr = float(closes.iloc[-1])
@@ -88,26 +87,40 @@ def get_macro_snapshot(ticker: str, label: str, prefix: str = "₹") -> str:
         chg_pct = ((curr - prev) / prev) * 100
         sma20 = float(closes.tail(20).mean())
         sma50 = float(closes.tail(50).mean())
+        low_52w = float(closes.min())
         rsi = compute_rsi(closes)
 
-        if curr > sma20 > sma50 and (rsi is None or rsi < 70):
+        buy_zone_low = round(low_52w * 0.99, 2)
+        buy_zone_high = round(max(low_52w * 1.02, min(curr * 0.98, sma20 * 0.96)), 2)
+        resistance_rate = round(max(sma50, curr * 1.04), 2)
+
+        in_consider_rate = (
+            curr <= buy_zone_high
+            or curr <= (low_52w * 1.04)
+            or (rsi is not None and rsi <= 35)
+        )
+
+        if in_consider_rate:
+            outlook = "🟢 ATTRACTIVE RATE (In Consider Rate / Accumulate)"
+        elif curr > sma20 > sma50 and (rsi is None or rsi < 70):
             outlook = "📈 LIKELY INCREASE (Uptrend above 20/50-DMA)"
-        elif curr < sma20 < sma50 and (rsi is None or rsi > 30):
+        elif curr < sma20 < sma50:
             outlook = "📉 LIKELY DECREASE (Downtrend below 20/50-DMA)"
         elif rsi is not None and rsi >= 70:
-            outlook = "⚠️ OVERBOUGHT (Pullback risk)"
-        elif rsi is not None and rsi <= 30:
-            outlook = "🟢 OVERSOLD (Rebound zone)"
+            outlook = "⚠️ OVERBOUGHT (Wait for dip)"
         else:
             outlook = "⚖️ SIDEWAYS / CONSOLIDATING"
 
         rsi_str = f" | RSI: {rsi}" if rsi is not None else ""
-        return (
+        text = (
             f"• <b>{label}:</b> {prefix}{curr:.2f} ({chg_pct:+.2f}%){rsi_str}\n"
-            f"  <i>Outlook: {outlook}</i>"
+            f"  <i>Outlook: {outlook}</i>\n"
+            f"  <i>Consider Rate: <b>{prefix}{buy_zone_low:.2f} – {prefix}{buy_zone_high:.2f}</b> "
+            f"(52W Low: {prefix}{low_52w:.2f} | Resistance: {prefix}{resistance_rate:.2f})</i>"
         )
+        return text, in_consider_rate
     except Exception as e:
-        return f"• <b>{label}:</b> Error ({e})"
+        return f"• <b>{label}:</b> Error ({e})", False
 
 
 def fetch_rss_entries(company_name: str, ticker: str) -> list:
@@ -313,12 +326,23 @@ def analyze_stock(ticker: str) -> dict | None:
 
 
 def format_stock_block(item: dict) -> str:
-    """Formats a single equity card using sector-appropriate metrics and technical entry signals."""
-    status_icon = "🟢" if (item["mos"] > 0 and item["quality_pass"]) else "🟡" if item["mos"] > -15 else "🔴"
+    """Formats a single equity card with a 25%–30% Margin of Safety target accumulation range."""
+    status_icon = "🟢" if (item["mos"] >= 25.0 and item["quality_pass"]) else "🟡" if item["mos"] > 0 else "🔴"
     metric_str = f"P/B: {item['pb']}x" if item["is_financial"] else f"D/E: {item['de']}"
+
+    buy_zone_low = round(item["ceiling"] * 0.70, 2)
+    buy_zone_high = round(item["ceiling"] * 0.75, 2)
+
+    if item["price"] <= buy_zone_high:
+        zone_badge = "🎯 >=25% MoS BUY ZONE"
+    elif item["price"] <= item["ceiling"]:
+        zone_badge = "🟡 UNDERVALUED (<25% MoS)"
+    else:
+        zone_badge = "⏳ ABOVE CEILING"
 
     block = [
         f"{status_icon} <b>{item['ticker']}</b> — ₹{item['price']} (Ceiling: ₹{item['ceiling']} | {item['basis']})",
+        f"   Target Accumulate (25–30% MoS): <b>₹{buy_zone_low:.2f} – ₹{buy_zone_high:.2f}</b> [{zone_badge}]",
         f"   MoS: <b>{item['mos']}%</b> | ROE: {item['roe']}% | {metric_str} | Div: {item['div_yield']}%",
         f"   Tech: <b>{item['tech_signal']}</b> (RSI: {item['rsi']} | 200-DMA: {item['sma200']})",
         f"   News Impact: <b>{item['news_impact']}</b>",
@@ -372,13 +396,27 @@ def main():
         data = analyze_stock(ticker)
         if data:
             results.append(data)
-        # Gentle pacing to avoid Yahoo Finance 429 rate limits in GitHub Actions
         time.sleep(0.3)
 
-    green_stocks = [r for r in results if r["mos"] > 0 and r["quality_pass"]]
+    # Evaluate Macro & Commodities so Consider Rate hits also trigger Telegram alerts
+    macro_specs = [
+        ("INR=X", "USD / INR Rate", "USD/INR"),
+        ("GOLDBEES.NS", "Gold BeES ETF", "Gold BeES"),
+        ("SILVERBEES.NS", "Silver BeES ETF", "Silver BeES"),
+    ]
+    macro_blocks = ["<b>1️⃣ 🌐 MACRO &amp; COMMODITIES (Trend &amp; RSI)</b>"]
+    macro_triggers = []
+
+    for ticker, label, short_name in macro_specs:
+        block_text, is_triggered = get_macro_snapshot(ticker, label, prefix="₹")
+        macro_blocks.append(block_text)
+        if is_triggered:
+            macro_triggers.append(short_name)
+
+    green_stocks = [r for r in results if r["mos"] >= 25.0 and r["quality_pass"]]
     corp_action_stocks = [r for r in results if r["corp_actions"]]
 
-    if not green_stocks and not corp_action_stocks:
+    if not green_stocks and not corp_action_stocks and not macro_triggers:
         print(
             f"No actionable triggers found ({len(results)}/{len(watchlist)} scanned). "
             "Suppressing Telegram alert."
@@ -390,21 +428,16 @@ def main():
     total_parts = 2 if non_financials else 1
 
     # --- MESSAGE 1: Header + Macro Pulse + Banks, NBFCs & InvITs ---
+    macro_badge = f" | Macro Zone: {', '.join(macro_triggers)}" if macro_triggers else ""
     trigger_summary = (
-        f"🔔 <b>Triggers:</b> {len(green_stocks)} Buy-Zone (🟢) | "
-        f"{len(corp_action_stocks)} Corp Action(s)"
+        f"🔔 <b>Triggers:</b> {len(green_stocks)} Buy-Zone (🟢 >=25% MoS) | "
+        f"{len(corp_action_stocks)} Corp Action(s){macro_badge}"
     )
-
-    macro_section = "\n".join([
-        "<b>1️⃣ 🌐 MACRO &amp; COMMODITIES (Trend &amp; RSI)</b>",
-        get_macro_snapshot("INR=X", "USD / INR Rate", prefix="₹"),
-        get_macro_snapshot("GOLDBEES.NS", "Gold BeES ETF", prefix="₹"),
-    ])
 
     msg1_lines = [
         f"<b>📊 NSE Multi-Asset &amp; MoS Scan ({len(results)}/{len(watchlist)}) — Part 1/{total_parts}</b>",
         trigger_summary + "\n",
-        macro_section + "\n",
+        "\n".join(macro_blocks) + "\n",
     ]
 
     if financials:
