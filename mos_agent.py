@@ -35,9 +35,13 @@ CORP_ACTION_KEYWORDS = (
 WORKING_CAPITAL_HEAVY_KEYWORDS = ("auto", "vehicle", "jewelry", "jewellery", "luxury")
 
 
+def get_watchlist_path(filename: str = "watchlist.txt") -> Path:
+    return Path(__file__).resolve().parent / filename
+
+
 def load_watchlist(filename: str = "watchlist.txt") -> list[str]:
     """Reads NSE tickers exclusively from watchlist.txt, ignoring blank lines and # comments."""
-    watchlist_path = Path(__file__).resolve().parent / filename
+    watchlist_path = get_watchlist_path(filename)
     if not watchlist_path.exists():
         raise FileNotFoundError(
             f"Required watchlist file '{filename}' not found at {watchlist_path}."
@@ -62,6 +66,32 @@ def load_watchlist(filename: str = "watchlist.txt") -> list[str]:
         )
 
     return tickers
+
+
+def add_to_watchlist(symbol: str, filename: str = "watchlist.txt") -> None:
+    """Appends a clean NSE ticker to watchlist.txt while preserving existing section comments."""
+    watchlist_path = get_watchlist_path(filename)
+    clean_sym = symbol.replace(".NS", "").strip().upper()
+    existing_text = watchlist_path.read_text(encoding="utf-8") if watchlist_path.exists() else ""
+    prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+    with watchlist_path.open("a", encoding="utf-8") as f:
+        f.write(f"{prefix}{clean_sym}\n")
+
+
+def remove_from_watchlist(symbol: str, filename: str = "watchlist.txt") -> None:
+    """Removes a ticker from watchlist.txt while preserving comments and formatting."""
+    watchlist_path = get_watchlist_path(filename)
+    if not watchlist_path.exists():
+        return
+    target = symbol.replace(".NS", "").strip().upper()
+    new_lines = []
+    with watchlist_path.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            code_part = raw_line.split("#", 1)[0].strip().upper().replace(".NS", "")
+            if code_part == target:
+                continue
+            new_lines.append(raw_line.rstrip("\n"))
+    watchlist_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
 def compute_rsi(closes, period: int = 14) -> float | None:
@@ -98,7 +128,6 @@ def get_macro_snapshot(
         if hist.empty or "Close" not in hist:
             return f"• <b>{safe_label}:</b> Data unavailable", False
 
-        # Drop trailing/intraday NaN rows (common on NSE ETFs like GOLDBEES.NS and SILVERBEES.NS)
         closes = hist["Close"].dropna()
         if len(closes) < 50:
             return f"• <b>{safe_label}:</b> Insufficient clean history", False
@@ -150,6 +179,49 @@ def get_macro_snapshot(
         return text, in_consider_rate
     except Exception as e:
         return f"• <b>{safe_label}:</b> Error ({html.escape(str(e))})", False
+
+
+def build_macro_report() -> tuple[list[str], list[str]]:
+    """Builds the Macro, COMEX Futures, and BeES ETF pulse block."""
+    usd_inr_rate = 84.40
+    try:
+        fx_hist = yf.Ticker("INR=X").history(period="5d")
+        if not fx_hist.empty and "Close" in fx_hist:
+            fx_closes = fx_hist["Close"].dropna()
+            if not fx_closes.empty:
+                val = float(fx_closes.iloc[-1])
+                if not math.isnan(val) and val > 0:
+                    usd_inr_rate = val
+    except Exception:
+        pass
+
+    # Conversion factors from USD/troy oz (31.1035g) to INR/10g and INR/1kg
+    gold_10g_mult = (usd_inr_rate / 31.1035) * 10.0
+    silver_1kg_mult = (usd_inr_rate / 31.1035) * 1000.0
+
+    macro_specs = [
+        ("INR=X", "USD / INR Rate", "USD/INR", "₹", None, ""),
+        ("GC=F", "Gold Futures (COMEX)", "Gold Futures", "$", gold_10g_mult, "/10g"),
+        ("SI=F", "Silver Futures (COMEX)", "Silver Futures", "$", silver_1kg_mult, "/kg"),
+        ("GOLDBEES.NS", "Gold BeES ETF", "Gold BeES", "₹", None, ""),
+        ("SILVERBEES.NS", "Silver BeES ETF", "Silver BeES", "₹", None, ""),
+    ]
+    macro_blocks = ["<b>1️⃣ 🌐 MACRO, FUTURES &amp; COMMODITIES (Trend &amp; RSI)</b>"]
+    macro_triggers = []
+
+    for ticker, label, short_name, prefix, conv_mult, unit in macro_specs:
+        block_text, is_triggered = get_macro_snapshot(
+            ticker,
+            label,
+            prefix=prefix,
+            inr_conv_multiplier=conv_mult,
+            inr_unit=unit,
+        )
+        macro_blocks.append(block_text)
+        if is_triggered:
+            macro_triggers.append(short_name)
+
+    return macro_blocks, macro_triggers
 
 
 def fetch_rss_entries(company_name: str, ticker: str) -> list:
@@ -259,7 +331,7 @@ def get_corporate_actions(stock: yf.Ticker, info: dict, rss_entries: list) -> li
 
 
 def analyze_stock(ticker: str) -> dict | None:
-    """Evaluates NSE assets using ROE-scaled bank ceilings, 19x EPS for asset-light compounders, and Graham Number."""
+    """Evaluates NSE assets using ROE-scaled bank ceilings, 19x EPS, Graham Number, and 0.85x BVPS cyclical fallback."""
     try:
         stock = yf.Ticker(ticker)
         info = stock.info
@@ -326,36 +398,41 @@ def analyze_stock(ticker: str) -> dict | None:
             if div_yield <= 0:
                 fail_reasons.append("No Dividend")
         else:
-            if not eps or math.isnan(float(eps)) or float(eps) <= 0:
-                return None
-
-            eps = float(eps)
-            is_asset_light = (
-                roe_pct is not None
-                and roe_pct >= 25.0
-                and de_clean is not None
-                and de_clean <= 0.20
-            )
-
-            if is_asset_light:
-                ceiling = 19.0 * eps
-                valuation_basis = "19x EPS (Asset-Light)"
-                req_mos = 15.0
-                max_pe = 20.0
-            else:
-                ceiling = math.sqrt(22.5 * eps * bvps)
-                valuation_basis = "Graham Number"
-                req_mos = 25.0
-                max_pe = 15.0
-
-            # Allow up to 1.5x D/E for Gold Jewellery (GML) & Auto working capital; 1.0x for others
             ind_lower = f"{sector} {industry}".lower()
             max_de = 1.5 if any(k in ind_lower for k in WORKING_CAPITAL_HEAVY_KEYWORDS) else 1.0
 
-            if pe_val is None or pe_val > max_pe:
-                fail_reasons.append(f"P/E {pe_val}x > {int(max_pe)}" if pe_val is not None else "No P/E")
-            if roe_pct is None or roe_pct < 12.0:
-                fail_reasons.append(f"ROE {roe_pct:.1f}% < 12%" if roe_pct is not None else "No ROE")
+            has_positive_eps = (eps is not None and not math.isnan(float(eps)) and float(eps) > 0)
+
+            if not has_positive_eps:
+                ceiling = 0.85 * bvps
+                valuation_basis = "0.85x BVPS (Neg EPS Fallback)"
+                req_mos = 25.0
+                fail_reasons.append("Negative TTM EPS")
+            else:
+                eps_val = float(eps)
+                is_asset_light = (
+                    roe_pct is not None
+                    and roe_pct >= 25.0
+                    and de_clean is not None
+                    and de_clean <= 0.20
+                )
+
+                if is_asset_light:
+                    ceiling = 19.0 * eps_val
+                    valuation_basis = "19x EPS (Asset-Light)"
+                    req_mos = 15.0
+                    max_pe = 20.0
+                else:
+                    ceiling = math.sqrt(22.5 * eps_val * bvps)
+                    valuation_basis = "Graham Number"
+                    req_mos = 25.0
+                    max_pe = 15.0
+
+                if pe_val is None or pe_val > max_pe:
+                    fail_reasons.append(f"P/E {pe_val}x > {int(max_pe)}" if pe_val is not None else "No P/E")
+                if roe_pct is None or roe_pct < 12.0:
+                    fail_reasons.append(f"ROE {roe_pct:.1f}% < 12%" if roe_pct is not None else "No ROE")
+
             if de_clean is not None and de_clean > max_de:
                 fail_reasons.append(f"D/E {de_clean:.2f} > {max_de}")
             if current_ratio is not None and not math.isnan(float(current_ratio)) and float(current_ratio) < 1.5:
@@ -434,7 +511,6 @@ def format_stock_block(item: dict) -> str:
     status_icon = "🟢" if is_buy else "🟡" if item["mos"] > 0 else "🔴"
     metric_str = f"P/B: {item['pb']}x" if item["is_financial"] else f"D/E: {item['de']}"
 
-    # Target Accumulation Band: [req_mos]% to [req_mos + 5]% discount below ceiling
     high_mult = 1.0 - (req_mos / 100.0)
     low_mult = 1.0 - ((req_mos + 5.0) / 100.0)
     buy_zone_low = round(item["ceiling"] * low_mult, 2)
@@ -449,6 +525,9 @@ def format_stock_block(item: dict) -> str:
     else:
         zone_badge = "⏳ ABOVE CEILING"
 
+    pe_str = f"{item['pe']}x" if item["pe"] != "N/A" else "N/A"
+    roe_str = f"{item['roe']}%" if item["roe"] != "N/A" else "N/A"
+
     safe_ticker = html.escape(str(item["ticker"]))
     safe_basis = html.escape(str(item["basis"]))
     safe_defensive = html.escape(str(item["defensive_badge"]))
@@ -459,7 +538,7 @@ def format_stock_block(item: dict) -> str:
         f"{status_icon} <b>{safe_ticker}</b> — ₹{item['price']} (Ceiling: ₹{item['ceiling']} | {safe_basis})",
         f"   Defensive Check: <b>{safe_defensive}</b>",
         f"   Target Accumulate ({int(req_mos)}–{int(req_mos + 5)}% MoS): <b>₹{buy_zone_low:.2f} – ₹{buy_zone_high:.2f}</b> [{zone_badge}]",
-        f"   MoS: <b>{item['mos']}%</b> | P/E: <b>{item['pe']}x</b> | ROE: {item['roe']}% | {metric_str} | Div: {item['div_yield']}%",
+        f"   MoS: <b>{item['mos']}%</b> | P/E: <b>{pe_str}</b> | ROE: {roe_str} | {metric_str} | Div: {item['div_yield']}%",
         f"   Tech: <b>{safe_tech}</b> (RSI: {item['rsi']} | 200-DMA: {item['sma200']})",
         f"   News Impact: <b>{safe_impact}</b>",
     ]
@@ -507,7 +586,126 @@ def send_telegram_message(text: str) -> None:
             time.sleep(0.5)
 
 
+def process_telegram_commands() -> bool:
+    """Polls unread Telegram commands from your authorized chat_id. Returns True if /scan was requested."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    force_scan = False
+    try:
+        resp = requests.get(url, params={"timeout": 5}, timeout=10)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not payload.get("ok"):
+            return False
+
+        updates = payload.get("result", [])
+        if not updates:
+            return False
+
+        highest_update_id = updates[-1]["update_id"]
+        watchlist = load_watchlist()
+
+        for upd in updates:
+            msg = upd.get("message") or {}
+            chat_id = str(msg.get("chat", {}).get("id", ""))
+            text = (msg.get("text") or "").strip()
+
+            # Security gate: process commands only from your authorized TELEGRAM_CHAT_ID
+            if chat_id != str(TELEGRAM_CHAT_ID) or not text.startswith("/"):
+                continue
+
+            parts = text.split()
+            cmd = parts[0].split("@")[0].lower()
+            arg = parts[1].upper().replace(".NS", "") if len(parts) > 1 else ""
+
+            if cmd == "/check" and arg:
+                send_telegram_message(f"🔍 Checking <b>{html.escape(arg)}</b>...")
+                result = analyze_stock(f"{arg}.NS")
+                if result:
+                    send_telegram_message(format_stock_block(result))
+                else:
+                    send_telegram_message(
+                        f"⚠️ Could not retrieve valid fundamentals for <b>{html.escape(arg)}</b>."
+                    )
+
+            elif cmd == "/macro":
+                macro_blocks, _ = build_macro_report()
+                send_telegram_message("\n".join(macro_blocks))
+
+            elif cmd == "/list":
+                symbols = [t.replace(".NS", "") for t in watchlist]
+                send_telegram_message(
+                    f"📋 <b>Active Watchlist ({len(symbols)}):</b>\n<code>{', '.join(symbols)}</code>"
+                )
+
+            elif cmd == "/add" and arg:
+                ns_symbol = f"{arg}.NS"
+                if ns_symbol in watchlist:
+                    send_telegram_message(
+                        f"ℹ️ <b>{html.escape(arg)}</b> is already in <code>watchlist.txt</code>."
+                    )
+                else:
+                    test_data = analyze_stock(ns_symbol)
+                    if not test_data:
+                        send_telegram_message(
+                            f"❌ Invalid or unsupported NSE ticker: <b>{html.escape(arg)}</b>"
+                        )
+                    else:
+                        add_to_watchlist(arg)
+                        watchlist.append(ns_symbol)
+                        send_telegram_message(
+                            f"✅ Added <b>{html.escape(arg)}</b> to <code>watchlist.txt</code>.\n\n"
+                            + format_stock_block(test_data)
+                        )
+
+            elif cmd == "/remove" and arg:
+                ns_symbol = f"{arg}.NS"
+                if ns_symbol not in watchlist:
+                    send_telegram_message(
+                        f"ℹ️ <b>{html.escape(arg)}</b> was not found in <code>watchlist.txt</code>."
+                    )
+                elif len(watchlist) <= 1:
+                    send_telegram_message(
+                        "⚠️ Cannot remove the last remaining ticker from <code>watchlist.txt</code>."
+                    )
+                else:
+                    remove_from_watchlist(arg)
+                    watchlist = [t for t in watchlist if t != ns_symbol]
+                    send_telegram_message(
+                        f"🗑️ Removed <b>{html.escape(arg)}</b> from <code>watchlist.txt</code>."
+                    )
+
+            elif cmd == "/scan":
+                force_scan = True
+                send_telegram_message("🚀 Running full Defensive Investor scan now...")
+
+            elif cmd in ("/start", "/help"):
+                help_text = (
+                    "<b>🤖 NSE Defensive Bot Commands</b>\n"
+                    "• <code>/check SYMBOL</code> — Instant valuation &amp; MoS card\n"
+                    "• <code>/macro</code> — Live USD/INR, Gold/Silver Futures &amp; BeES\n"
+                    "• <code>/scan</code> — Run full watchlist scan immediately\n"
+                    "• <code>/list</code> — View all symbols in watchlist.txt\n"
+                    "• <code>/add SYMBOL</code> — Add NSE ticker to watchlist\n"
+                    "• <code>/remove SYMBOL</code> — Remove NSE ticker from watchlist"
+                )
+                send_telegram_message(help_text)
+
+        # Acknowledge processed updates on Telegram servers so they do not repeat
+        requests.get(url, params={"offset": highest_update_id + 1}, timeout=10)
+    except Exception as e:
+        print(f"Telegram command polling error: {e}")
+
+    return force_scan
+
+
 def main():
+    # 1. Process any pending Telegram commands (/check, /macro, /add, /remove, /list, /scan)
+    force_scan = process_telegram_commands()
+
+    # 2. Load current watchlist (reflecting any /add or /remove updates just processed)
     watchlist = load_watchlist()
     results = []
     for ticker in watchlist:
@@ -516,44 +714,7 @@ def main():
             results.append(data)
         time.sleep(0.3)
 
-    # Fetch NaN-cleaned live USD/INR first to compute INR/10g and INR/1kg equivalents for Gold & Silver Futures
-    usd_inr_rate = 84.40
-    try:
-        fx_hist = yf.Ticker("INR=X").history(period="5d")
-        if not fx_hist.empty and "Close" in fx_hist:
-            fx_closes = fx_hist["Close"].dropna()
-            if not fx_closes.empty:
-                val = float(fx_closes.iloc[-1])
-                if not math.isnan(val) and val > 0:
-                    usd_inr_rate = val
-    except Exception:
-        pass
-
-    # Conversion factors from USD/troy oz (31.1035g) to INR/10g and INR/1kg
-    gold_10g_mult = (usd_inr_rate / 31.1035) * 10.0
-    silver_1kg_mult = (usd_inr_rate / 31.1035) * 1000.0
-
-    macro_specs = [
-        ("INR=X", "USD / INR Rate", "USD/INR", "₹", None, ""),
-        ("GC=F", "Gold Futures (COMEX)", "Gold Futures", "$", gold_10g_mult, "/10g"),
-        ("SI=F", "Silver Futures (COMEX)", "Silver Futures", "$", silver_1kg_mult, "/kg"),
-        ("GOLDBEES.NS", "Gold BeES ETF", "Gold BeES", "₹", None, ""),
-        ("SILVERBEES.NS", "Silver BeES ETF", "Silver BeES", "₹", None, ""),
-    ]
-    macro_blocks = ["<b>1️⃣ 🌐 MACRO, FUTURES &amp; COMMODITIES (Trend &amp; RSI)</b>"]
-    macro_triggers = []
-
-    for ticker, label, short_name, prefix, conv_mult, unit in macro_specs:
-        block_text, is_triggered = get_macro_snapshot(
-            ticker,
-            label,
-            prefix=prefix,
-            inr_conv_multiplier=conv_mult,
-            inr_unit=unit,
-        )
-        macro_blocks.append(block_text)
-        if is_triggered:
-            macro_triggers.append(short_name)
+    macro_blocks, macro_triggers = build_macro_report()
 
     # Include stocks that are EITHER in the Defensive Buy-Zone OR have an active Corporate Action
     green_stocks = [r for r in results if r["mos"] >= r["req_mos"] and r["defensive_pass"]]
@@ -563,7 +724,7 @@ def main():
         if (r["mos"] >= r["req_mos"] and r["defensive_pass"]) or r["corp_actions"]
     ]
 
-    if not actionable_stocks and not macro_triggers:
+    if not actionable_stocks and not macro_triggers and not force_scan:
         print(
             f"No Buy-Zone stocks, Corporate Actions, or Macro triggers found ({len(results)}/{len(watchlist)} scanned). "
             "Suppressing Telegram alert."
