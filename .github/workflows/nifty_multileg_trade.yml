@@ -2,15 +2,15 @@ name: Nifty 50 Multi-Leg Options Agent
 
 on:
   schedule:
-    # Starts the daily chain at 09:15 AM IST (03:45 UTC) + backup triggers every 30m
-    - cron: '45 3 * * 1-5'
-    - cron: '15,45 4-9 * * 1-5'
+    # Starts at 09:17 AM IST (03:47 UTC) + staggered backup triggers (2-min offset from directional agent)
+    - cron: '47 3 * * 1-5'
+    - cron: '17,47 4-9 * * 1-5'
   workflow_dispatch:
     inputs:
       test_mode:
         description: 'Force single test scan and send Telegram chart now'
         required: false
-        default: 'true'
+        default: 'false'
         type: boolean
       chain_next:
         description: 'Automatically trigger next 15m burst during market hours'
@@ -44,7 +44,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Nifty Multi-Leg Agent
+      - name: Run Nifty Multi-Leg Paper Trading 15m Burst
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -56,7 +56,7 @@ jobs:
             python -u nifty_multileg_agent.py --burst-minutes 15
           fi
 
-      - name: Commit updated multileg_trades.db
+      - name: Commit updated multileg_trades.db safely
         if: always()
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
@@ -64,8 +64,11 @@ jobs:
           git add multileg_trades.db
           if ! git diff --staged --quiet; then
             git commit -m "chore: update multileg_trades.db [skip ci]"
-            git pull --rebase origin "${{ github.ref_name }}"
-            git push
+            for i in 1 2 3; do
+              git pull --rebase origin "${{ github.ref_name }}" && git push && break
+              echo "Push conflict on multileg_trades.db, retrying ($i/3)..."
+              sleep 3
+            done
           else
             echo "No changes to multileg_trades.db."
           fi
@@ -73,13 +76,16 @@ jobs:
       - name: Chain next 15m burst if NSE market is still open
         if: always() && github.event.inputs.test_mode != 'true' && github.event.inputs.chain_next != 'false'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GH_WORKFLOW_PAT || github.token }}
         run: |
           IST_DAY=$(TZ="Asia/Kolkata" date +%u)
           IST_HHMM=$(TZ="Asia/Kolkata" date +%H%M)
+          WORKFLOW_FILE=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          echo "IST Day: $IST_DAY | Time: $IST_HHMM | Workflow: $WORKFLOW_FILE"
+
           if [ "$IST_DAY" -le 5 ] && [ "$IST_HHMM" -ge "0915" ] && [ "$IST_HHMM" -lt "1530" ]; then
             echo "NSE market is open. Dispatching next multi-leg burst..."
-            gh workflow run "nifty_multileg_trade.yml" --ref "${{ github.ref_name }}" -f chain_next=true -f test_mode=false
+            gh workflow run "$WORKFLOW_FILE" --ref "${{ github.ref_name }}" -f chain_next=true -f test_mode=false
           else
             echo "NSE market is closed. Ending multi-leg chain for today."
           fi
