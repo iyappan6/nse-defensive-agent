@@ -1,24 +1,22 @@
-
 name: Nifty 50 Single-Leg CE/PE Paper Agent (₹1L Cap)
 
 on:
   schedule:
-    # NSE: 09:15–15:30 IST, Monday-Friday
+    # Covers NSE hours (09:15–15:30 IST = 03:45–10:00 UTC), Mon-Fri
     - cron: '45 3 * * 1-5'
     - cron: '0,15,30,45 4-9 * * 1-5'
     - cron: '0,15 10 * * 1-5'
-
   workflow_dispatch:
     inputs:
       test_mode:
-        description: 'Force single Nifty CE/PE test scan and send Telegram chart'
+        description: 'Force single Nifty CE/PE test scan and send Telegram chart now'
         required: false
-        default: false
+        default: 'false'
         type: boolean
       chain_next:
-        description: 'Automatically trigger next 15m burst'
+        description: 'Automatically trigger next 15m burst during NSE market hours'
         required: false
-        default: true
+        default: 'true'
         type: boolean
 
 permissions:
@@ -29,7 +27,6 @@ jobs:
   run-nifty-paper:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-
     concurrency:
       group: nifty-paper-agent-chain
       cancel-in-progress: false
@@ -42,236 +39,88 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # ----------------------------------------
-      # RUN SCANNER
-      # ----------------------------------------
-      - name: Run Nifty CE/PE Paper Scanner
-        id: scanner
+      - name: Run Nifty CE/PE Paper Scanner 15m Burst
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SEND_HOLD_ALERTS: "false"
-        shell: bash
         run: |
-          set +e
-
-          if [ "${{ inputs.test_mode }}" == "true" ]; then
-            python -u nifty_paper_agent.py --test 2>&1 | tee scanner.log
+          if [ "${{ github.event.inputs.test_mode }}" == "true" ]; then
+            python -u nifty_paper_agent.py --test
           else
-            python -u nifty_paper_agent.py --burst-minutes 15 2>&1 | tee scanner.log
+            python -u nifty_paper_agent.py --burst-minutes 15
           fi
 
-          RESULT=${PIPESTATUS[0]}
-
-          echo "exit_code=$RESULT" >> "$GITHUB_OUTPUT"
-
-          exit "$RESULT"
-
-      # ----------------------------------------
-      # COMMIT PAPER DATABASE
-      # ----------------------------------------
       - name: Commit and push paper_trades.db safely
         id: db_commit
         if: always()
-        shell: bash
         run: |
           if [ ! -f "paper_trades.db" ]; then
-            echo "Database does not exist."
+            echo "paper_trades.db does not exist yet; nothing to commit."
             echo "db_changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          git config --local user.email \
-            "github-actions[bot]@users.noreply.github.com"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
 
           git add -f paper_trades.db
-
           if git diff --staged --quiet; then
-            echo "No database changes."
+            echo "No changes in paper_trades.db to commit."
             echo "db_changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           echo "db_changed=true" >> "$GITHUB_OUTPUT"
-
           git commit -m "chore: update paper_trades.db [skip ci]"
 
           for i in 1 2 3 4; do
-            if git push origin HEAD:"${GITHUB_REF_NAME}"; then
-              echo "Database pushed successfully."
+            if git push origin HEAD:"${{ github.ref_name }}"; then
+              echo "Successfully pushed paper_trades.db."
               exit 0
             fi
-
-            echo "Push retry $i..."
-
-            git pull --rebase --autostash \
-              origin "${GITHUB_REF_NAME}" || {
-                git rebase --abort || true
-                git fetch origin "${GITHUB_REF_NAME}"
-                git reset --soft "origin/${GITHUB_REF_NAME}"
-                git add -f paper_trades.db
-                git commit -m "chore: update paper_trades.db [skip ci]"
-              }
-
+            echo "Push conflict detected (attempt $i/4). Rebasing and retrying..."
+            git pull --rebase --autostash origin "${{ github.ref_name }}" || {
+              git rebase --abort || true
+              git fetch origin "${{ github.ref_name }}"
+              git reset --soft "origin/${{ github.ref_name }}"
+              git add -f paper_trades.db
+              git commit -m "chore: update paper_trades.db [skip ci]"
+            }
             sleep $((i * 2))
           done
 
-          echo "Database push failed."
+          echo "Failed to push paper_trades.db after 4 attempts."
           exit 1
 
-      # ----------------------------------------
-      # TELEGRAM + GITHUB SUMMARY
-      # ----------------------------------------
-      - name: Send Nifty Agent Execution Summary
-        if: always()
+      - name: Send Live Portfolio Summary on Trade Open/Close
+        if: always() && steps.db_commit.outputs.db_changed == 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SCAN_STATUS: ${{ steps.scanner.outcome }}
-          SCAN_EXIT_CODE: ${{ steps.scanner.outputs.exit_code }}
-          DB_STATUS: ${{ steps.db_commit.outcome }}
-          DB_CHANGED: ${{ steps.db_commit.outputs.db_changed }}
-          TEST_MODE: ${{ inputs.test_mode }}
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os
-          import json
-          import urllib.request
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
+        run: python -u send_trade_summary.py
 
-          now = datetime.now(ZoneInfo("Asia/Kolkata"))
-
-          scan_status = os.getenv("SCAN_STATUS", "unknown")
-          exit_code = os.getenv("SCAN_EXIT_CODE", "unknown")
-          db_status = os.getenv("DB_STATUS", "unknown")
-          db_changed = os.getenv("DB_CHANGED", "false")
-          test_mode = os.getenv("TEST_MODE", "false")
-
-          icon = "✅" if scan_status == "success" else "❌"
-
-          log = ""
-          if os.path.exists("scanner.log"):
-              with open("scanner.log", encoding="utf-8", errors="replace") as f:
-                  lines = f.readlines()
-                  log = "".join(lines[-12:]).strip()
-
-          message = f"""
-          {icon} NIFTY 50 PAPER AGENT SUMMARY
-
-          📅 Date: {now.strftime('%d-%m-%Y')}
-          🕒 Time: {now.strftime('%H:%M:%S IST')}
-
-          ━━━━━━━━━━━━━━━━━
-          SCANNER STATUS
-          ━━━━━━━━━━━━━━━━━
-
-          Status: {scan_status.upper()}
-          Exit Code: {exit_code}
-          Test Mode: {test_mode}
-
-          ━━━━━━━━━━━━━━━━━
-          DATABASE STATUS
-          ━━━━━━━━━━━━━━━━━
-
-          Commit Step: {db_status}
-          Database Changed: {db_changed}
-
-          ━━━━━━━━━━━━━━━━━
-          RECENT SCANNER OUTPUT
-          ━━━━━━━━━━━━━━━━━
-
-          {log if log else 'No scanner output available.'}
-
-          ━━━━━━━━━━━━━━━━━
-          NIFTY PAPER AGENT
-          GitHub Actions
-          """.strip()
-
-          # GitHub Actions summary
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("# Nifty 50 Paper Agent Summary\n\n")
-              f.write(f"- Date: {now.strftime('%d-%m-%Y %H:%M:%S IST')}\n")
-              f.write(f"- Scanner: **{scan_status.upper()}**\n")
-              f.write(f"- Exit code: `{exit_code}`\n")
-              f.write(f"- Test mode: `{test_mode}`\n")
-              f.write(f"- Database commit: `{db_status}`\n")
-              f.write(f"- Database changed: `{db_changed}`\n")
-              f.write("\n## Recent Scanner Output\n\n")
-              f.write("```text\n")
-              f.write(log[-5000:] if log else "No output")
-              f.write("\n```\n")
-
-          # Telegram notification
-          token = os.getenv("TELEGRAM_BOT_TOKEN")
-          chat_id = os.getenv("TELEGRAM_CHAT_ID")
-
-          if token and chat_id:
-              url = f"https://api.telegram.org/bot{token}/sendMessage"
-
-              payload = {
-                  "chat_id": chat_id,
-                  "text": message[-3900:],
-                  "disable_web_page_preview": True
-              }
-
-              request = urllib.request.Request(
-                  url,
-                  data=json.dumps(payload).encode("utf-8"),
-                  headers={"Content-Type": "application/json"},
-                  method="POST"
-              )
-
-              try:
-                  with urllib.request.urlopen(request, timeout=15) as response:
-                      print("Telegram summary sent:", response.status)
-              except Exception as e:
-                  print("Telegram summary failed:", str(e))
-          else:
-              print("Telegram credentials unavailable.")
-
-          PY
-
-      # ----------------------------------------
-      # CHAIN NEXT 15-MINUTE RUN
-      # ----------------------------------------
-      - name: Chain next 15m burst if NSE market is open
-        if: >-
-          always() &&
-          steps.scanner.outcome == 'success' &&
-          github.event.inputs.test_mode != 'true' &&
-          github.event.inputs.chain_next != 'false'
+      - name: Chain next 15m burst if NSE market is still open
+        if: always() && github.event.inputs.test_mode != 'true' && github.event.inputs.chain_next != 'false'
         env:
           GH_TOKEN: ${{ secrets.GH_WORKFLOW_PAT || github.token }}
-        shell: bash
         run: |
           IST_DAY=$(TZ="Asia/Kolkata" date +%u)
           IST_HHMM=$(TZ="Asia/Kolkata" date +%H%M)
-
           WORKFLOW_FILE=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          echo "IST Day: $IST_DAY | Time: $IST_HHMM | Workflow: $WORKFLOW_FILE"
 
-          echo "IST Day: $IST_DAY | Time: $IST_HHMM"
-
-          if [ "$IST_DAY" -le 5 ] && \
-             [ "$IST_HHMM" -ge "0915" ] && \
-             [ "$IST_HHMM" -lt "1530" ]; then
-
-            echo "NSE open. Dispatching next burst."
-
-            gh workflow run "$WORKFLOW_FILE" \
-              --ref "${GITHUB_REF_NAME}" \
-              -f chain_next=true \
-              -f test_mode=false
+          if [ "$IST_DAY" -le 5 ] && [ "$IST_HHMM" -ge "0915" ] && [ "$IST_HHMM" -lt "1530" ]; then
+            echo "NSE market is open. Dispatching next 15m Nifty burst..."
+            gh workflow run "$WORKFLOW_FILE" --ref "${{ github.ref_name }}" -f chain_next=true -f test_mode=false
           else
-            echo "NSE closed. Chain stopped."
+            echo "NSE market is closed. Ending Nifty burst chain for today."
           fi
