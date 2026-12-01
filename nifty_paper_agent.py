@@ -39,15 +39,38 @@ DB_PATH = "paper_trades.db"
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 # ==========================================
-# 2. TELEGRAM NOTIFICATION HELPER
+# 2. TELEGRAM NOTIFICATION HELPER (TEXT + PHOTO)
 # ==========================================
-def send_telegram(msg: str):
-    """Sends HTML-formatted trade notifications to Telegram."""
+def send_telegram(msg: str, photo_bytes: bytes = None):
+    """Sends HTML-formatted notifications to Telegram, attaching a PNG chart via sendPhoto when provided."""
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("Telegram credentials missing; skipping notification.")
         return
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    base_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+
+    # Use sendPhoto when chart PNG bytes are provided
+    if photo_bytes:
+        photo_url = f"{base_url}/sendPhoto"
+        # Telegram photo captions are capped at 1024 characters
+        caption = msg if len(msg) <= 1020 else msg[:1017] + "..."
+        files = {
+            "photo": ("nifty_5m_chart.png", photo_bytes, "image/png"),
+        }
+        data = {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "caption": caption,
+            "parse_mode": "HTML",
+        }
+        try:
+            resp = requests.post(photo_url, data=data, files=files, timeout=15)
+            resp.raise_for_status()
+            return
+        except Exception as e:
+            print(f"Telegram sendPhoto failed ({e}); falling back to text message.")
+
+    # Default text-only sendMessage (used for SELL alerts or fallback)
+    text_url = f"{base_url}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": msg,
@@ -55,10 +78,10 @@ def send_telegram(msg: str):
         "disable_web_page_preview": True,
     }
     try:
-        resp = requests.post(url, json=payload, timeout=10)
+        resp = requests.post(text_url, json=payload, timeout=10)
         resp.raise_for_status()
     except Exception as e:
-        print(f"Telegram alert failed: {e}")
+        print(f"Telegram sendMessage failed: {e}")
 
 # ==========================================
 # 3. VIRTUAL LEDGER & DAILY GUARDRAIL QUERIES
@@ -87,7 +110,6 @@ def init_db():
             ai_reasoning TEXT
         )
     """)
-    # Safe migration if upgrading an existing paper_trades.db without 'strategy' column
     c.execute("PRAGMA table_info(trades)")
     cols = [row[1] for row in c.fetchall()]
     if "strategy" not in cols:
@@ -120,14 +142,12 @@ def check_daily_guardrails() -> tuple[bool, str]:
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
 
-    # 1. Check total trades taken today
     c.execute("SELECT COUNT(*) AS cnt FROM trades WHERE timestamp LIKE ?", (f"{today_prefix}%",))
     trades_today = c.fetchone()["cnt"]
     if trades_today >= MAX_TRADES_PER_DAY:
         conn.close()
         return False, f"Daily trade limit reached ({trades_today}/{MAX_TRADES_PER_DAY} trades used today)."
 
-    # 2. Check 30-minute cooldown after a losing stop-loss exit
     c.execute("""
         SELECT exit_timestamp, exit_reason, pnl
         FROM trades
@@ -240,13 +260,12 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     if isinstance(vix_df.columns, pd.MultiIndex):
         vix_df.columns = vix_df.columns.get_level_values(0)
 
-    # Convert index to IST
     if nifty.index.tz is None:
         nifty.index = nifty.index.tz_localize("UTC").tz_convert(IST)
     else:
         nifty.index = nifty.index.tz_convert(IST)
 
-    # --- A. Previous Day High (PDH) & Previous Day Low (PDL) ---
+    # Previous Day High (PDH) & Previous Day Low (PDL)
     nifty["trade_date"] = nifty.index.date
     unique_dates = sorted(nifty["trade_date"].unique())
     latest_date = unique_dates[-1]
@@ -260,12 +279,12 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
         pdh = round(float(nifty["High"].max()), 2)
         pdl = round(float(nifty["Low"].min()), 2)
 
-    # --- B. 15-Minute Opening Range Breakout (09:15 - 09:30 IST) ---
+    # 15-Minute Opening Range Breakout (09:15 - 09:30 IST)
     today_df = nifty[nifty["trade_date"] == latest_date]
     orb_window = today_df[
         (today_df.index.time >= dt_time(9, 15)) & (today_df.index.time < dt_time(9, 30))
     ]
-    if len(orb_window) >= 3:  # All three 5-min candles (09:15, 09:20, 09:25) formed
+    if len(orb_window) >= 3:
         orb_ready = True
         orb_high = round(float(orb_window["High"].max()), 2)
         orb_low = round(float(orb_window["Low"].min()), 2)
@@ -274,7 +293,7 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
         orb_high = round(float(today_df["High"].max()), 2) if not today_df.empty else pdh
         orb_low = round(float(today_df["Low"].min()), 2) if not today_df.empty else pdl
 
-    # --- C. 5-Minute Indicators (EMA 9/21, RSI 14, ATR 14) ---
+    # 5-Minute Indicators
     nifty["EMA_9"] = nifty["Close"].ewm(span=9, adjust=False).mean()
     nifty["EMA_21"] = nifty["Close"].ewm(span=21, adjust=False).mean()
 
@@ -293,7 +312,7 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     nifty["ATR_14"] = tr.ewm(alpha=1/14, adjust=False).mean()
     nifty["ATR_SMA_20"] = nifty["ATR_14"].rolling(window=20).mean()
 
-    # --- D. 15-Minute Higher-Timeframe Trend Alignment ---
+    # 15-Minute Higher-Timeframe Trend Alignment
     df_15m = nifty.resample("15min").agg({
         "Open": "first",
         "High": "max",
@@ -385,7 +404,6 @@ def generate_chart_image(
     hlines_colors = []
     hlines_styles = []
 
-    # PDH (Green dashed) & PDL (Red dashed)
     if (visible_min - margin) <= pdh <= (visible_max + margin):
         hlines_levels.append(pdh)
         hlines_colors.append("#0f9d58")
@@ -395,7 +413,6 @@ def generate_chart_image(
         hlines_colors.append("#db4437")
         hlines_styles.append("--")
 
-    # ORB High (Teal dotted) & ORB Low (Purple dotted) once 9:30 AM box completes
     if orb_ready:
         if (visible_min - margin) <= orb_high <= (visible_max + margin):
             hlines_levels.append(orb_high)
@@ -490,7 +507,7 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
             response_schema=TradeSignal,
             temperature=0.1,
         ),
-    )  #
+    )
     return TradeSignal.model_validate_json(response.text)
 
 # ==========================================
@@ -511,7 +528,6 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
     target_price = trade["target_price"]
     qty = trade["qty"]
 
-    # Update trailing stop-loss as profit grows
     if current_premium > trade["peak_price"]:
         if (peak_price - entry_price) / entry_price >= TRAIL_TRIGGER_PCT:
             new_sl = round(peak_price * (1 - TRAIL_STEP_PCT), 2)
@@ -644,12 +660,13 @@ def run_paper_agent():
             f"<b>Target (+{int(TARGET_PROFIT_PCT*100)}%):</b> ₹{target_price:.2f}\n"
             f"<b>Initial SL (-{int(INITIAL_SL_PCT*100)}%):</b> ₹{stop_loss:.2f}\n"
             f"<b>Nifty Spot:</b> {snapshot['spot_price']} | <b>15m Trend:</b> {snapshot['trend_15m']}\n"
-            f"<b>ORB Range:</b> {snapshot['orb_low']} – {snapshot['orb_high']} | <b>PDH/PDL:</b> {snapshot['pdh']}/{snapshot['pdl']}\n"
+            f"<b>ORB:</b> {snapshot['orb_low']}–{snapshot['orb_high']} | <b>PDH/PDL:</b> {snapshot['pdh']}/{snapshot['pdl']}\n"
             f"<b>Confidence:</b> {signal.confidence}%\n"
             f"<b>AI Setup:</b> {signal.reasoning}"
         )
         print(buy_msg)
-        send_telegram(buy_msg)
+        # Attaches the rendered mplfinance PNG chart directly to the Telegram BUY alert
+        send_telegram(buy_msg, photo_bytes=chart_bytes)
     else:
         print(f"HOLD ({signal.market_regime}): {signal.reasoning}")
 
