@@ -334,7 +334,7 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     else:
         trend_15m = "NEUTRAL_OR_CHOPPY"
 
-    nifty.dropna(subset=["EMA_9", "EMA_21", "RSI_14", "ATR_14"], inplace=True)
+    nifty = nifty.dropna(subset=["EMA_9", "EMA_21", "RSI_14", "ATR_14"])
 
     latest = nifty.iloc[-1]
     spot = round(float(latest["Close"]), 2)
@@ -467,28 +467,28 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
     prompt = f"""
     You are an institutional intraday Nifty 50 options trader.
     Inspect BOTH the attached 5-minute candlestick chart image:
-      - Blue line = 5m EMA 9 | Orange line = 5m EMA 21
-      - Green dashed = PDH | Red dashed = PDL
-      - Teal dotted = 15m ORB High | Purple dotted = 15m ORB Low
-      - Lower panel = RSI 14
+- Blue line = 5m EMA 9 | Orange line = 5m EMA 21
+- Green dashed = PDH | Red dashed = PDL
+- Teal dotted = 15m ORB High | Purple dotted = 15m ORB Low
+- Lower panel = RSI 14
     AND the live numerical metrics below. Evaluate the market against THREE specific strategies
     and emit BUY_CE, BUY_PE, or HOLD (with strategy="NONE" if holding):
 
     STRATEGY 1: ORB_BREAKOUT (15-Min Opening Range Breakout, valid 09:30 AM - 11:30 AM IST)
-    - Requires orb_ready == true.
-    - BUY_CE: Strong bullish 5m candle closes cleanly above orb_high, Spot > ema_9_5m > ema_21_5m, RSI 14 between 55 and 72, atr_expanding == true, and NOT blocked immediately beneath PDH (points_to_pdh > 20 or already above PDH).
-    - BUY_PE: Strong bearish 5m candle closes cleanly below orb_low, Spot < ema_9_5m < ema_21_5m, RSI 14 between 28 and 45, atr_expanding == true, and NOT blocked immediately above PDL (points_above_pdl > 20 or already below PDL).
+- Requires orb_ready == true.
+- BUY_CE: Strong bullish 5m candle closes cleanly above orb_high, Spot > ema_9_5m > ema_21_5m, RSI 14 between 55 and 72, atr_expanding == true, and NOT blocked immediately beneath PDH (points_to_pdh > 20 or already above PDH).
+- BUY_PE: Strong bearish 5m candle closes cleanly below orb_low, Spot < ema_9_5m < ema_21_5m, RSI 14 between 28 and 45, atr_expanding == true, and NOT blocked immediately above PDL (points_above_pdl > 20 or already below PDL).
 
     STRATEGY 2: MTF_TREND_PULLBACK (Multi-Timeframe Trend Continuation, valid 10:00 AM - 02:45 PM IST)
-    - BUY_CE: trend_15m == "BULLISH" AND 5m ema_9_5m > ema_21_5m. Price pulls back near 5m EMA 9 or EMA 21 and prints a bullish continuation close with RSI 14 between 55 and 70 and atr_expanding == true.
-    - BUY_PE: trend_15m == "BEARISH" AND 5m ema_9_5m < ema_21_5m. Price rallies into 5m EMA 9 or EMA 21 and prints a bearish rejection/continuation close with RSI 14 between 30 and 45 and atr_expanding == true.
+- BUY_CE: trend_15m == "BULLISH" AND 5m ema_9_5m > ema_21_5m. Price pulls back near 5m EMA 9 or EMA 21 and prints a bullish continuation close with RSI 14 between 55 and 70 and atr_expanding == true.
+- BUY_PE: trend_15m == "BEARISH" AND 5m ema_9_5m < ema_21_5m. Price rallies into 5m EMA 9 or EMA 21 and prints a bearish rejection/continuation close with RSI 14 between 30 and 45 and atr_expanding == true.
 
     STRATEGY 3: PDH_PDL_REVERSAL (Liquidity Sweep & Rejection Reversal at Key Levels)
-    - BUY_PE: Price spikes/wicks above PDH (creating a liquidity sweep) but rejects sharply with a long upper wick and closes back BELOW PDH, while RSI 14 > 65 hooks downward.
-    - BUY_CE: Price dips/wicks below PDL (liquidity sweep) but rejects sharply with a long lower wick and closes back ABOVE PDL, while RSI 14 < 35 hooks upward.
+- BUY_PE: Price spikes/wicks above PDH (creating a liquidity sweep) but rejects sharply with a long upper wick and closes back BELOW PDH, while RSI 14 > 65 hooks downward.
+- BUY_CE: Price dips/wicks below PDL (liquidity sweep) but rejects sharply with a long lower wick and closes back ABOVE PDL, while RSI 14 < 35 hooks upward.
 
     GLOBAL HOLD RULES (Strict):
-    - Emit HOLD (strategy="NONE") if India VIX < 10.5, if price is trapped in narrow sideways chop inside the ORB with contracting ATR, or if none of the 3 strategies has a clean high-probability trigger.
+- Emit HOLD (strategy="NONE") if India VIX < 10.5, if price is trapped in narrow sideways chop inside the ORB with contracting ATR, or if none of the 3 strategies has a clean high-probability trigger.
 
     Live Market & Strategy Metrics:
     {json.dumps(snapshot, indent=2)}
@@ -500,7 +500,7 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
     ]
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.8-flash",
         contents=contents,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
