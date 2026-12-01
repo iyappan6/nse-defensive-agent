@@ -28,40 +28,35 @@ socket.setdefaulttimeout(15)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-SEND_HEARTBEAT = os.getenv("SEND_HEARTBEAT", "true").lower() == "true"
 
 EST = ZoneInfo("America/New_York")
 STARTING_CAPITAL = 5000.0          # $5,000 USD virtual balance
-MAX_LONG_PREMIUM_USD = 850.0       # Max $850 (17% of $5k) spent on any single-leg BUY_CALL / BUY_PUT
-MAX_CSP_COLLATERAL_USD = 4000.0    # Max $4,000 (80% of $5k) locked on single-leg SHORT_PUT (stocks <= $40)
+MAX_LONG_PREMIUM_USD = 1500.0      # Max $1,500 (30% of $5k) per single-leg BUY_CALL / BUY_PUT
+MAX_CSP_COLLATERAL_USD = 4000.0    # Max $4,000 (80% of $5k) per single-leg SHORT_PUT (stocks <= $40)
 MAX_CSP_STOCK_PRICE = 40.0
 CONTRACT_MULTIPLIER = 100
 NUM_CONTRACTS = 1
 RISK_FREE_RATE = 0.042
 
-# 39-Stock Watchlist (Mega-Cap Trend Leaders + Sub-$40 CSP Candidates)
+# Focused High-Liquidity Watchlist (Fast, reliable scans without Yahoo rate-limits)
 WATCHLIST_STOCKS = [
-    "AMD", "DELL", "NVDA", "TSLA", "AAPL", "META", "MSFT", "AMZN", "GOOGL", "AVGO", "MU",
-    "PLTR", "NFLX", "COIN", "UBER", "CRM", "JPM", "ORCL", "QCOM", "SMCI", "ARM", "TSM",
-    "SNOW", "SHOP", "BA", "GE", "LLY",
-    "F", "SOFI", "INTC", "BAC", "AAL", "MARA", "RIVN", "SNAP", "PFE", "T", "VZ", "HOOD",
+    "AMD", "DELL", "NVDA", "TSLA", "PLTR", "AAPL", "META", "AMZN", "MSFT", "COIN",
+    "INTC", "SOFI", "F", "BAC", "MARA", "RIVN", "HOOD", "SNAP", "AAL", "PFE",
 ]
 
-TOP_CANDIDATES_PER_CYCLE = 6
-
 # Single-Leg Contract Selection & Validation Thresholds
-MIN_DTE = 3
-MAX_DTE = 14
-TARGET_LONG_DELTA = 0.42           # ~0.42 Delta for single-leg BUY_CALL / BUY_PUT momentum
-TARGET_SHORT_DELTA = 0.22          # ~0.22 Delta for single-leg SHORT_PUT support writes
-MAX_DELTA_DEVIATION = 0.12
-MIN_OPEN_INTEREST = 25
-MAX_BID_ASK_SPREAD_PCT = 0.35
+MIN_DTE = 2
+MAX_DTE = 16
+TARGET_LONG_DELTA = 0.35           # ~0.35 Delta keeps NVDA/AMD/DELL single-leg contracts affordable ($300-$1,200)
+TARGET_SHORT_DELTA = 0.22          # ~0.22 Delta for sub-$40 Cash-Secured Puts
+MAX_DELTA_DEVIATION = 0.15
+MIN_OPEN_INTEREST = 10
+MAX_BID_ASK_SPREAD_PCT = 0.45
 
-# Asymmetric Single-Leg Exit Guardrails
-LONG_TARGET_PCT = 0.45             # +45% profit target on BUY_CALL / BUY_PUT
+# Exit Guardrails
+LONG_TARGET_PCT = 0.40             # +40% profit target on BUY_CALL / BUY_PUT
 LONG_SL_PCT = 0.25                 # -25% hard stop-loss
-BREAKEVEN_LOCK_PCT = 0.15          # Move stop to breakeven (0% loss) once up +15%
+BREAKEVEN_LOCK_PCT = 0.15          # Lock breakeven once up +15%
 TRAIL_TRIGGER_PCT = 0.25           # Trail profit lock once up +25%
 TRAIL_STEP_PCT = 0.08
 
@@ -69,17 +64,18 @@ SHORT_TARGET_DECAY_PCT = 0.50      # Close SHORT_PUT once 50% of credit decays
 SHORT_SL_MULT = 2.00               # Close SHORT_PUT if buyback hits 2.0x credit
 
 MAX_TRADES_PER_DAY = 3
-POST_SL_COOLDOWN_MINS = 20
-MIN_SETUP_QUALITY_GATE = 70        # AI setup quality gate (0-100)
+POST_SL_COOLDOWN_MINS = 15
+MIN_SETUP_QUALITY_GATE = 65        # Actionable 65% threshold
 DB_PATH = "single_leg_trades.db"
 
 OPEN_TRADE_POLL_SECS = 60
 ENTRY_SCAN_BAR_SECS = 300
 
+# Valid production Gemini model IDs
 FALLBACK_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -269,7 +265,7 @@ def check_daily_guardrails(ticker: str) -> tuple[bool, str]:
     return True, "OK"
 
 # ==========================================
-# 4. TECHNICAL INDICATORS & TREND PRE-RANKER
+# 4. TECHNICAL INDICATORS & RELIABLE TREND SCANNER
 # ==========================================
 def compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> tuple[pd.Series, pd.Series]:
     high, low, close = df["High"], df["Low"], df["Close"]
@@ -318,74 +314,13 @@ def compute_adx(df: pd.DataFrame, period: int = 14) -> tuple[pd.Series, pd.Serie
     adx = dx.ewm(alpha=1 / period, adjust=False).mean()
     return adx, plus_di, minus_di
 
-def pre_rank_trending_stocks(tickers: list[str], test_mode: bool = False) -> list[tuple[str, float, str]]:
-    """
-    Finds the top trending stocks across WATCHLIST_STOCKS using intraday % move,
-    EMA 9/21 trend alignment, ADX trend strength, and RSI momentum.
-    """
-    unique_tickers = list(dict.fromkeys(tickers))
-    bulk = yf.download(unique_tickers, period="5d", interval="5m", group_by="ticker", threads=True, progress=False)
-    if bulk.empty:
-        return [(t, 0.0, "NEUTRAL") for t in unique_tickers[:TOP_CANDIDATES_PER_CYCLE]]
-
-    scored = []
-    for sym in unique_tickers:
-        if not test_mode:
-            ok, _ = check_daily_guardrails(sym)
-            if not ok:
-                continue
-        try:
-            sub = bulk if len(unique_tickers) == 1 else (bulk[sym] if sym in bulk else pd.DataFrame())
-            if sub.empty or "Close" not in sub.columns:
-                continue
-            df_sym = sub.dropna(subset=["High", "Low", "Close"]).copy()
-            if len(df_sym) < 30:
-                continue
-
-            close = df_sym["Close"]
-            spot = float(close.iloc[-1])
-
-            idx_est = close.index.tz_localize("UTC").tz_convert(EST) if close.index.tz is None else close.index.tz_convert(EST)
-            dates = sorted(set(idx_est.date))
-            if len(dates) >= 2:
-                prev_close = float(close[idx_est.date == dates[-2]].iloc[-1])
-                day_chg_pct = ((spot - prev_close) / prev_close) * 100.0
-            else:
-                day_chg_pct = ((spot - float(close.iloc[0])) / float(close.iloc[0])) * 100.0
-
-            ema9 = float(close.ewm(span=9, adjust=False).mean().iloc[-1])
-            ema21 = float(close.ewm(span=21, adjust=False).mean().iloc[-1])
-            adx_s, _, _ = compute_adx(df_sym, period=14)
-            adx_val = float(adx_s.iloc[-1])
-
-            # Score clean directional trends (Uptrend or Downtrend) + sub-$40 CSP support setups
-            bull_trend = (spot > ema9 > ema21) and (day_chg_pct > 0.5)
-            bear_trend = (spot < ema9 < ema21) and (day_chg_pct < -0.5)
-            csp_eligible = spot <= MAX_CSP_STOCK_PRICE
-
-            if bull_trend:
-                score = (day_chg_pct * 4.0) + max(0.0, adx_val - 15.0) + 12.0
-                hint = f"UPTREND (+{day_chg_pct:.1f}%, ADX {adx_val:.0f})"
-                scored.append((score, sym, hint))
-            elif bear_trend:
-                score = (abs(day_chg_pct) * 4.0) + max(0.0, adx_val - 15.0) + 12.0
-                hint = f"DOWNTREND ({day_chg_pct:.1f}%, ADX {adx_val:.0f})"
-                scored.append((score, sym, hint))
-            elif csp_eligible and spot >= ema21:
-                score = 10.0 + max(0.0, 25.0 - adx_val) * 0.5
-                hint = f"CSP_SUPPORT (${spot:.2f})"
-                scored.append((score, sym, hint))
-        except Exception:
-            continue
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [(sym, round(score, 1), hint) for score, sym, hint in scored[:TOP_CANDIDATES_PER_CYCLE]]
-
 def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFrame]:
     tk = yf.Ticker(ticker)
-    df = yf.download(ticker, period="5d", interval="5m", progress=False)
-    if df.empty:
-        raise ValueError(f"No 5m data for {ticker}")
+    df = tk.history(period="5d", interval="5m")
+    if df is None or df.empty:
+        df = yf.download(ticker, period="5d", interval="5m", progress=False)
+    if df is None or df.empty:
+        raise ValueError(f"No 5m data returned for {ticker}")
 
     df = flatten_yf_df(df)
     if df.index.tz is None:
@@ -462,6 +397,40 @@ def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFram
     }
     return snapshot, df
 
+def pre_rank_trending_stocks(tickers: list[str], vix_val: float, test_mode: bool = False) -> list[tuple[dict, pd.DataFrame, float]]:
+    """
+    Fetches each stock reliably using tk.history() (avoiding MultiIndex bugs) and ranks the top 6
+    trending stocks by % move, EMA 9/21 alignment, VWAP bias, and ADX.
+    """
+    ranked = []
+    for sym in dict.fromkeys(tickers):
+        if not test_mode:
+            ok, _ = check_daily_guardrails(sym)
+            if not ok:
+                continue
+        try:
+            snap, df = fetch_stock_snapshot(sym, vix_val)
+            spot = snap["spot_price"]
+            chg = snap["day_change_pct"]
+            adx = snap["adx_14"]
+            bull_align = (spot > snap["ema_9"] > snap["ema_21"]) and (spot >= snap["vwap"])
+            bear_align = (spot < snap["ema_9"] < snap["ema_21"]) and (spot <= snap["vwap"])
+            csp_support = (spot <= MAX_CSP_STOCK_PRICE) and (spot >= snap["pdl"])
+
+            score = abs(chg) * 4.0 + max(0.0, adx - 14.0)
+            if bull_align or bear_align:
+                score += 15.0
+            elif csp_support:
+                score += 8.0
+
+            ranked.append((score, snap, df))
+        except Exception as e:
+            print(f"[PRE-SCAN SKIP] {sym}: {e}", flush=True)
+            continue
+
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    return [(snap, df, round(score, 1)) for score, snap, df in ranked[:6]]
+
 def generate_chart_image(df: pd.DataFrame, snapshot: dict, lookback: int = 60) -> bytes:
     plot_df = df.tail(lookback).copy()
     st_bull = plot_df["SUPERTREND"].where(plot_df["ST_DIR"] == 1, np.nan)
@@ -497,7 +466,7 @@ def generate_chart_image(df: pd.DataFrame, snapshot: dict, lookback: int = 60) -
     return buf.read()
 
 # ==========================================
-# 5. STEP 1: CHECK TREND WITH AI
+# 5. STEP 1: CHECK TREND WITH AI (+ TECHNICAL FALLBACK)
 # ==========================================
 class AITrendCheck(BaseModel):
     trend_regime: str = Field(description="STRONG_UPTREND, STRONG_DOWNTREND, SUPPORT_CONSOLIDATION, or NO_TRADE")
@@ -505,9 +474,48 @@ class AITrendCheck(BaseModel):
     setup_quality: int = Field(description="Technical trend & setup quality score 0-100 (NOT probability of profit)")
     thesis: str = Field(description="Objective explanation of trend structure, VWAP, EMA 9/21, ADX, and news")
 
+def deterministic_trend_fallback(snapshot: dict, err_note: str) -> AITrendCheck:
+    """Evaluates trend mathematically if Gemini API quota/network fails so the agent never stalls at 0%."""
+    spot = snapshot["spot_price"]
+    vwap = snapshot["vwap"]
+    e9, e21 = snapshot["ema_9"], snapshot["ema_21"]
+    adx = snapshot["adx_14"]
+    rsi = snapshot["rsi_14"]
+    st = snapshot["supertrend"]
+
+    if spot > vwap and e9 > e21 and st == "BULLISH" and adx >= 18 and rsi <= 78:
+        qual = min(int(65 + (adx - 18) + abs(snapshot["day_change_pct"]) * 2), 88)
+        return AITrendCheck(
+            trend_regime="STRONG_UPTREND",
+            recommended_single_leg="BUY_CALL",
+            setup_quality=qual,
+            thesis=f"Technical trend confirmed (Spot > VWAP, EMA9 > EMA21, ST Bullish, ADX {adx}). [{err_note}]",
+        )
+    if spot < vwap and e9 < e21 and st == "BEARISH" and adx >= 18 and rsi >= 22:
+        qual = min(int(65 + (adx - 18) + abs(snapshot["day_change_pct"]) * 2), 88)
+        return AITrendCheck(
+            trend_regime="STRONG_DOWNTREND",
+            recommended_single_leg="BUY_PUT",
+            setup_quality=qual,
+            thesis=f"Technical downtrend confirmed (Spot < VWAP, EMA9 < EMA21, ST Bearish, ADX {adx}). [{err_note}]",
+        )
+    if snapshot["eligible_for_short_put_csp"] and spot >= snapshot["pdl"] and rsi <= 52:
+        return AITrendCheck(
+            trend_regime="SUPPORT_CONSOLIDATION",
+            recommended_single_leg="SHORT_PUT",
+            setup_quality=68,
+            thesis=f"Sub-$40 support hold above PDL (${snapshot['pdl']}) with RSI {rsi}. [{err_note}]",
+        )
+    return AITrendCheck(
+        trend_regime="NO_TRADE",
+        recommended_single_leg="HOLD",
+        setup_quality=45,
+        thesis=f"Mixed technical trend (ADX {adx}, RSI {rsi}). [{err_note}]",
+    )
+
 def check_stock_trend_with_ai(snapshot: dict, chart_bytes: bytes) -> AITrendCheck:
     if not client:
-        return AITrendCheck(trend_regime="NO_TRADE", recommended_single_leg="HOLD", setup_quality=0, thesis="GEMINI_API_KEY missing.")
+        return deterministic_trend_fallback(snapshot, "GEMINI_API_KEY missing")
 
     short_put_rule = (
         "- SHORT_PUT: Allowed because eligible_for_short_put_csp is true (spot <= $40). Use when price holds above PDL/VWAP/EMA 21.\n"
@@ -517,13 +525,13 @@ def check_stock_trend_with_ai(snapshot: dict, chart_bytes: bytes) -> AITrendChec
 
     prompt = f"""
     You are a single-leg stock options trend analyst managing a $5,000 account.
-    Step 1: Determine the stock's true intraday trend from the 4-panel chart and live metrics:
-    - STRONG_UPTREND -> recommend BUY_CALL when Spot > VWAP, EMA 9 > EMA 21, Supertrend BULLISH, ADX >= 20, and RSI <= 76.
-    - STRONG_DOWNTREND -> recommend BUY_PUT when Spot < VWAP, EMA 9 < EMA 21, Supertrend BEARISH, ADX >= 20, and RSI >= 24.
+    Step 1: Check if the stock is in a clear trend from the 4-panel chart and live metrics:
+    - STRONG_UPTREND -> recommend BUY_CALL when Spot > VWAP, EMA 9 > EMA 21, Supertrend BULLISH, ADX >= 18, and RSI <= 78.
+    - STRONG_DOWNTREND -> recommend BUY_PUT when Spot < VWAP, EMA 9 < EMA 21, Supertrend BEARISH, ADX >= 18, and RSI >= 22.
     {short_put_rule}
     - NO_TRADE -> recommend HOLD if indicators conflict, price is choppy mid-range without support, or recent_news has binary event risk.
 
-    Never force a trade. Never invent probability estimates.
+    Never invent probability estimates.
     setup_quality (0-100) reflects technical clarity ONLY — it is NOT probability of profit.
 
     Live Snapshot:
@@ -531,6 +539,7 @@ def check_stock_trend_with_ai(snapshot: dict, chart_bytes: bytes) -> AITrendChec
     """
 
     contents = [prompt, types.Part.from_bytes(data=chart_bytes, mime_type="image/png")]
+    last_err = "API error"
     for model_name in FALLBACK_MODELS:
         for attempt in range(1, 3):
             try:
@@ -548,18 +557,17 @@ def check_stock_trend_with_ai(snapshot: dict, chart_bytes: bytes) -> AITrendChec
                     result.recommended_single_leg = "HOLD"
                 return result
             except (ServerError, ClientError, APIError) as e:
-                code = getattr(e, "code", None)
-                if code == 404:
+                last_err = f"{model_name} HTTP {getattr(e, 'code', 'err')}"
+                print(f"[AI WARNING] {last_err}: {e}", flush=True)
+                if getattr(e, "code", None) == 404:
                     break
-                if code in (429, 500, 502, 503, 504):
-                    time.sleep(2 ** attempt)
-                    continue
-                raise
-            except Exception:
-                time.sleep(2 ** attempt)
-                continue
+                time.sleep(1.5 * attempt)
+            except Exception as e:
+                last_err = str(e)[:60]
+                print(f"[AI WARNING] {last_err}", flush=True)
+                time.sleep(1.5 * attempt)
 
-    return AITrendCheck(trend_regime="NO_TRADE", recommended_single_leg="HOLD", setup_quality=0, thesis="API retry exhausted.")
+    return deterministic_trend_fallback(snapshot, f"Fallback used: {last_err}")
 
 # ==========================================
 # 6. STEP 2 & 3: PLAN SINGLE-LEG & HARD VALIDATION CHECK
@@ -588,7 +596,6 @@ def compute_greeks(spot: float, strike: float, dte: int, iv_pct: float, opt_type
     }
 
 def calculate_breakeven_pop(spot: float, breakeven: float, dte: int, iv_pct: float, action: str) -> float:
-    """Calculates Black-Scholes risk-neutral probability of finishing beyond breakeven at expiry."""
     if spot <= 0 or breakeven <= 0 or dte <= 0:
         return 0.0
     T = dte / 365.0
@@ -597,22 +604,14 @@ def calculate_breakeven_pop(spot: float, breakeven: float, dte: int, iv_pct: flo
         return 0.0
 
     d2 = (np.log(spot / breakeven) + (RISK_FREE_RATE - 0.5 * sigma ** 2) * T) / (sigma * np.sqrt(T))
-    if action in ("BUY_CALL", "SHORT_PUT"):
-        prob = norm.cdf(d2)
-    else:
-        prob = norm.cdf(-d2)
+    prob = norm.cdf(d2) if action in ("BUY_CALL", "SHORT_PUT") else norm.cdf(-d2)
     return round(float(prob * 100.0), 1)
 
 def plan_and_validate_single_leg(ticker: str, spot: float, action: str, vix_val: float) -> dict:
-    """
-    Step 2 (Plan Single-Leg) + Step 3 (Validation Check):
-    Selects 1 single-leg option contract and enforces DTE, live quote, liquidity,
-    delta, breakeven POP, and $5,000 capital limits. Raises ValueError if any check fails.
-    """
     tk = yf.Ticker(ticker)
     expirations = list(tk.options or ())
     if not expirations:
-        raise ValueError(f"Validation failed: No options chain for {ticker}")
+        raise ValueError(f"No options chain for {ticker}")
 
     today_est = datetime.now(EST).date()
     valid_exps = []
@@ -622,9 +621,9 @@ def plan_and_validate_single_leg(ticker: str, spot: float, action: str, vix_val:
             valid_exps.append((exp_str, dte))
 
     if not valid_exps:
-        raise ValueError(f"Validation failed: No expiration in {MIN_DTE}-{MAX_DTE} DTE window")
+        raise ValueError(f"No expiration in {MIN_DTE}-{MAX_DTE} DTE window")
 
-    chosen_exp, chosen_dte = min(valid_exps, key=lambda item: abs(item[1] - 6))
+    chosen_exp, chosen_dte = min(valid_exps, key=lambda item: abs(item[1] - 5))
     fallback_iv = max(vix_val * 1.8, 35.0)
 
     is_short = action == "SHORT_PUT"
@@ -632,12 +631,11 @@ def plan_and_validate_single_leg(ticker: str, spot: float, action: str, vix_val:
     side = "SELL" if is_short else "BUY"
 
     if is_short and spot > MAX_CSP_STOCK_PRICE:
-        raise ValueError(f"Validation failed: {ticker} (${spot}) > ${MAX_CSP_STOCK_PRICE} CSP cap")
+        raise ValueError(f"{ticker} (${spot}) > ${MAX_CSP_STOCK_PRICE} CSP cap")
 
     chain = tk.option_chain(chosen_exp)
     df = chain.calls.copy() if opt_type == "CALL" else chain.puts.copy()
 
-    # Filter executable quotes (bid > 0.05, ask > bid, OI >= MIN_OPEN_INTEREST)
     candidates = df[
         (df["bid"].fillna(0) > 0.05)
         & (df["ask"].fillna(0) > df["bid"].fillna(0))
@@ -651,7 +649,7 @@ def plan_and_validate_single_leg(ticker: str, spot: float, action: str, vix_val:
         candidates = candidates[candidates["mid_est"] * CONTRACT_MULTIPLIER <= MAX_LONG_PREMIUM_USD]
 
     if candidates.empty:
-        raise ValueError(f"Validation failed: No liquid/affordable {opt_type} contracts for {ticker} ({chosen_exp})")
+        raise ValueError(f"No liquid/affordable {opt_type} contracts <= ${MAX_LONG_PREMIUM_USD:.0f} for {ticker} ({chosen_exp})")
 
     target_delta = TARGET_SHORT_DELTA if is_short else TARGET_LONG_DELTA
     best_row, best_diff = None, 999.0
@@ -665,13 +663,13 @@ def plan_and_validate_single_leg(ticker: str, spot: float, action: str, vix_val:
             best_row = r
 
     if best_row is None:
-        raise ValueError(f"Validation failed: No {opt_type} within {target_delta:.2f} ± {MAX_DELTA_DEVIATION:.2f} Delta")
+        raise ValueError(f"No {opt_type} within {target_delta:.2f} ± {MAX_DELTA_DEVIATION:.2f} Delta")
 
     bid = round(float(best_row["bid"]), 2)
     ask = round(float(best_row["ask"]), 2)
     mid = round((bid + ask) / 2.0, 2)
     if (ask - bid) / mid > MAX_BID_ASK_SPREAD_PCT:
-        raise ValueError(f"Validation failed: Wide bid-ask spread (${bid:.2f}/${ask:.2f})")
+        raise ValueError(f"Wide bid-ask spread (${bid:.2f}/${ask:.2f})")
 
     iv_raw = best_row.get("impliedVolatility")
     iv_pct = round(float(iv_raw) * 100.0, 1) if (pd.notna(iv_raw) and float(iv_raw) > 0.05) else round(fallback_iv, 1)
@@ -681,14 +679,14 @@ def plan_and_validate_single_leg(ticker: str, spot: float, action: str, vix_val:
     if is_short:
         cap_req = round(strike * CONTRACT_MULTIPLIER * NUM_CONTRACTS, 2)
         if cap_req > MAX_CSP_COLLATERAL_USD:
-            raise ValueError(f"Validation failed: Collateral ${cap_req:,.2f} > ${MAX_CSP_COLLATERAL_USD:,.2f}")
+            raise ValueError(f"Collateral ${cap_req:,.2f} > ${MAX_CSP_COLLATERAL_USD:,.2f}")
         breakeven = round(strike - mid, 2)
         target_price = round(max(mid * (1.0 - SHORT_TARGET_DECAY_PCT), 0.03), 2)
         stop_loss = round(mid * SHORT_SL_MULT, 2)
     else:
         cap_req = round(mid * CONTRACT_MULTIPLIER * NUM_CONTRACTS, 2)
         if cap_req > MAX_LONG_PREMIUM_USD:
-            raise ValueError(f"Validation failed: Cost ${cap_req:,.2f} > ${MAX_LONG_PREMIUM_USD:,.2f}")
+            raise ValueError(f"Cost ${cap_req:,.2f} > ${MAX_LONG_PREMIUM_USD:,.2f}")
         breakeven = round(strike + mid, 2) if opt_type == "CALL" else round(strike - mid, 2)
         target_price = round(mid * (1.0 + LONG_TARGET_PCT), 2)
         stop_loss = round(mid * (1.0 - LONG_SL_PCT), 2)
@@ -793,12 +791,12 @@ def evaluate_open_trades():
             pnl_usd = (curr_val - entry) * qty_mult
             pnl_pct = ((curr_val - entry) / entry) * 100.0
             if curr_val >= target:
-                exit_reason = "+45% TREND TARGET HIT 🎯"
+                exit_reason = "+40% TREND TARGET HIT 🎯"
             elif curr_val <= stop_loss:
                 exit_reason = "TRAILING PROFIT LOCK 🔒" if stop_loss > entry else ("BREAKEVEN EXIT 🛡️" if stop_loss == entry else "STOP LOSS HIT (-25%) 🛑")
             elif not preexit_sent:
                 if (curr_val - entry) / max(target - entry, 0.01) >= 0.80:
-                    preexit_reason = "Approaching 80%+ of +45% Target"
+                    preexit_reason = "Approaching 80%+ of +40% Target"
                 elif (entry - curr_val) / max(entry - stop_loss, 0.01) >= 0.80:
                     preexit_reason = "Approaching 80%+ of Stop-Loss Limit"
 
@@ -857,33 +855,30 @@ def run_single_cycle(test_mode: bool = False) -> bool:
     vix_df = yf.download("^VIX", period="2d", interval="15m", progress=False)
     vix_val = safe_last_float(vix_df, col="Close", default=15.0)
 
-    # Pre-filter top trending stocks
-    candidates = pre_rank_trending_stocks(WATCHLIST_STOCKS, test_mode=test_mode)
-    print(f"Top {len(candidates)} trending stocks selected for AI Trend Check: {candidates}", flush=True)
+    candidates = pre_rank_trending_stocks(WATCHLIST_STOCKS, vix_val, test_mode=test_mode)
+    print(f"Top {len(candidates)} trending stocks selected for AI Trend Check: {[c[0]['ticker'] for c in candidates]}", flush=True)
 
     scan_summary = []
-    for ticker, rank_score, trend_hint in candidates:
+    for snapshot, df, rank_score in candidates:
+        ticker = snapshot["ticker"]
         try:
-            # STEP 1: Check Trend with AI
-            snapshot, df = fetch_stock_snapshot(ticker, vix_val)
             chart_bytes = generate_chart_image(df, snapshot, lookback=60)
             ai_trend = check_stock_trend_with_ai(snapshot, chart_bytes)
 
             print(
-                f"[STEP 1 - AI TREND] {ticker} (${snapshot['spot_price']}, {snapshot['day_change_pct']:+.1f}%) -> "
+                f"[STEP 1 - TREND CHECK] {ticker} (${snapshot['spot_price']}, {snapshot['day_change_pct']:+.1f}%) -> "
                 f"{ai_trend.trend_regime} | Plan: {ai_trend.recommended_single_leg} | Quality: {ai_trend.setup_quality}%",
                 flush=True,
             )
 
             status_note = f"{ai_trend.trend_regime} -> {ai_trend.recommended_single_leg}"
             if ai_trend.recommended_single_leg != "HOLD" and ai_trend.setup_quality >= MIN_SETUP_QUALITY_GATE:
-                # STEP 2 & 3: Plan Single-Leg Contract & Run Hard Validation Check
                 try:
                     plan = plan_and_validate_single_leg(
                         ticker, snapshot["spot_price"], ai_trend.recommended_single_leg, vix_val
                     )
                 except Exception as val_err:
-                    status_note = f"{ai_trend.recommended_single_leg} ({val_err})"
+                    status_note = f"{ai_trend.recommended_single_leg} (Failed validation: {val_err})"
                     print(f"[STEP 3 - VALIDATION FAILED] {ticker}: {val_err}", flush=True)
                     scan_summary.append({
                         "ticker": ticker,
@@ -897,15 +892,14 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 g = plan["greeks"]
                 price_lbl = "Credit Collected" if plan["side"] == "SELL" else "Debit Paid"
 
-                # Stage 1 Telegram Intimation (Validated Plan Ready)
                 pre_msg = (
                     f"⏳ <b>[STAGE 1: VALIDATED SINGLE-LEG PLAN — {esc(ticker)} ({snapshot['day_change_pct']:+.1f}%)]</b>\n"
-                    f"<b>Step 1 (AI Trend):</b> {esc(ai_trend.trend_regime)} | <b>Setup Quality:</b> <b>{ai_trend.setup_quality}%</b>\n"
+                    f"<b>Step 1 (Trend):</b> {esc(ai_trend.trend_regime)} | <b>Setup Quality:</b> <b>{ai_trend.setup_quality}%</b>\n"
                     f"<b>Step 2 (Single-Leg):</b> <b>{esc(plan['side'])} 1x {esc(plan['contract_symbol'])}</b> (${plan['strike']:.2f} {esc(plan['opt_type'])}, {plan['dte']} DTE)\n"
                     f"<b>Step 3 (Validated):</b> Bid/Ask ${plan['bid']:.2f}/${plan['ask']:.2f} | Mid <b>${plan['entry_price']:.2f}</b> | Expiry POP: <b>{plan['model_pop_pct']}%</b>\n"
                     f"<b>Guardrails:</b> Target <b>${plan['target_price']:.2f}</b> | Stop-Loss <b>${plan['stop_loss']:.2f}</b> | BE ${plan['breakeven_price']:.2f}\n"
                     f"<b>Capital Required:</b> ${plan['capital_required_usd']:,.2f} | <b>Greeks:</b> Δ {g['delta']:+.3f}, Γ {g['gamma']:.4f}, Θ {g['theta']:+.3f}/d\n"
-                    f"<b>AI Thesis:</b> {esc(ai_trend.thesis)}"
+                    f"<b>Thesis:</b> {esc(ai_trend.thesis)}"
                 )
                 print(pre_msg, flush=True)
                 send_telegram(pre_msg, photo_bytes=chart_bytes)
@@ -913,7 +907,6 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 if test_mode:
                     return False
 
-                # STEP 4: Execute Trade
                 free_balance = round(get_virtual_balance() - get_locked_capital(), 2)
                 if plan["capital_required_usd"] > free_balance:
                     print(f"[STEP 4 - SKIPPED] {ticker} requires ${plan['capital_required_usd']:,.2f} > free balance ${free_balance:,.2f}", flush=True)
@@ -963,7 +956,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 
     elapsed = round(time.monotonic() - t0, 1)
     is_half_hour = (now_est.minute % 30) < 5
-    if test_mode or (SEND_HEARTBEAT and is_half_hour):
+    if test_mode or is_half_hour:
         wins, total_closed, emp_win_rate = get_empirical_win_stats()
         scan_summary.sort(key=lambda x: x["quality"], reverse=True)
         lines = (
@@ -972,13 +965,13 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 for r in scan_summary
             ]
             if scan_summary
-            else ["  • No stocks met the initial trend pre-filter right now."]
+            else ["  • No stock market data returned from Yahoo Finance during this cycle."]
         )
         send_telegram(
-            f"📡 <b>[SINGLE-LEG TREND WORKFLOW HEARTBEAT ({elapsed}s)]</b>\n"
+            f"📡 <b>[SINGLE-LEG TREND DIAGNOSTIC REPORT ({elapsed}s)]</b>\n"
             f"<b>VIX:</b> {vix_val:.2f} | <b>Quality Gate:</b> ≥ {MIN_SETUP_QUALITY_GATE}% | <b>Open Trades:</b> {len(get_open_trades())}\n"
             f"<b>Realized Win Rate:</b> <b>{emp_win_rate}%</b> ({wins}/{total_closed} closed) | <b>Free Cash:</b> ${get_virtual_balance() - get_locked_capital():,.2f}\n"
-            f"<b>Top Trend Checks:</b>\n" + "\n".join(lines)
+            f"<b>Top 6 Evaluated Stocks:</b>\n" + "\n".join(lines)
         )
 
     return True
