@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import time
 import sqlite3
 import requests
 import numpy as np
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError, APIError
 
 # ==========================================
 # 1. CONFIGURATION & RISK GUARDRAILS
@@ -35,6 +37,12 @@ TRAIL_STEP_PCT = 0.05           # Lock profit 5% below peak premium
 MAX_TRADES_PER_DAY = 2          # Hard daily trade cap
 POST_SL_COOLDOWN_MINS = 30      # Cooldown after any losing stop-loss exit
 DB_PATH = "paper_trades.db"
+
+# Models tried in order when experiencing 503/429 spikes
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.8-flash-lite",
+]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -499,16 +507,39 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
         types.Part.from_bytes(data=chart_png_bytes, mime_type="image/png"),
     ]
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=TradeSignal,
-            temperature=0.1,
-        ),
+    last_error = None
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(1, 4):  # Up to 3 attempts per model
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=TradeSignal,
+                        temperature=0.1,
+                    ),
+                )
+                return TradeSignal.model_validate_json(response.text)
+            except (ServerError, APIError) as e:
+                last_error = e
+                status_code = getattr(e, "code", None)
+                if status_code in (429, 500, 502, 503, 504):
+                    wait_secs = 2 ** attempt  # 2s, 4s, 8s
+                    print(f"[{model_name}] Transient API {status_code} on attempt {attempt}/3. Retrying in {wait_secs}s...")
+                    time.sleep(wait_secs)
+                    continue
+                raise  # Re-raise non-transient errors (e.g., 400/401/403)
+
+    # Graceful fallback so the 5-minute GitHub Action finishes cleanly instead of failing
+    print(f"All Gemini models unavailable after retries ({last_error}). Defaulting to HOLD for this cycle.")
+    return TradeSignal(
+        action="HOLD",
+        strategy="NONE",
+        confidence=0,
+        market_regime="VOLATILE",
+        reasoning="Skipped entry due to temporary Gemini API 503 high-demand spike.",
     )
-    return TradeSignal.model_validate_json(response.text)
 
 # ==========================================
 # 7. MANAGE EXISTING OPEN POSITION (SELL CHECK)
