@@ -12,3 +12,4 @@ pydantic
 scipy
 mplfinance
 matplotlib
+six
