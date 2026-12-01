@@ -1,4 +1,5 @@
 import os
+import html
 import math
 import time
 import json
@@ -10,6 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError, ClientError, APIError
 
 # ==========================================
 # 1. CONFIGURATION & DEFENSIVE THRESHOLDS
@@ -36,6 +38,12 @@ MAX_ETF_PE = 26.0                     # Reasonable index P/E ceiling
 # Earnings & Dividend Safety Guardrails
 EARNINGS_BLACKOUT_DAYS = 14           # Wait if earnings are within 14 days
 MAX_PAYOUT_RATIO_PCT = 75.0           # Max sustainable earnings payout ratio (%)
+
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+]
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -65,14 +73,19 @@ DEFAULT_US_WATCHLIST = [
 # ==========================================
 # 2. TELEGRAM & WATCHLIST HELPERS
 # ==========================================
+def esc(text) -> str:
+    """Safely escapes <, >, and & for Telegram HTML parse_mode."""
+    return html.escape(str(text), quote=False) if text is not None else ""
+
 def send_telegram(msg: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print(msg)
+        print("WARNING: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID missing; printing locally only.", flush=True)
+        print(msg, flush=True)
         return
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     chunks = [msg[i:i + 3900] for i in range(0, len(msg), 3900)]
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks, start=1):
         try:
             resp = requests.post(
                 url,
@@ -82,11 +95,14 @@ def send_telegram(msg: str):
                     "parse_mode": "HTML",
                     "disable_web_page_preview": True,
                 },
-                timeout=10,
+                timeout=15,
             )
+            if not resp.ok:
+                print(f"Telegram API error on chunk {idx}: {resp.status_code} {resp.text}", flush=True)
             resp.raise_for_status()
+            print(f"Telegram chunk {idx}/{len(chunks)} delivered.", flush=True)
         except Exception as e:
-            print(f"Telegram send error: {e}")
+            print(f"Telegram send error on chunk {idx}: {e}", flush=True)
 
 def load_us_watchlist() -> list[str]:
     if not os.path.exists(WATCHLIST_FILE):
@@ -100,7 +116,7 @@ def load_us_watchlist() -> list[str]:
             for line in f
             if line.strip() and not line.strip().startswith("#")
         ]
-    return list(dict.fromkeys(tickers))
+    return list(dict.fromkeys(tickers)) if tickers else DEFAULT_US_WATCHLIST
 
 # ==========================================
 # 3. AI NEWS PREDICTION & HEADLINE EXTRACTION
@@ -133,13 +149,13 @@ def fetch_recent_news(stock: yf.Ticker, limit: int = 5) -> list[dict]:
                     "summary": summary[:160],
                 })
     except Exception as e:
-        print(f"News fetch warning: {e}")
+        print(f"News fetch warning: {e}", flush=True)
     return articles
 
 def analyze_news_prediction(
     ticker: str, name: str, price: float, buy_zone: float, articles: list[dict]
 ) -> NewsPrediction | None:
-    """Uses Gemini to evaluate news sentiment and predict short-to-medium term catalyst direction."""
+    """Uses Gemini fallback chain to evaluate news sentiment and predict catalyst direction."""
     if not client or not articles:
         return None
 
@@ -161,23 +177,41 @@ def analyze_news_prediction(
         + json.dumps(headline_snippets, indent=2)
     )
 
-    try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=NewsPrediction,
-                temperature=0.1,
-            ),
-        )
-        return NewsPrediction.model_validate_json(response.text)
-    except Exception as e:
-        print(f"Gemini news prediction failed for {ticker}: {e}")
-        return None
+    last_error = None
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(1, 3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[prompt],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=NewsPrediction,
+                        temperature=0.1,
+                    ),
+                )
+                return NewsPrediction.model_validate_json(response.text)
+            except (ServerError, ClientError, APIError) as e:
+                last_error = e
+                status_code = getattr(e, "code", None)
+                if status_code == 404:
+                    print(f"[{model_name}] Model unavailable (404). Switching fallback...", flush=True)
+                    break
+                if status_code in (429, 500, 502, 503, 504):
+                    time.sleep(2 ** attempt)
+                    continue
+                print(f"[{model_name}] API error for {ticker}: {e}", flush=True)
+                return None
+            except Exception as e:
+                last_error = e
+                time.sleep(2 ** attempt)
+                continue
+
+    print(f"Gemini news prediction failed for {ticker} after retries: {last_error}", flush=True)
+    return None
 
 def format_news_details(news_pred: NewsPrediction | None, articles: list[dict] | None) -> str:
-    """Formats the AI news outlook plus the top 2 concrete headlines for Telegram."""
+    """Formats the AI news outlook plus top 2 headlines with full HTML escaping."""
     if not news_pred and not articles:
         return ""
 
@@ -185,14 +219,14 @@ def format_news_details(news_pred: NewsPrediction | None, articles: list[dict] |
     if news_pred:
         badge = "📈" if news_pred.sentiment == "BULLISH" else ("📉" if news_pred.sentiment == "BEARISH" else "➖")
         out.append(
-            f"\n  {badge} <b>AI News Outlook ({news_pred.sentiment}, {news_pred.impact_score:+d}/5 | "
-            f"{news_pred.predicted_bias}):</b> {news_pred.summary}"
+            f"\n  {badge} <b>AI News Outlook ({esc(news_pred.sentiment)}, {news_pred.impact_score:+d}/5 | "
+            f"{esc(news_pred.predicted_bias)}):</b> {esc(news_pred.summary)}"
         )
 
     if articles:
         out.append("  📰 <b>Latest Headlines:</b>")
         for art in articles[:2]:
-            out.append(f"    • <i>[{art['publisher']}]</i> {art['title']}")
+            out.append(f"    • <i>[{esc(art['publisher'])}]</i> {esc(art['title'])}")
 
     return "\n".join(out)
 
@@ -218,13 +252,13 @@ def fetch_us_macro_regime() -> dict:
             sp500_price = round(float(close.iloc[-1]), 2)
             sp500_200dma = round(float(close.rolling(window=min(200, len(close))).mean().iloc[-1]), 2)
             if sp500_price < sp500_200dma:
-                sp500_regime = "BEARISH (< 200-DMA)"
+                sp500_regime = "BEARISH (below 200-DMA)"
                 mos += 0.05
-                adjustments.append("+5% S&P<200DMA")
+                adjustments.append("+5% S&P below 200-DMA")
             else:
-                sp500_regime = "BULLISH (> 200-DMA)"
+                sp500_regime = "BULLISH (above 200-DMA)"
     except Exception as e:
-        print(f"Warning: ^GSPC fetch failed ({e})")
+        print(f"Warning: ^GSPC fetch failed ({e})", flush=True)
 
     try:
         vix_df = yf.download("^VIX", period="5d", interval="1d", progress=False)
@@ -239,7 +273,7 @@ def fetch_us_macro_regime() -> dict:
                 mos += 0.03
                 adjustments.append("+3% Elevated VIX")
     except Exception as e:
-        print(f"Warning: ^VIX fetch failed ({e})")
+        print(f"Warning: ^VIX fetch failed ({e})", flush=True)
 
     try:
         tnx_df = yf.download("^TNX", period="5d", interval="1d", progress=False)
@@ -250,12 +284,12 @@ def fetch_us_macro_regime() -> dict:
             tnx_yield = round(raw_tnx / 10.0 if raw_tnx > 20.0 else raw_tnx, 2)
             if tnx_yield >= 5.0:
                 mos += 0.04
-                adjustments.append("+4% 10Y>=5.0%")
+                adjustments.append("+4% 10Y >= 5.0%")
             elif tnx_yield >= 4.5:
                 mos += 0.02
-                adjustments.append("+2% 10Y>=4.5%")
+                adjustments.append("+2% 10Y >= 4.5%")
     except Exception as e:
-        print(f"Warning: ^TNX fetch failed ({e})")
+        print(f"Warning: ^TNX fetch failed ({e})", flush=True)
 
     dynamic_mos = round(min(max(mos, 0.12), 0.30), 2)
 
@@ -460,8 +494,9 @@ def evaluate_us_etf(stock: yf.Ticker, ticker: str, info: dict, price: float, tec
             action_guidance = f"Wait and see — bearish macro/sector headlines despite pullback to ${price}."
         else:
             decision = "BUY"
+            pct_str = f"{tech['pct_from_200dma']:+}%" if tech["pct_from_200dma"] is not None else "N/A"
             action_guidance = (
-                f"Time to buy — trading on dip (RSI {rsi}, {tech['pct_from_200dma']:+}% vs 200-DMA) "
+                f"Time to buy — trading on dip (RSI {rsi}, {pct_str} vs 200-DMA) "
                 f"with low {exp_pct}% fee."
             )
     else:
@@ -634,7 +669,7 @@ def evaluate_us_asset(ticker: str, required_mos: float) -> dict | None:
             "news_pred": news_pred,
         }
     except Exception as e:
-        print(f"Error scanning {ticker}: {e}")
+        print(f"Error scanning {ticker}: {e}", flush=True)
         return None
 
 # ==========================================
@@ -645,28 +680,32 @@ def run_us_defensive_scan():
     macro = fetch_us_macro_regime()
     now_est = datetime.now(EST).strftime("%Y-%m-%d %H:%M EST")
 
-    print(f"Scanning {len(tickers)} US assets at {now_est} | Dynamic MoS: {macro['mos_pct']}%...")
+    print(
+        f"Scanning {len(tickers)} US assets at {now_est} | Dynamic MoS: {macro['mos_pct']}% | "
+        f"Telegram configured: {bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)}",
+        flush=True,
+    )
 
     results = []
     for t in tickers:
         data = evaluate_us_asset(t, required_mos=macro["dynamic_mos"])
         if data:
             results.append(data)
-        time.sleep(0.3)
+        time.sleep(0.5)
 
     buy_list = [r for r in results if r["decision"] == "BUY"]
     wait_list = [r for r in results if r["decision"] == "WAIT"]
     avoid_list = [r for r in results if r["decision"] == "AVOID"]
 
-    adj_str = f" ({', '.join(macro['adjustments'])})" if macro["adjustments"] else " (Baseline)"
+    adj_str = f" ({esc(', '.join(macro['adjustments']))})" if macro["adjustments"] else " (Baseline)"
     lines = [
         f"🇺🇸 <b>US DEFENSIVE ACTION REPORT</b>",
-        f"<i>{now_est}</i>\n",
+        f"<i>{esc(now_est)}</i>\n",
         f"📋 <b>TODAY'S DECISION SUMMARY:</b>",
-        f"🟢 <b>TIME TO BUY:</b> {len(buy_list)}  |  🟡 <b>WAIT & SEE:</b> {len(wait_list)}  |  🔴 <b>AVOID:</b> {len(avoid_list)}",
-        f"🧭 <b>Position Sizing:</b> {macro['pacing_advice']}\n",
+        f"🟢 <b>TIME TO BUY:</b> {len(buy_list)}  |  🟡 <b>WAIT &amp; SEE:</b> {len(wait_list)}  |  🔴 <b>AVOID:</b> {len(avoid_list)}",
+        f"🧭 <b>Position Sizing:</b> {esc(macro['pacing_advice'])}\n",
         f"🌐 <b>MACRO BACKDROP:</b>",
-        f"• S&P 500: {macro['sp500_price']} ({macro['sp500_regime']}) | VIX: {macro['vix']} | 10Y: {macro['tnx_yield']}%",
+        f"• S&amp;P 500: {macro['sp500_price']} ({esc(macro['sp500_regime'])}) | VIX: {macro['vix']} | 10Y: {macro['tnx_yield']}%",
         f"• Required Margin of Safety: <b>{macro['mos_pct']}%</b>{adj_str}\n",
     ]
 
@@ -677,9 +716,10 @@ def run_us_defensive_scan():
             tag = "[ETF]" if r["asset_type"] == "ETF" else "[STOCK]"
             news_str = format_news_details(r.get("news_pred"), r.get("articles"))
             if r["asset_type"] == "ETF":
+                pct_str = f"{r['pct_from_200dma']:+}%" if r["pct_from_200dma"] is not None else "N/A"
                 metrics = (
                     f"Yield: {r['div_yield']}% | Fee: {r['exp_ratio']}% | P/E: {r['pe']} | "
-                    f"RSI: {r['rsi_14']} | 200DMA: {r['pct_from_200dma']:+}%"
+                    f"RSI: {r['rsi_14']} | 200DMA: {pct_str}"
                 )
             else:
                 earn_str = f"{r['days_to_earnings']}d away" if r["days_to_earnings"] is not None else "N/A"
@@ -688,9 +728,9 @@ def run_us_defensive_scan():
                     f"RSI: {r['rsi_14']} | Earnings: {earn_str}"
                 )
             lines.append(
-                f"• <b>{r['ticker']}</b> {tag} — <b>${r['price']}</b> (Buy Zone ≤ ${r['buy_zone']})\n"
-                f"  👉 <i>{r['action_guidance']}</i>\n"
-                f"  📊 {metrics}{news_str}"
+                f"• <b>{esc(r['ticker'])}</b> {tag} — <b>${r['price']}</b> (Buy Zone ≤ ${r['buy_zone']})\n"
+                f"  👉 <i>{esc(r['action_guidance'])}</i>\n"
+                f"  📊 {esc(metrics)}{news_str}"
             )
     else:
         lines.append("• None today — hold cash and wait for better entry prices.")
@@ -703,8 +743,8 @@ def run_us_defensive_scan():
             tag = "[ETF]" if r["asset_type"] == "ETF" else "[STOCK]"
             news_str = format_news_details(r.get("news_pred"), r.get("articles"))
             lines.append(
-                f"• <b>{r['ticker']}</b> {tag} — <b>${r['price']}</b> (Target ≤ ${r['buy_zone']})\n"
-                f"  ⏳ <i>{r['action_guidance']}</i>{news_str}"
+                f"• <b>{esc(r['ticker'])}</b> {tag} — <b>${r['price']}</b> (Target ≤ ${r['buy_zone']})\n"
+                f"  ⏳ <i>{esc(r['action_guidance'])}</i>{news_str}"
             )
     else:
         lines.append("• None.")
@@ -716,14 +756,17 @@ def run_us_defensive_scan():
         for r in avoid_list:
             tag = "[ETF]" if r["asset_type"] == "ETF" else "[STOCK]"
             lines.append(
-                f"• <b>{r['ticker']}</b> {tag} — <b>${r['price']}</b>\n"
-                f"  ⛔ <i>{r['action_guidance']}</i>"
+                f"• <b>{esc(r['ticker'])}</b> {tag} — <b>${r['price']}</b>\n"
+                f"  ⛔ <i>{esc(r['action_guidance'])}</i>"
             )
     else:
         lines.append("• None.")
 
+    if not results:
+        lines.append("\n⚠️ <i>Warning: Yahoo Finance returned no ticker quotes during this run.</i>")
+
     report = "\n".join(lines)
-    print(report)
+    print(report, flush=True)
     send_telegram(report)
 
 if __name__ == "__main__":
