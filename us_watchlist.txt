@@ -1,1 +1,21 @@
+# Defensive & Core ETFs
+SCHD
+VOO
+XLP
+XLV
 
+# Individual US Defensive Stocks
+JNJ
+PG
+KO
+PEP
+WMT
+MSFT
+GOOGL
+BRK-B
+JPM
+UNH
+ABBV
+CVX
+VZ
+MCD
