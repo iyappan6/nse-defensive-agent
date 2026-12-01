@@ -23,12 +23,12 @@ from google.genai.errors import ServerError, ClientError, APIError
 socket.setdefaulttimeout(15)
 
 # ==========================================
-# 1. CONFIGURATION & $5,000 HIGH-WIN-RATE GUARDRAILS
+# 1. CONFIGURATION & $5,000 ACTIVE GUARDRAILS
 # ==========================================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-SEND_SCAN_SUMMARY = os.getenv("SEND_SCAN_SUMMARY", "true").lower() == "true"
+SEND_HEARTBEAT = os.getenv("SEND_HEARTBEAT", "true").lower() == "true"
 
 EST = ZoneInfo("America/New_York")
 STARTING_CAPITAL = 5000.0         # $5,000 USD virtual capital
@@ -51,16 +51,17 @@ TOP_CANDIDATES_PER_CYCLE = 6      # Deep-scan top 6 extreme RSI/BB setups per 5m
 # High-Win-Rate Short Option Rules (~80% OTM Probability + 50% Early Profit Take)
 TARGET_SHORT_DELTA = 0.20         # ~0.20 Delta OTM (~80% statistical probability of expiring OTM)
 MIN_OPEN_INTEREST = 25            # Realistic OI floor so valid OTM strikes aren't silently dropped
-MIN_DTE = 5                       # 5-18 DTE sweet spot for steady theta decay without 0DTE gamma spikes
+MIN_DTE = 4                       # 4-18 DTE sweet spot for steady theta decay without 0DTE gamma spikes
 MAX_DTE = 18
 
 SHORT_TARGET_DECAY_PCT = 0.50     # Buy back to close once 50% of credit collected decays
 SHORT_SL_MULT = 2.00              # Buy back to close if option/spread price doubles (2.0x credit)
-TRAIL_TRIGGER_DECAY = 0.30        # Lock profit once 30% of credit has decayed
+BREAKEVEN_DECAY_PCT = 0.25        # Lock breakeven buyback once 25% of credit has decayed
+TRAIL_TRIGGER_DECAY = 0.35        # Lock profit once 35% of credit has decayed
 
-MAX_TRADES_PER_DAY = 3
-POST_SL_COOLDOWN_MINS = 30
-MIN_CONFIDENCE_GATE = 72          # Balanced 72% confidence threshold
+MAX_TRADES_PER_DAY = 3            # Allow up to 3 short-premium trades per session
+POST_SL_COOLDOWN_MINS = 20
+MIN_CONFIDENCE_GATE = 65          # Active 65% threshold so valid setups execute reliably
 DB_PATH = "naked_options_trades.db"
 
 OPEN_TRADE_POLL_SECS = 60
@@ -183,6 +184,10 @@ def init_db():
             ai_reasoning TEXT
         )
     """)
+    c.execute("PRAGMA table_info(trades)")
+    cols = {row[1] for row in c.fetchall()}
+    if "confidence_pct" not in cols:
+        c.execute("ALTER TABLE trades ADD COLUMN confidence_pct INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -277,7 +282,6 @@ def pre_rank_stocks(tickers: list[str], test_mode: bool = False) -> list[str]:
             loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
             rsi = float((100 - (100 / (1 + (gain / loss)))).iloc[-1])
 
-            # Prioritize extreme RSI (oversold Put write or overbought Call write) + sub-$42 direct naked bonus
             rsi_edge = abs(rsi - 50.0)
             direct_bonus = 6.0 if spot <= MAX_DIRECT_NAKED_PRICE else 0.0
             scored.append((rsi_edge + direct_bonus, sym))
@@ -425,7 +429,7 @@ def generate_chart_image(df: pd.DataFrame, snapshot: dict, lookback: int = 60) -
 
     fig, _ = mpf.plot(
         plot_df, type="candle", style="yahoo",
-        title=f"{snapshot['ticker']} (5m Naked Put/Call Scanner | ~80% POP) | Spot: ${snapshot['spot_price']} | RSI: {snapshot['rsi_14']}",
+        title=f"{snapshot['ticker']} (5m Active Naked Put/Call | ~80% POP) | Spot: ${snapshot['spot_price']} | RSI: {snapshot['rsi_14']}",
         ylabel="Price ($)", addplot=apds, panel_ratios=(4, 1.2, 1.2),
         figratio=(12, 7.5), figscale=1.05, datetime_format="%H:%M", xrotation=20, returnfig=True,
     )
@@ -577,7 +581,7 @@ def select_short_option_structure(ticker: str, spot: float, action: str) -> dict
     }
 
 # ==========================================
-# 6. GEMINI SHORT PUT / CALL STRATEGIST
+# 6. GEMINI ACTIVE SHORT PUT / CALL STRATEGIST
 # ==========================================
 class NakedOptionSignal(BaseModel):
     action: str = Field(description="SHORT_PUT, SHORT_CALL, or HOLD")
@@ -590,13 +594,14 @@ def analyze_with_ai(snapshot: dict, chart_bytes: bytes) -> NakedOptionSignal:
         return NakedOptionSignal(action="HOLD", pattern_setup="NONE", confidence=0, reasoning="GEMINI_API_KEY missing.")
 
     prompt = f"""
-    You are an options income strategist selling ~0.20 Delta (~80% OTM win probability) puts and calls on a $5,000 account.
-    Inspect BOTH the 5m chart image and live metrics below, and output an honest confidence score (0-100):
+    You are an active options income strategist selling ~0.20 Delta (~80% OTM win probability) puts and calls on a $5,000 account.
+    Do NOT sit idle in HOLD unless news has an imminent binary catalyst (buyout, FDA ruling, fraud). Always select the higher-probability side (SHORT_PUT or SHORT_CALL) with an honest confidence percentage (65-95):
+
     1. SHORT_PUT (Sell OTM Put below support):
-       - Price pulling back near PDL, Lower BB, VWAP, or EMA 21 with RSI <= 48 stabilizing or Supertrend BULLISH, and no dividend-cut/fraud news.
+       - Price pulling back near PDL, Lower BB, VWAP, or EMA 21, OR RSI <= 49, OR Supertrend BULLISH.
     2. SHORT_CALL (Sell OTM Call above resistance):
-       - Price extended near PDH or Upper BB with RSI >= 58 stalling/hooking down or Supertrend BEARISH, and no buyout/upgrade news.
-    3. HOLD: Emit HOLD (with your exact confidence %) only if price is dead-neutral mid-range or news has binary event risk.
+       - Price extended near PDH or Upper BB, OR RSI >= 51 stalling/hooking down, OR Supertrend BEARISH.
+    3. HOLD: Emit HOLD ONLY if recent_news mentions an imminent buyout, SEC probe, or dividend cut.
 
     Live Snapshot:
     {json.dumps(snapshot, indent=2)}
@@ -612,7 +617,7 @@ def analyze_with_ai(snapshot: dict, chart_bytes: bytes) -> NakedOptionSignal:
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=NakedOptionSignal,
-                        temperature=0.1,
+                        temperature=0.15,
                     ),
                 )
                 return NakedOptionSignal.model_validate_json(resp.text)
@@ -674,10 +679,14 @@ def evaluate_open_trades():
 
         best_low = min(tr["lowest_price"], curr_buyback)
         if curr_buyback < tr["lowest_price"]:
-            if (credit - best_low) / credit >= TRAIL_TRIGGER_DECAY:
-                new_sl = round(best_low * 1.35, 2)
+            decay_ratio = (credit - best_low) / credit
+            if decay_ratio >= TRAIL_TRIGGER_DECAY:
+                new_sl = round(best_low * 1.25, 2)
                 if new_sl < stop_loss:
                     stop_loss = new_sl
+            elif decay_ratio >= BREAKEVEN_DECAY_PCT and stop_loss > credit:
+                stop_loss = credit  # Lock breakeven once 25% of credit has decayed
+
             conn = sqlite3.connect(DB_PATH)
             conn.execute("UPDATE trades SET lowest_price = ?, stop_loss_price = ? WHERE id = ?", (best_low, stop_loss, tr["id"]))
             conn.commit()
@@ -687,7 +696,12 @@ def evaluate_open_trades():
         if curr_buyback <= target:
             exit_reason = "50% PREMIUM DECAY TARGET HIT 🎯"
         elif curr_buyback >= stop_loss:
-            exit_reason = "TRAILING PROFIT LOCK 🔒" if stop_loss < credit else "STOP LOSS HIT (BUYBACK) 🛑"
+            if stop_loss < credit:
+                exit_reason = "TRAILING PROFIT LOCK 🔒"
+            elif stop_loss == credit:
+                exit_reason = "BREAKEVEN RISK-FREE EXIT 🛡️"
+            else:
+                exit_reason = "STOP LOSS HIT (BUYBACK) 🛑"
         elif not preclose_sent:
             if (credit - curr_buyback) / max(credit - target, 0.01) >= 0.80:
                 preclose_reason = "Approaching 80%+ of 50% Decay Target"
@@ -732,7 +746,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
     init_db()
     t0 = time.monotonic()
     now_est = datetime.now(EST)
-    print(f"\n[{now_est.strftime('%Y-%m-%d %H:%M:%S EST')}] Running Naked Put/Call Scanner (~80% POP | Gate: >= {MIN_CONFIDENCE_GATE}% | test_mode={test_mode})...", flush=True)
+    print(f"\n[{now_est.strftime('%Y-%m-%d %H:%M:%S EST')}] Running Active Naked Put/Call Scanner (~80% POP | Gate: >= {MIN_CONFIDENCE_GATE}% | test_mode={test_mode})...", flush=True)
 
     evaluate_open_trades()
 
@@ -829,7 +843,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                     f"🟢 <b>[STAGE 2: SHORT {struct['opt_type']} OPENED — ID #{trade_id}]</b>\n"
                     f"<b>Structure:</b> {esc(struct['structure_name'])}\n"
                     f"<b>AI Confidence:</b> <b>{signal.confidence}%</b> | <b>Est. Win Prob:</b> <b>{g['win_prob_pct']}%</b>\n"
-                    f"<b>Credit Collected:</b> <b>${credit:.2f}</b> | <b>Target Buyback:</b> ${target_buyback:.2f} | <b>Stop-Loss:</b> ${stop_loss_price:.2f}\n"
+                    f"<b>Credit Collected:</b> <b>${credit:.2f}</b> | <b>Target Buyback:</b> ${target_buyback:.2f} | <b>Stop-Loss:</b> ${stop_loss_price:.2f} (+25% Breakeven Lock)\n"
                     f"<b>Free $5k Buying Power:</b> ${rem_free:,.2f}"
                 )
                 break
@@ -837,14 +851,15 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             print(f"[{ticker}] Scan error: {e}", flush=True)
 
     elapsed = round(time.monotonic() - t0, 1)
-    if test_mode or (SEND_SCAN_SUMMARY and now_est.minute < 5):
+    is_half_hour = (now_est.minute % 30) < 5
+    if test_mode or (SEND_HEARTBEAT and is_half_hour):
         scan_summary.sort(key=lambda x: x["confidence"], reverse=True)
         lines = [
             f"  • <b>{r['ticker']}</b> (${r['spot']}, RSI {r['rsi']}) — <b>{r['confidence']}%</b> [{esc(r['action'])}]"
             for r in scan_summary
         ]
         send_telegram(
-            f"📊 <b>[NAKED PUT/CALL SCAN REPORT ({elapsed}s)]</b>\n"
+            f"📡 <b>[NAKED PUT/CALL HEARTBEAT ({elapsed}s)]</b>\n"
             f"<b>VIX:</b> {vix_val:.2f} | <b>Gate:</b> ≥ {MIN_CONFIDENCE_GATE}% | <b>Open Trades:</b> {len(get_open_trades())}\n"
             f"<b>Top Ranked Setups:</b>\n" + "\n".join(lines)
         )
@@ -874,7 +889,7 @@ def run_burst_loop(burst_minutes: int = 15):
         time.sleep(sleep_secs)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="High-Win-Rate Naked Put & Call Options Agent ($5,000 Cap)")
+    parser = argparse.ArgumentParser(description="Active High-Win-Rate Naked Put & Call Options Agent ($5,000 Cap)")
     parser.add_argument("--test", action="store_true", help="Run a single test scan and send Telegram report")
     parser.add_argument("--burst-minutes", type=int, default=15, help="Burst duration in minutes")
     args = parser.parse_args()
