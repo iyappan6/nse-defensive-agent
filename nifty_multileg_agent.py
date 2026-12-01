@@ -45,6 +45,10 @@ MAX_TRADES_PER_DAY = 2          # Hard daily trade cap
 POST_SL_COOLDOWN_MINS = 30      # Cooldown after any losing stop-loss exit
 DB_PATH = "multileg_trades.db"  # Separate database so it doesn't collide with paper_trades.db
 
+# Burst Loop Intervals
+OPEN_TRADE_POLL_SECS = 60       # Check open multi-leg positions every 60 seconds
+ENTRY_SCAN_BAR_SECS = 300       # Scan for new entries on 5-minute candle boundaries
+
 FALLBACK_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -232,9 +236,9 @@ def log_close_trade(trade_id: int, exit_price: float, pnl: float, reason: str):
 # 4. SYNTHETIC MULTI-LEG OPTION PRICER (BLACK-SCHOLES)
 # ==========================================
 def get_days_to_weekly_expiry() -> float:
-    """Calculates fractional days until next Thursday 15:30 IST."""
+    """Calculates fractional days until next Tuesday 15:30 IST (Nifty weekly expiry)."""
     now = datetime.now(IST)
-    days_ahead = (3 - now.weekday()) % 7  # Thursday = 3
+    days_ahead = (1 - now.weekday()) % 7  # Tuesday = 1
     if days_ahead == 0 and (now.hour > 15 or (now.hour == 15 and now.minute >= 30)):
         days_ahead = 7
     expiry = (now + timedelta(days=days_ahead)).replace(hour=15, minute=30, second=0, microsecond=0)
@@ -511,7 +515,7 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     else:
         nifty.index = nifty.index.tz_convert(IST)
 
-    # Previous Day High (PDH) & Previous Day Low (PDL)
+    # Previous Day High (PDH), Low (PDL), and Close (PDC)
     nifty["trade_date"] = nifty.index.date
     unique_dates = sorted(nifty["trade_date"].unique())
     latest_date = unique_dates[-1]
@@ -521,14 +525,18 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
         prev_day_df = nifty[nifty["trade_date"] == prev_date]
         pdh = round(float(prev_day_df["High"].max()), 2)
         pdl = round(float(prev_day_df["Low"].min()), 2)
+        pdc = round(float(prev_day_df["Close"].iloc[-1]), 2)
     else:
         pdh = round(float(nifty["High"].max()), 2)
         pdl = round(float(nifty["Low"].min()), 2)
+        pdc = round(float(nifty["Close"].iloc[0]), 2)
 
     # Today's Session High/Low & 15-Minute Opening Range (09:15 - 09:30 IST)
     today_df = nifty[nifty["trade_date"] == latest_date]
     day_high = round(float(today_df["High"].max()), 2) if not today_df.empty else pdh
     day_low = round(float(today_df["Low"].min()), 2) if not today_df.empty else pdl
+    today_open = round(float(today_df["Open"].iloc[0]), 2) if not today_df.empty else pdc
+    opening_gap_pts = round(today_open - pdc, 2)
 
     orb_window = today_df[
         (today_df.index.time >= dt_time(9, 15)) & (today_df.index.time < dt_time(9, 30))
@@ -664,6 +672,9 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     snapshot = {
         "current_ist_time": datetime.now(IST).strftime("%H:%M IST"),
         "spot_price": spot,
+        "today_open": today_open,
+        "prev_day_close": pdc,
+        "opening_gap_pts": opening_gap_pts,
         "atm_strike": int(round(spot / 50) * 50),
         "india_vix": round(current_vix, 2),
         "days_to_weekly_expiry": round(get_days_to_weekly_expiry() * 365, 2),
@@ -723,7 +734,7 @@ def generate_chart_image(
     orb_high: float, orb_low: float, orb_ready: bool,
     fib_levels: dict = None, lookback: int = 60
 ) -> bytes:
-    """Renders a 4-panel institutional 5m chart with direct visual annotations."""
+    """Renders a compact (dpi=110) 4-panel institutional 5m chart with direct visual annotations."""
     plot_df = df.tail(lookback).copy()
 
     rsi_70 = pd.Series(70.0, index=plot_df.index)
@@ -791,8 +802,8 @@ def generate_chart_image(
         ylabel="Spot Price",
         addplot=apds,
         panel_ratios=(4, 1.2, 1.2, 1.2),
-        figratio=(13, 9),
-        figscale=1.15,
+        figratio=(12, 8),
+        figscale=1.05,
         datetime_format="%H:%M",
         xrotation=20,
         returnfig=True,
@@ -823,7 +834,7 @@ def generate_chart_image(
         )
 
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
     plt.close(fig)
     buf.seek(0)
     return buf.read()
@@ -840,9 +851,10 @@ class TradeSignal(BaseModel):
     )
     setup_trigger: str = Field(
         description=(
-            "ORB_BREAKOUT, MTF_TREND_PULLBACK, PDH_PDL_REVERSAL, "
-            "BB_SQUEEZE_EXPANSION, FIB_GOLDEN_ZONE, SUPERTREND_MACD_FLIP, "
-            "LOW_ADX_RANGE_DECAY, VOLATILITY_COMPRESSION_STRANGLE, or NONE"
+            "ORB_BREAKOUT, GAP_AND_GO_CONTINUATION, MTF_TREND_PULLBACK, "
+            "PDH_PDL_REVERSAL, BB_SQUEEZE_EXPANSION, FIB_GOLDEN_ZONE, "
+            "SUPERTREND_MACD_FLIP, LOW_ADX_RANGE_DECAY, "
+            "VOLATILITY_COMPRESSION_STRANGLE, or NONE"
         )
     )
     strike_preference: str = Field(
@@ -867,27 +879,28 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
 
     First classify the MARKET REGIME, then select the optimal single-leg OR multi-leg strategy:
 
-    === REGIME A: STRONG DIRECTIONAL TREND / BREAKOUT (ADX >= 20, Clear Momentum) ===
+    === REGIME A: STRONG DIRECTIONAL TREND / BREAKOUT (ADX >= 18, Clear Momentum) ===
     1. BUY_CE or BUY_PE (Single-Leg Momentum | strike_preference="ATM" or "ITM"):
-       - ORB_BREAKOUT (09:30–11:30 IST): Clean Marubozu/Engulfing close outside 15m ORB + Supertrend aligned + MACD expanding + ADX >= 20.
-       - MTF_TREND_PULLBACK (10:00–14:45 IST): 15m & 5m EMAs aligned + pullback bounce off EMA 9/21 or Fib 50% + ADX >= 22 (use strike_preference="ITM").
+       - ORB_BREAKOUT (09:30–12:30 IST): Clean close outside 15m ORB + Supertrend aligned + Spot aligned with 5m EMA 9/21.
+       - GAP_AND_GO_CONTINUATION (09:30–02:30 PM IST): Gap down/up below/above Previous Day Close that breaks past ORB in the gap direction with Supertrend aligned.
+       - MTF_TREND_PULLBACK (10:00–02:45 PM IST): 15m & 5m EMAs aligned + pullback bounce off EMA 9/21 or Fib 50% (use strike_preference="ITM").
        - PDH_PDL_REVERSAL: Liquidity sweep wick above PDH or below PDL + Shooting Star/Hammer rejection back inside + RSI hook (use strike_preference="ITM").
        - SUPERTREND_MACD_FLIP: Supertrend flips direction + EMA 9/21 cross + MACD & DI crossover.
     2. BULL_CALL_SPREAD or BEAR_PUT_SPREAD (Capped-Risk Directional Spread | strike_preference="MULTI_LEG"):
-       - Use instead of naked BUY_CE/BUY_PE when directional trend is bullish/bearish (15m + 5m aligned, ADX >= 20) AND India VIX >= 14.5 (elevated option premiums) or price is approaching PDH/PDL resistance within 40–80 points.
+       - Use instead of naked BUY_CE/BUY_PE when directional trend is bullish/bearish (15m + 5m aligned) AND India VIX >= 14.5 or price is within 40–80 points of PDH/PDL resistance.
 
     === REGIME B: RANGE-BOUND / LOW-ADX SIDEWAYS CHOP (ADX < 20, Price Trapped Inside Levels) ===
     3. IRON_CONDOR (Short OTM Call Spread + Short OTM Put Spread | strike_preference="MULTI_LEG", setup_trigger="LOW_ADX_RANGE_DECAY"):
-       - Valid 10:00 AM – 02:30 PM IST when ADX < 20 (weak trend), India VIX >= 12.0 (decent theta premium), RSI oscillating between 40 and 60, and Nifty spot is safely trapped inside ORB or between PDH and PDL with flat EMAs.
+       - Valid 10:00 AM – 02:30 PM IST when ADX < 20 (weak trend), India VIX >= 12.0, RSI oscillating between 40 and 60, and Nifty spot is trapped inside ORB or between PDH and PDL with flat EMAs.
     4. IRON_BUTTERFLY (Short ATM Straddle + Long OTM Wings | strike_preference="MULTI_LEG", setup_trigger="LOW_ADX_RANGE_DECAY"):
        - Valid 10:30 AM – 02:30 PM IST when ADX < 17, India VIX >= 13.0, and price is tightly pinning right around ATM / EMA 21 / Bollinger Middle Band with Doji/small-body candles.
 
     === REGIME C: VOLATILITY COMPRESSION ABOUT TO EXPLODE (Tight Bollinger Squeeze) ===
     5. LONG_STRANGLE (Long OTM CE + Long OTM PE | strike_preference="MULTI_LEG", setup_trigger="VOLATILITY_COMPRESSION_STRANGLE"):
-       - Valid 09:45 AM – 02:15 PM IST when bollinger_bands.state == "TIGHT_SQUEEZE", India VIX is low (10.5 to 13.5), ATR is compressed at session lows, and price is coiling right at an apex (ORB edge, PDH/PDL, or EMA cluster) poised for a sharp breakout in either direction.
+       - Valid 09:45 AM – 02:15 PM IST when bollinger_bands.state == "TIGHT_SQUEEZE", India VIX is low (10.5 to 13.5), ATR is compressed at session lows, and price is coiling right at an apex (ORB edge, PDH/PDL, or EMA cluster).
 
     === STRICT HOLD RULES ===
-    - Emit HOLD (setup_trigger="NONE") ONLY if India VIX < 10.2 (too dead even for spreads/strangles), if it is past 02:45 PM IST with no clear breakout, or if indicators are actively conflicting during erratic whipsaws.
+    - Emit HOLD (setup_trigger="NONE") ONLY if India VIX < 10.0, if it is past 02:45 PM IST with no clear setup, or if indicators are actively conflicting during erratic whipsaws.
 
     Live Market, Volatility & Multi-Panel Technical Metrics:
     {json.dumps(snapshot, indent=2)}
@@ -924,6 +937,17 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
                     time.sleep(wait_secs)
                     continue
                 raise
+            except Exception as e:
+                # Catches httpx/httpcore RemoteProtocolError, ReadTimeout, ConnectError, and socket drops
+                last_error = e
+                wait_secs = 2 ** attempt
+                print(
+                    f"[{model_name}] Network/Protocol drop ({type(e).__name__}: {e}) "
+                    f"(attempt {attempt}/3). Retrying in {wait_secs}s...",
+                    flush=True,
+                )
+                time.sleep(wait_secs)
+                continue
 
     print(f"All Gemini models unavailable after retries ({last_error}). Defaulting to HOLD.", flush=True)
     return TradeSignal(
@@ -932,8 +956,8 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
         strike_preference="ATM",
         confidence=0,
         market_regime="SQUEEZE_VOLATILE",
-        chart_pattern_read="Unavailable due to temporary API overload.",
-        reasoning="Skipped entry due to temporary Gemini API overload.",
+        chart_pattern_read="Unavailable due to temporary API/network drop.",
+        reasoning="Skipped entry due to temporary Gemini API/network drop.",
     )
 
 # ==========================================
@@ -1030,7 +1054,7 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
             send_telegram(hold_pos_msg)
 
 # ==========================================
-# 8. SINGLE CYCLE & 15-MINUTE BURST LOOP
+# 8. SINGLE CYCLE & 60s/5m BURST LOOP
 # ==========================================
 def format_legs_summary(legs: list[dict], spot: float, vix: float) -> str:
     parts = []
@@ -1040,7 +1064,7 @@ def format_legs_summary(legs: list[dict], spot: float, vix: float) -> str:
     return " | ".join(parts)
 
 def run_single_cycle(test_mode: bool = False) -> bool:
-    """Runs one check cycle."""
+    """Runs one multi-leg check cycle."""
     init_db()
     now_ist = datetime.now(IST)
     print(f"\n[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] Running Multi-Leg Nifty Check (test_mode={test_mode})...", flush=True)
@@ -1101,7 +1125,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             f"🧪 <b>[MULTI-LEG TEST SCAN]</b>\n"
             f"<b>Strategy Pick:</b> {signal.action} ({signal.confidence}%)\n"
             f"<b>Regime:</b> {signal.market_regime} | <b>Trigger:</b> {signal.setup_trigger}\n"
-            f"<b>Nifty Spot:</b> {snapshot['spot_price']} | <b>VIX:</b> {snapshot['india_vix']}\n"
+            f"<b>Nifty Spot:</b> {snapshot['spot_price']} | <b>Gap:</b> {snapshot['opening_gap_pts']:+.1f} pts | <b>VIX:</b> {snapshot['india_vix']}\n"
             f"<b>15m Trend:</b> {snapshot['trend_15m']} | <b>ST:</b> {snapshot['supertrend_signal']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']}{legs_preview}\n"
             f"<b>Chart Read:</b> {signal.chart_pattern_read}\n"
             f"<b>AI Setup:</b> {signal.reasoning}"
@@ -1115,7 +1139,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         "LONG_STRANGLE", "BULL_CALL_SPREAD", "BEAR_PUT_SPREAD"
     }
 
-    if signal.action in valid_actions and signal.confidence >= 75:
+    if signal.action in valid_actions and signal.confidence >= 68:
         symbol, legs, is_credit, margin_per_lot = build_strategy_legs(
             snapshot["spot_price"], signal.action, signal.strike_preference
         )
@@ -1183,31 +1207,47 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         return True
 
 def run_burst_loop(burst_minutes: int = 15):
-    """Runs up to `burst_minutes // 5` aligned 5-minute checks before exiting to commit multileg_trades.db."""
-    total_checks = max(1, burst_minutes // 5)
+    """
+    Runs inside a `burst_minutes` window before exiting to commit multileg_trades.db:
+      - When an OPEN position exists: polls every 60 seconds for faster SL/Target exits.
+      - When flat: sleeps until the next 5-minute candle boundary (+3s buffer).
+    """
     deadline = time.monotonic() + (burst_minutes * 60) - 20
-    print(f"Starting {burst_minutes}-minute multi-leg burst loop ({total_checks} scheduled 5m checks)...", flush=True)
+    check_num = 0
+    print(
+        f"Starting {burst_minutes}-minute multi-leg burst loop "
+        f"(Open-trade poll: {OPEN_TRADE_POLL_SECS}s | Entry scan: {ENTRY_SCAN_BAR_SECS}s)...",
+        flush=True,
+    )
 
-    for check_num in range(1, total_checks + 1):
-        print(f"=== Burst Check {check_num}/{total_checks} ===", flush=True)
+    while True:
+        check_num += 1
+        print(f"=== Burst Check #{check_num} ===", flush=True)
         try:
             keep_going = run_single_cycle(test_mode=False)
         except Exception as e:
-            print(f"[ERROR] Check {check_num} failed ({e}); continuing burst...", flush=True)
+            print(f"[ERROR] Check #{check_num} failed ({e}); continuing burst...", flush=True)
             keep_going = True
 
-        if not keep_going or check_num == total_checks:
+        if not keep_going:
             break
 
+        has_open_trade = get_open_trade() is not None
         now_ist = datetime.now(IST)
-        elapsed_in_bar = (now_ist.minute % 5) * 60 + now_ist.second
-        sleep_secs = max(300 - elapsed_in_bar + 3, 15)
+
+        if has_open_trade:
+            sleep_secs = OPEN_TRADE_POLL_SECS
+            mode_label = "OPEN MULTI-LEG MONITOR (60s)"
+        else:
+            elapsed_in_bar = (now_ist.minute % 5) * 60 + now_ist.second
+            sleep_secs = max(ENTRY_SCAN_BAR_SECS - elapsed_in_bar + 3, 15)
+            mode_label = "NEXT 5M CANDLE"
 
         if time.monotonic() + sleep_secs > deadline:
-            print("Approaching burst window end; exiting loop to commit database.", flush=True)
+            print(f"Approaching {burst_minutes}-minute burst end; exiting loop to commit multileg_trades.db.", flush=True)
             break
 
-        print(f"Sleeping {sleep_secs}s until next 5-minute candle...", flush=True)
+        print(f"[{mode_label}] Sleeping {sleep_secs}s...", flush=True)
         time.sleep(sleep_secs)
 
     print("Burst loop complete. Ready to commit multileg_trades.db.", flush=True)
@@ -1219,7 +1259,7 @@ if __name__ == "__main__":
         "--burst-minutes",
         type=int,
         default=15,
-        help="Duration of internal 5m polling burst in minutes (default: 15, use 5 for single check)",
+        help="Duration of internal polling burst in minutes (default: 15, use 5 for single check)",
     )
     args = parser.parse_args()
 
