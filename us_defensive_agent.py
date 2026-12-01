@@ -148,19 +148,18 @@ def analyze_news_prediction(
         for a in articles
     ]
 
-    prompt = f"""
-    You are a defensive equity research analyst evaluating recent news catalysts for {name} ({ticker}).
-    Current Price: ${price} \vert{} Defensive Buy Zone Ceiling:${buy_zone}
-
-    Analyze the recent headlines below and predict their near-term price impact:
-    - Distinguish between temporary market noise (which creates defensive buying opportunities) vs. structural business deterioration (dividend cuts, major lawsuits, guidance slashes, credit downgrades).
-    - Emit BULLISH (+2 to +5) if catalysts support upside recovery.
-    - Emit NEUTRAL (-1 to +1) if headlines are routine noise.
-    - Emit BEARISH (-2 to -5) if breaking news poses real downside risk.
-
-    Recent Headlines:
-    {json.dumps(headline_snippets, indent=2)}
-    """
+    prompt = (
+        f"You are a defensive equity research analyst evaluating recent news catalysts for {name} ({ticker}).\n"
+        f"Current Price: ${price} | Defensive Buy Zone Ceiling: ${buy_zone}\n\n"
+        "Analyze the recent headlines below and predict their near-term price impact:\n"
+        "- Distinguish between temporary market noise (which creates defensive buying opportunities) vs. "
+        "structural business deterioration (dividend cuts, major lawsuits, guidance slashes, credit downgrades).\n"
+        "- Emit BULLISH (+2 to +5) if catalysts support upside recovery.\n"
+        "- Emit NEUTRAL (-1 to +1) if headlines are routine noise.\n"
+        "- Emit BEARISH (-2 to -5) if breaking news poses real downside risk.\n\n"
+        "Recent Headlines:\n"
+        + json.dumps(headline_snippets, indent=2)
+    )
 
     try:
         response = client.models.generate_content(
@@ -398,4 +397,334 @@ def evaluate_dividend_safety(stock: yf.Ticker, info: dict, sector: str, is_finan
     except Exception:
         pass
 
-    max_payout = 85
+    max_payout = 85.0 if ("Real Estate" in sector or "Utilities" in sector) else MAX_PAYOUT_RATIO_PCT
+    flags = []
+
+    if payout_pct is not None and payout_pct > max_payout:
+        flags.append(f"High Payout {payout_pct}% > {max_payout}%")
+    if fcf_coverage is not None and fcf_coverage < 1.1:
+        flags.append(f"Weak FCF Div Cover {fcf_coverage}x")
+    if div_cut_detected:
+        flags.append("Recent Div Cut")
+
+    safety_status = "⚠️ CAUTION" if flags else "✅ SAFE"
+
+    return {
+        "div_yield": div_yield,
+        "payout_ratio": payout_pct,
+        "fcf_coverage": fcf_coverage,
+        "div_safety": safety_status,
+        "div_flag": "; ".join(flags) if flags else None,
+    }
+
+# ==========================================
+# 7. ETF & DEFENSIVE STOCK EVALUATION ENGINE
+# ==========================================
+def evaluate_us_etf(stock: yf.Ticker, ticker: str, info: dict, price: float, tech: dict, required_mos: float) -> dict:
+    name = info.get("shortName") or ticker
+    pe = info.get("trailingPE")
+    div_raw = info.get("yield") or info.get("dividendYield") or 0
+    div_yield = round(div_raw if div_raw > 0.25 else div_raw * 100, 2)
+
+    exp_raw = info.get("netExpenseRatio") or info.get("annualReportExpenseRatio") or 0
+    exp_pct = round(exp_raw if exp_raw > 0.01 else exp_raw * 100, 2)
+
+    failures = []
+    if exp_pct > MAX_ETF_EXPENSE_RATIO_PCT:
+        failures.append(f"High Fee {exp_pct}% > {MAX_ETF_EXPENSE_RATIO_PCT}%")
+    if pe is not None and pe > MAX_ETF_PE:
+        failures.append(f"Expensive Index P/E {round(pe, 1)} > {MAX_ETF_PE}")
+
+    dma_200 = tech["dma_200"]
+    discount_factor = 0.98 if required_mos >= 0.20 else 1.00
+    buy_zone = round(dma_200 * discount_factor, 2) if dma_200 else round(price * 0.95, 2)
+
+    rsi = tech["rsi_14"]
+    dd_52w = tech["drawdown_52w"] or 0.0
+    in_buy_zone = bool(
+        (price <= buy_zone)
+        or (rsi is not None and rsi <= 42)
+        or (dd_52w <= -6.0)
+    )
+
+    articles = []
+    news_pred = None
+    if failures:
+        decision = "AVOID"
+        action_guidance = f"Avoid — {', '.join(failures)}."
+    elif in_buy_zone:
+        articles = fetch_recent_news(stock, limit=5)
+        news_pred = analyze_news_prediction(ticker, name, price, buy_zone, articles)
+        if news_pred and (news_pred.impact_score <= -3 or news_pred.sentiment == "BEARISH"):
+            decision = "WAIT"
+            action_guidance = f"Wait and see — bearish macro/sector headlines despite pullback to ${price}."
+        else:
+            decision = "BUY"
+            action_guidance = (
+                f"Time to buy — trading on dip (RSI {rsi}, {tech['pct_from_200dma']:+}% vs 200-DMA) "
+                f"with low {exp_pct}% fee."
+            )
+    else:
+        decision = "WAIT"
+        gap_pct = round(((price - buy_zone) / price) * 100, 1)
+        action_guidance = f"Wait and see — {gap_pct}% above target dip zone (≤ ${buy_zone})."
+
+    return {
+        "asset_type": "ETF",
+        "decision": decision,
+        "action_guidance": action_guidance,
+        "ticker": ticker,
+        "name": name,
+        "price": round(float(price), 2),
+        "pe": round(float(pe), 1) if pe else None,
+        "exp_ratio": exp_pct,
+        "div_yield": div_yield,
+        "buy_zone": buy_zone,
+        "rsi_14": rsi,
+        "dma_200": dma_200,
+        "pct_from_200dma": tech["pct_from_200dma"],
+        "drawdown_52w": dd_52w,
+        "failures": failures,
+        "articles": articles,
+        "news_pred": news_pred,
+    }
+
+def evaluate_us_asset(ticker: str, required_mos: float) -> dict | None:
+    try:
+        stock = yf.Ticker(ticker)
+        info = stock.info or {}
+        price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("navPrice")
+        if not price:
+            return None
+
+        tech = fetch_technicals(ticker)
+        quote_type = (info.get("quoteType") or "").upper()
+
+        if quote_type == "ETF":
+            return evaluate_us_etf(stock, ticker, info, float(price), tech, required_mos)
+
+        name = info.get("shortName") or ticker
+        sector = info.get("sector") or "Unknown"
+        is_financial = "Financial" in sector
+
+        market_cap = info.get("marketCap") or 0
+        pe = info.get("trailingPE") or info.get("forwardPE")
+        pb = info.get("priceToBook")
+        eps = info.get("trailingEps")
+        bvps = info.get("bookValue")
+        roe_raw = info.get("returnOnEquity")
+        roe = round(roe_raw * 100, 1) if roe_raw is not None else None
+        fcf = info.get("freeCashflow")
+        current_ratio = info.get("currentRatio")
+        de_raw = info.get("debtToEquity")
+        debt_to_equity = round(de_raw / 100, 2) if de_raw is not None else None
+
+        earnings_info = get_upcoming_earnings_info(stock, info)
+        div_info = evaluate_dividend_safety(stock, info, sector, is_financial)
+
+        graham_number = None
+        if eps and bvps and eps > 0 and bvps > 0:
+            graham_number = round(math.sqrt(22.5 * eps * bvps), 2)
+
+        if is_financial and bvps and bvps > 0:
+            pb_cap = 1.8 if (roe and roe >= 14) else 1.3
+            fair_ceiling = round(bvps * pb_cap, 2)
+        elif eps and eps > 0:
+            pe_cap = MAX_PE_HIGH_ROE if (roe and roe >= 20) else MAX_PE_STANDARD
+            earnings_ceiling = eps * pe_cap
+            if graham_number:
+                fair_ceiling = round((graham_number + earnings_ceiling) / 2, 2)
+            else:
+                fair_ceiling = round(earnings_ceiling, 2)
+        else:
+            fair_ceiling = graham_number
+
+        buy_zone_price = round(fair_ceiling * (1 - required_mos), 2) if fair_ceiling else None
+
+        failures = []
+        if market_cap < MIN_MARKET_CAP_USD:
+            failures.append(f"Small Cap ${market_cap/1e9:.1f}B < $10B")
+
+        max_allowed_pe = MAX_PE_HIGH_ROE if (roe and roe >= 20) else MAX_PE_STANDARD
+        if pe is None or pe <= 0 or pe > max_allowed_pe:
+            failures.append(f"Expensive P/E {round(pe,1) if pe else 'N/A'} > {max_allowed_pe}")
+
+        if roe is None or roe < MIN_ROE_PCT:
+            failures.append(f"Low ROE {roe if roe is not None else 'N/A'}% < {MIN_ROE_PCT}%")
+
+        if not is_financial:
+            if current_ratio is not None and current_ratio < MIN_CURRENT_RATIO:
+                failures.append(f"Low Liquidity (CurrRatio {current_ratio:.2f})")
+            if debt_to_equity is not None and debt_to_equity > MAX_DEBT_TO_EQUITY:
+                failures.append(f"High Debt (D/E {debt_to_equity:.2f} > {MAX_DEBT_TO_EQUITY})")
+            if fcf is not None and fcf <= 0:
+                failures.append("Negative Free Cash Flow")
+
+        if div_info["div_flag"]:
+            failures.append(div_info["div_flag"])
+
+        rsi = tech["rsi_14"]
+        is_defensive_pass = len(failures) == 0
+        in_mos_buy_zone = bool(buy_zone_price and price <= buy_zone_price)
+        oversold_limit = 35 if required_mos >= 0.20 else 38
+        is_oversold_pullback = bool(rsi is not None and rsi <= oversold_limit)
+        has_earnings_risk = earnings_info["earnings_warning"]
+
+        articles = []
+        news_pred = None
+        if not is_defensive_pass:
+            decision = "AVOID"
+            action_guidance = f"Avoid — fails defensive safety rules ({', '.join(failures)})."
+        elif in_mos_buy_zone or is_oversold_pullback:
+            articles = fetch_recent_news(stock, limit=5)
+            news_pred = analyze_news_prediction(
+                ticker, name, round(float(price), 2), buy_zone_price or round(float(price), 2), articles
+            )
+            if has_earnings_risk:
+                decision = "WAIT"
+                action_guidance = (
+                    f"Wait and see — price is attractive (≤ ${buy_zone_price}), "
+                    f"but earnings report in {earnings_info['days_to_earnings']} days ({earnings_info['earnings_date']})."
+                )
+            elif news_pred and (news_pred.impact_score <= -3 or news_pred.sentiment == "BEARISH"):
+                decision = "WAIT"
+                action_guidance = (
+                    f"Wait and see — cheap valuation (≤ ${buy_zone_price}), "
+                    f"but bearish news catalyst detected ({news_pred.impact_score:+d}/5)."
+                )
+            else:
+                decision = "BUY"
+                action_guidance = (
+                    f"Time to buy — trades inside safety buy zone (≤ ${buy_zone_price}) "
+                    f"with safe dividend ({div_info['div_yield']}%) & no near-term earnings trap."
+                )
+        else:
+            decision = "WAIT"
+            gap_pct = round(((price - buy_zone_price) / price) * 100, 1) if buy_zone_price else 0.0
+            action_guidance = (
+                f"Wait and see — strong fundamentals, but currently {gap_pct}% above "
+                f"defensive buy zone (wait for ≤ ${buy_zone_price})."
+            )
+
+        return {
+            "asset_type": "STOCK",
+            "decision": decision,
+            "action_guidance": action_guidance,
+            "ticker": ticker,
+            "name": name,
+            "sector": sector,
+            "price": round(float(price), 2),
+            "pe": round(float(pe), 1) if pe else None,
+            "pb": round(float(pb), 2) if pb else None,
+            "roe": roe,
+            "div_yield": div_info["div_yield"],
+            "payout_ratio": div_info["payout_ratio"],
+            "fcf_coverage": div_info["fcf_coverage"],
+            "div_safety": div_info["div_safety"],
+            "earnings_date": earnings_info["earnings_date"],
+            "days_to_earnings": earnings_info["days_to_earnings"],
+            "graham_number": graham_number,
+            "fair_ceiling": fair_ceiling,
+            "buy_zone": buy_zone_price,
+            "rsi_14": rsi,
+            "dma_200": tech["dma_200"],
+            "pct_from_200dma": tech["pct_from_200dma"],
+            "failures": failures,
+            "articles": articles,
+            "news_pred": news_pred,
+        }
+    except Exception as e:
+        print(f"Error scanning {ticker}: {e}")
+        return None
+
+# ==========================================
+# 8. MAIN SCANNER & CLEAR ACTION REPORT
+# ==========================================
+def run_us_defensive_scan():
+    tickers = load_us_watchlist()
+    macro = fetch_us_macro_regime()
+    now_est = datetime.now(EST).strftime("%Y-%m-%d %H:%M EST")
+
+    print(f"Scanning {len(tickers)} US assets at {now_est} | Dynamic MoS: {macro['mos_pct']}%...")
+
+    results = []
+    for t in tickers:
+        data = evaluate_us_asset(t, required_mos=macro["dynamic_mos"])
+        if data:
+            results.append(data)
+        time.sleep(0.3)
+
+    buy_list = [r for r in results if r["decision"] == "BUY"]
+    wait_list = [r for r in results if r["decision"] == "WAIT"]
+    avoid_list = [r for r in results if r["decision"] == "AVOID"]
+
+    adj_str = f" ({', '.join(macro['adjustments'])})" if macro["adjustments"] else " (Baseline)"
+    lines = [
+        f"🇺🇸 <b>US DEFENSIVE ACTION REPORT</b>",
+        f"<i>{now_est}</i>\n",
+        f"📋 <b>TODAY'S DECISION SUMMARY:</b>",
+        f"🟢 <b>TIME TO BUY:</b> {len(buy_list)}  |  🟡 <b>WAIT & SEE:</b> {len(wait_list)}  |  🔴 <b>AVOID:</b> {len(avoid_list)}",
+        f"🧭 <b>Position Sizing:</b> {macro['pacing_advice']}\n",
+        f"🌐 <b>MACRO BACKDROP:</b>",
+        f"• S&P 500: {macro['sp500_price']} ({macro['sp500_regime']}) | VIX: {macro['vix']} | 10Y: {macro['tnx_yield']}%",
+        f"• Required Margin of Safety: <b>{macro['mos_pct']}%</b>{adj_str}\n",
+    ]
+
+    # 1. TIME TO BUY
+    lines.append("🟢 <b>1. TIME TO BUY (ACCUMULATE NOW):</b>")
+    if buy_list:
+        for r in buy_list:
+            tag = "[ETF]" if r["asset_type"] == "ETF" else "[STOCK]"
+            news_str = format_news_details(r.get("news_pred"), r.get("articles"))
+            if r["asset_type"] == "ETF":
+                metrics = (
+                    f"Yield: {r['div_yield']}% | Fee: {r['exp_ratio']}% | P/E: {r['pe']} | "
+                    f"RSI: {r['rsi_14']} | 200DMA: {r['pct_from_200dma']:+}%"
+                )
+            else:
+                earn_str = f"{r['days_to_earnings']}d away" if r["days_to_earnings"] is not None else "N/A"
+                metrics = (
+                    f"P/E: {r['pe']} | ROE: {r['roe']}% | Div: {r['div_yield']}% [{r['div_safety']}] | "
+                    f"RSI: {r['rsi_14']} | Earnings: {earn_str}"
+                )
+            lines.append(
+                f"• <b>{r['ticker']}</b> {tag} — <b>${r['price']}</b> (Buy Zone ≤ ${r['buy_zone']})\n"
+                f"  👉 <i>{r['action_guidance']}</i>\n"
+                f"  📊 {metrics}{news_str}"
+            )
+    else:
+        lines.append("• None today — hold cash and wait for better entry prices.")
+    lines.append("")
+
+    # 2. WAIT AND SEE
+    lines.append("🟡 <b>2. WAIT AND SEE (GOOD QUALITY — HOLD OFF FOR NOW):</b>")
+    if wait_list:
+        for r in wait_list:
+            tag = "[ETF]" if r["asset_type"] == "ETF" else "[STOCK]"
+            news_str = format_news_details(r.get("news_pred"), r.get("articles"))
+            lines.append(
+                f"• <b>{r['ticker']}</b> {tag} — <b>${r['price']}</b> (Target ≤ ${r['buy_zone']})\n"
+                f"  ⏳ <i>{r['action_guidance']}</i>{news_str}"
+            )
+    else:
+        lines.append("• None.")
+    lines.append("")
+
+    # 3. AVOID
+    lines.append("🔴 <b>3. AVOID (DO NOT BUY — FAILS DEFENSIVE RULES):</b>")
+    if avoid_list:
+        for r in avoid_list:
+            tag = "[ETF]" if r["asset_type"] == "ETF" else "[STOCK]"
+            lines.append(
+                f"• <b>{r['ticker']}</b> {tag} — <b>${r['price']}</b>\n"
+                f"  ⛔ <i>{r['action_guidance']}</i>"
+            )
+    else:
+        lines.append("• None.")
+
+    report = "\n".join(lines)
+    print(report)
+    send_telegram(report)
+
+if __name__ == "__main__":
+    run_us_defensive_scan()
