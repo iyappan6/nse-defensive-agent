@@ -3,6 +3,7 @@ import os
 import html
 import json
 import time
+import socket
 import sqlite3
 import argparse
 import requests
@@ -19,8 +20,10 @@ from google import genai
 from google.genai import types
 from google.genai.errors import ServerError, ClientError, APIError
 
+socket.setdefaulttimeout(15)
+
 # ==========================================
-# 1. CONFIGURATION & $5,000 ACCOUNT GUARDRAILS
+# 1. CONFIGURATION & $5,000 HIGH-WIN-RATE GUARDRAILS
 # ==========================================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -39,18 +42,26 @@ NUM_CONTRACTS = 1
 RISK_FREE_RATE = 0.042          # ~4.2% US 10Y Treasury yield proxy
 SPX_WING_WIDTH = 10.0           # 10-point defined-risk wings ($1,000 max gross width)
 
-# Target & Stop-Loss Guardrails
-DEBIT_TARGET_PCT = 0.25         # +25% profit target on debit spreads
-DEBIT_SL_PCT = 0.15             # -15% stop-loss on debit spreads
-TRAIL_TRIGGER_PCT = 0.12        # Trail stop once up +12%
-TRAIL_STEP_PCT = 0.05           # Lock profit 5% below peak value
+# Asymmetric Debit Spread Exit Rules (Survives 5m noise, lets winners run +45%)
+DEBIT_TARGET_PCT = 0.45         # +45% profit target (1.5 : 1 reward-to-risk)
+DEBIT_SL_PCT = 0.30             # -30% hard stop-loss (prevents normal 5m spread shakeouts)
+BREAKEVEN_LOCK_PCT = 0.15       # Move stop-loss to entry price (0% risk) once up +15%
+TRAIL_TRIGGER_PCT = 0.25        # Activate trailing profit lock once up +25%
+TRAIL_STEP_PCT = 0.08           # Lock profit 8% below peak value
 
+# High-Probability Credit Spread Exit Rules (~84% OTM Win Rate)
 CREDIT_TARGET_DECAY_PCT = 0.50  # Close credit spreads at 50% of max credit captured
-CREDIT_SL_MULT = 1.75           # Close credit spreads if buyback cost hits 1.75x credit received
+CREDIT_SL_MULT = 2.00           # Wider 2.0x stop-loss so intraday IV spikes don't shake out
 
-MAX_TRADES_PER_DAY = 2
-POST_SL_COOLDOWN_MINS = 30
-MIN_CONFIDENCE_GATE = 78
+# Anti-Whipsaw & Confluence Thresholds
+MIN_CONFIDENCE_GATE = 74        # Selective 74% quality threshold
+MIN_DEBIT_ADX = 23.0            # Minimum ADX(14) required for directional debit spreads
+LUNCH_CHOP_MIN_ADX = 26.0       # Stricter ADX required during 11:45-13:30 EST lunch lull
+MAX_CALL_RSI = 68.0             # Prevent chasing overbought spikes on Bull Call Spreads
+MIN_PUT_RSI = 32.0              # Prevent chasing oversold flushes on Bear Put Spreads
+
+MAX_TRADES_PER_DAY = 2          # Max 2 high-conviction SPX spreads per session
+POST_SL_COOLDOWN_MINS = 45      # 45m cooldown after any loss to let regime reset
 DB_PATH = "spx_trades.db"
 
 OPEN_TRADE_POLL_SECS = 60
@@ -65,10 +76,30 @@ FALLBACK_MODELS = [
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 # ==========================================
-# 2. TELEGRAM & HTML SANITIZATION HELPERS
+# 2. TELEGRAM, HTML & YFINANCE HELPERS
 # ==========================================
 def esc(text) -> str:
     return html.escape(str(text), quote=False) if text is not None else ""
+
+def flatten_yf_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df is not None and not df.empty and isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        df.columns = df.columns.get_level_values(0)
+    return df
+
+def safe_last_float(df: pd.DataFrame, col: str = "Close", default: float = 15.0) -> float:
+    if df is None or df.empty:
+        return default
+    clean_df = flatten_yf_df(df)
+    if col not in clean_df.columns:
+        return default
+    s = clean_df[col].dropna()
+    if s.empty:
+        return default
+    val = s.iloc[-1]
+    if isinstance(val, pd.Series):
+        val = val.iloc[0]
+    return float(val)
 
 def send_telegram(msg: str, photo_bytes: bytes = None):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -137,6 +168,7 @@ def init_db():
             breakeven_desc TEXT,
             iv_pct REAL,
             est_win_prob_pct REAL,
+            confidence_pct INTEGER DEFAULT 0,
             net_delta REAL,
             net_gamma REAL,
             net_theta REAL,
@@ -151,6 +183,10 @@ def init_db():
             ai_reasoning TEXT
         )
     """)
+    c.execute("PRAGMA table_info(trades)")
+    cols = {row[1] for row in c.fetchall()}
+    if "confidence_pct" not in cols:
+        c.execute("ALTER TABLE trades ADD COLUMN confidence_pct INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -272,7 +308,6 @@ def detect_chart_patterns(df: pd.DataFrame) -> list[str]:
     lower_wick = min(o, c) - l
     is_green = c >= o
 
-    # 1. Single & Multi-Candle Formations
     if body / rng <= 0.15:
         patterns.append("DOJI_INDECISION")
     elif lower_wick / rng >= 0.55 and body / rng <= 0.30:
@@ -292,7 +327,6 @@ def detect_chart_patterns(df: pd.DataFrame) -> list[str]:
     elif p2c > p2o and abs(pc - po) <= (rng * 0.25) and not is_green and c < ((p2o + p2c) / 2):
         patterns.append("EVENING_STAR_REVERSAL")
 
-    # 2. Structural Patterns (Double Top/Bottom, Triangles, Wedges, Head & Shoulders)
     sub = df.tail(30)
     first_half, second_half = sub.iloc[:15], sub.iloc[15:]
     tol = c * 0.0012
@@ -322,7 +356,6 @@ def detect_chart_patterns(df: pd.DataFrame) -> list[str]:
     if s2["Low"].min() < s1["Low"].min() - tol and s2["Low"].min() < s3["Low"].min() - tol and abs(s1["Low"].min() - s3["Low"].min()) <= tol * 1.5:
         patterns.append("INVERSE_HEAD_AND_SHOULDERS")
 
-    # 3. RSI Divergences
     if second_half["Low"].min() < first_half["Low"].min() and second_half["RSI_14"].min() > (first_half["RSI_14"].min() + 2.5):
         patterns.append("BULLISH_RSI_DIVERGENCE")
     if second_half["High"].max() > first_half["High"].max() and second_half["RSI_14"].max() < (first_half["RSI_14"].max() - 2.5):
@@ -337,10 +370,8 @@ def fetch_spx_market_data() -> tuple[dict, pd.DataFrame]:
     if df.empty:
         raise ValueError("Unable to fetch S&P 500 (^GSPC) 5m data.")
 
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    if isinstance(vix_df.columns, pd.MultiIndex):
-        vix_df.columns = vix_df.columns.get_level_values(0)
+    df = flatten_yf_df(df)
+    vix_val = safe_last_float(vix_df, col="Close", default=15.0)
 
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC").tz_convert(EST)
@@ -366,7 +397,6 @@ def fetch_spx_market_data() -> tuple[dict, pd.DataFrame]:
     day_low = round(float(today_df["Low"].min()), 2) if not today_df.empty else pdl
     today_open = round(float(today_df["Open"].iloc[0]), 2) if not today_df.empty else pdc
 
-    # Intraday VWAP (resets each trading session)
     typical_price = (df["High"] + df["Low"] + df["Close"]) / 3.0
     vol = df["Volume"].replace(0, 1.0)
     df["TPV"] = typical_price * vol
@@ -374,7 +404,6 @@ def fetch_spx_market_data() -> tuple[dict, pd.DataFrame]:
     df["CUM_VOL"] = df.groupby("trade_date")["Volume"].transform(lambda s: s.replace(0, 1.0).cumsum())
     df["VWAP"] = df["CUM_TPV"] / df["CUM_VOL"]
 
-    # 15m Opening Range (09:30 - 09:45 AM EST)
     orb_window = today_df[(today_df.index.time >= dt_time(9, 30)) & (today_df.index.time < dt_time(9, 45))]
     if len(orb_window) >= 3:
         orb_ready = True
@@ -385,22 +414,18 @@ def fetch_spx_market_data() -> tuple[dict, pd.DataFrame]:
         orb_high = day_high
         orb_low = day_low
 
-    # EMAs (9, 21, 50)
     df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
     df["EMA_21"] = df["Close"].ewm(span=21, adjust=False).mean()
     df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
 
-    # Bollinger Bands (20, 2)
     df["BB_MID"] = df["Close"].rolling(window=20).mean()
     bb_std = df["Close"].rolling(window=20).std()
     df["BB_UPPER"] = df["BB_MID"] + (2.0 * bb_std)
     df["BB_LOWER"] = df["BB_MID"] - (2.0 * bb_std)
     df["BB_WIDTH_PCT"] = ((df["BB_UPPER"] - df["BB_LOWER"]) / df["BB_MID"]) * 100
 
-    # Supertrend (10, 3)
     df["SUPERTREND"], df["ST_DIR"] = compute_supertrend(df, period=10, multiplier=3.0)
 
-    # RSI (14) & Stochastic (14, 3)
     delta = df["Close"].diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
@@ -411,20 +436,17 @@ def fetch_spx_market_data() -> tuple[dict, pd.DataFrame]:
     df["STOCH_K"] = 100 * ((df["Close"] - low_14) / (high_14 - low_14).replace(0, np.nan))
     df["STOCH_D"] = df["STOCH_K"].rolling(window=3).mean()
 
-    # MACD (12, 26, 9)
     ema_12 = df["Close"].ewm(span=12, adjust=False).mean()
     ema_26 = df["Close"].ewm(span=26, adjust=False).mean()
     df["MACD"] = ema_12 - ema_26
     df["MACD_SIGNAL"] = df["MACD"].ewm(span=9, adjust=False).mean()
     df["MACD_HIST"] = df["MACD"] - df["MACD_SIGNAL"]
 
-    # ATR (14) & ADX (14)
     prev_close = df["Close"].shift(1)
     tr = pd.concat([df["High"] - df["Low"], (df["High"] - prev_close).abs(), (df["Low"] - prev_close).abs()], axis=1).max(axis=1)
     df["ATR_14"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
     df["ADX_14"], df["PLUS_DI"], df["MINUS_DI"] = compute_adx(df, period=14)
 
-    # 15m Trend Alignment
     df_15m = df.resample("15min").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
     df_15m["EMA_9"] = df_15m["Close"].ewm(span=9, adjust=False).mean()
     df_15m["EMA_21"] = df_15m["Close"].ewm(span=21, adjust=False).mean()
@@ -439,7 +461,6 @@ def fetch_spx_market_data() -> tuple[dict, pd.DataFrame]:
     latest = df.iloc[-1]
     spot = round(float(latest["Close"]), 2)
     vwap_val = round(float(latest["VWAP"]), 2)
-    vix_val = float(vix_df["Close"].dropna().iloc[-1]) if not vix_df.empty else 15.0
 
     swing = max(day_high - day_low, 0.5)
     fib_levels = {
@@ -456,10 +477,12 @@ def fetch_spx_market_data() -> tuple[dict, pd.DataFrame]:
         else "NORMAL"
     )
 
+    now_est = datetime.now(EST)
     snapshot = {
         "ticker": SYMBOL,
         "settlement": "CASH_SETTLED_EUROPEAN (Section 1256)",
-        "est_time": datetime.now(EST).strftime("%Y-%m-%d %H:%M EST"),
+        "est_time": now_est.strftime("%Y-%m-%d %H:%M EST"),
+        "in_lunch_chop_window": bool(dt_time(11, 45) <= now_est.time() <= dt_time(13, 30)),
         "spot_price": spot,
         "vwap": vwap_val,
         "vwap_bias": "ABOVE_VWAP_BULLISH" if spot >= vwap_val else "BELOW_VWAP_BEARISH",
@@ -538,7 +561,7 @@ def generate_chart_image(df: pd.DataFrame, snapshot: dict, lookback: int = 60) -
     kwargs = dict(
         type="candle",
         style="yahoo",
-        title=f"SPX (5m Defined-Risk Options | $5k Cap) | Spot: {snapshot['spot_price']} | VIX: {snapshot['cboe_vix']}",
+        title=f"SPX (5m Anti-Whipsaw Options | $5k Cap) | Spot: {snapshot['spot_price']} | ADX: {snapshot['adx_14']}",
         ylabel="SPX Index",
         addplot=apds,
         panel_ratios=(4, 1.2, 1.2, 1.2),
@@ -622,25 +645,20 @@ def build_synthetic_spx_chain(spot: float, vix_val: float, dte: int, is_call: bo
     return pd.DataFrame(rows)
 
 def select_spx_spread_structure(spot: float, strategy_type: str, vix_val: float = 15.0) -> dict:
-    """
-    Constructs defined-risk 10-point SPX vertical spreads or Iron Condors sized for a $5,000 account:
-      - BULL_CALL_SPREAD / BEAR_PUT_SPREAD (Debit spreads, ~$450-$700 max risk)
-      - BULL_PUT_SPREAD / BEAR_CALL_SPREAD (Credit spreads, ~$750-$850 max risk)
-      - IRON_CONDOR (10-pt wings both sides, ~$700-$820 max risk)
-    """
     tk = yf.Ticker(CHAIN_TICKER)
     expirations = list(tk.options or ())
     today_est = datetime.now(EST).date()
     is_credit = strategy_type in ("BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "IRON_CONDOR")
 
-    target_min_dte, target_max_dte = (1, 4) if is_credit else (0, 2)
+    # Use 1-4 DTE so intraday theta burn doesn't crush debit spreads or spike 0DTE gamma
+    target_min_dte, target_max_dte = (1, 4)
 
     if expirations:
         exp_with_dte = []
         for exp_str in expirations:
             exp_dt = datetime.strptime(exp_str, "%Y-%m-%d").date()
             dte = (exp_dt - today_est).days
-            if dte >= 0:
+            if dte >= 1:
                 exp_with_dte.append((exp_str, dte))
 
         chosen_exp, chosen_dte = exp_with_dte[0] if exp_with_dte else (expirations[0], 1)
@@ -748,7 +766,7 @@ def select_spx_spread_structure(spot: float, strategy_type: str, vix_val: float 
         }
 
     if strategy_type == "BULL_PUT_SPREAD":
-        short_p = get_contract_row(puts_df, spot * 0.992, "PUT")  # ~0.8% OTM (~55-60 pts below SPX)
+        short_p = get_contract_row(puts_df, spot * 0.990, "PUT")
         long_p = get_contract_row(puts_df, short_p["strike"] - SPX_WING_WIDTH, "PUT")
         width = max(short_p["strike"] - long_p["strike"], 5.0)
         net_credit = round(min(max(short_p["mid"] - long_p["mid"], 0.80), width - 1.00), 2)
@@ -773,7 +791,7 @@ def select_spx_spread_structure(spot: float, strategy_type: str, vix_val: float 
         }
 
     if strategy_type == "BEAR_CALL_SPREAD":
-        short_c = get_contract_row(calls_df, spot * 1.008, "CALL")  # ~0.8% OTM (~55-60 pts above SPX)
+        short_c = get_contract_row(calls_df, spot * 1.010, "CALL")
         long_c = get_contract_row(calls_df, short_c["strike"] + SPX_WING_WIDTH, "CALL")
         width = max(long_c["strike"] - short_c["strike"], 5.0)
         net_credit = round(min(max(short_c["mid"] - long_c["mid"], 0.80), width - 1.00), 2)
@@ -798,9 +816,9 @@ def select_spx_spread_structure(spot: float, strategy_type: str, vix_val: float 
         }
 
     # IRON_CONDOR (10-pt wings on both sides)
-    short_p = get_contract_row(puts_df, spot * 0.990, "PUT")
+    short_p = get_contract_row(puts_df, spot * 0.988, "PUT")
     long_p = get_contract_row(puts_df, short_p["strike"] - SPX_WING_WIDTH, "PUT")
-    short_c = get_contract_row(calls_df, spot * 1.010, "CALL")
+    short_c = get_contract_row(calls_df, spot * 1.012, "CALL")
     long_c = get_contract_row(calls_df, short_c["strike"] + SPX_WING_WIDTH, "CALL")
     wing_width = max(short_p["strike"] - long_p["strike"], long_c["strike"] - short_c["strike"], 5.0)
     net_credit = round(min(max((short_p["mid"] - long_p["mid"]) + (short_c["mid"] - long_c["mid"]), 1.20), wing_width - 1.00), 2)
@@ -824,7 +842,7 @@ def select_spx_spread_structure(spot: float, strategy_type: str, vix_val: float 
         "max_profit_usd": round(net_credit * CONTRACT_MULTIPLIER * NUM_CONTRACTS, 2),
         "breakeven_desc": f"{be_low} to {be_high}",
         "iv_pct": round((short_p["iv_pct"] + short_c["iv_pct"]) / 2.0, 1),
-        "est_win_prob_pct": round(max(pop_low + pop_high - 100.0, 50.0), 1),
+        "est_win_prob_pct": round(max(pop_low + pop_high - 100.0, 52.0), 1),
         "net_greeks": aggregate_net_greeks(legs),
         "legs": legs,
     }
@@ -843,7 +861,7 @@ class SPXSignal(BaseModel):
             "FIB_GOLDEN_BOUNCE, VWAP_SUPERTREND_FLIP, RANGE_THETA_CONDOR, or NONE"
         )
     )
-    confidence: int = Field(description="Confidence score 0-100")
+    confidence: int = Field(description="Confidence score 0-100 representing probability and confluence quality of the setup")
     market_regime: str = Field(description="STRONG_UPTREND, STRONG_DOWNTREND, RANGE_CHOP, or SQUEEZE")
     chart_read: str = Field(description="Concise summary of chart pattern, VWAP, Supertrend, RSI, Stochastic, MACD, and ADX")
     reasoning: str = Field(description="Why this defined-risk 10-point SPX spread fits the setup, Greeks, and $5,000 account risk limit")
@@ -857,23 +875,22 @@ def analyze_spx_chart_with_ai(snapshot: dict, chart_bytes: bytes) -> SPXSignal:
         )
 
     prompt = f"""
-    You are an institutional SPX (S&P 500 Index) options strategist managing a $5,000 defined-risk account.
+    You are a disciplined institutional SPX (S&P 500 Index) options strategist managing a $5,000 defined-risk account.
     Inspect BOTH the attached 4-panel 5-minute SPX chart image and the live technical metrics below:
     - Panel 0: Candlesticks, EMA 9/21, pink dashed VWAP, Bollinger Bands 20,2, Supertrend 10,3, PDH, PDL, ORB High/Low, and Fib 50%.
     - Panel 1: RSI (14). Panel 2: MACD (12,26,9). Panel 3: ADX (14) +DI/-DI.
 
-    Select ONLY high-conviction setups (confidence >= 78) using defined-risk 10-point SPX spreads:
-    1. STRONG BULLISH BREAKOUT (ADX >= 22, 15m BULLISH, Supertrend BULLISH, Spot > VWAP & EMA 9 > EMA 21):
-       - Emit BULL_CALL_SPREAD when VIX < 17 OR BULL_PUT_SPREAD when VIX >= 17.
-    2. STRONG BEARISH BREAKDOWN (ADX >= 22, 15m BEARISH, Supertrend BEARISH, Spot < VWAP & EMA 9 < EMA 21):
-       - Emit BEAR_PUT_SPREAD when VIX < 17 OR BEAR_CALL_SPREAD when VIX >= 17.
-    3. CHART PATTERN REVERSALS (DOUBLE_BOTTOM_REVERSAL, DOUBLE_TOP_BREAKDOWN, HEAD_AND_SHOULDERS, PDH_PDL_SWEEP, FIB_GOLDEN_BOUNCE):
-       - Emit BULL_PUT_SPREAD / BULL_CALL_SPREAD on confirmed bullish reversal candles (Hammer, Engulfing, Morning Star, Bullish RSI Divergence) at PDL, VWAP, or Fib 50%.
-       - Emit BEAR_CALL_SPREAD / BEAR_PUT_SPREAD on confirmed bearish rejection candles (Shooting Star, Bearish Engulfing, Evening Star, Bearish RSI Divergence) at PDH or VWAP.
-    4. LOW-ADX RANGE CHOP (ADX < 19, price trapped inside ORB or PDH-PDL, VIX >= 13.0):
+    STRICT ANTI-WHIPSAW RULES (Confidence Gate >= {MIN_CONFIDENCE_GATE}%):
+    1. STRONG BULLISH TREND (ADX >= {MIN_DEBIT_ADX}, trend_15m == BULLISH, Spot > VWAP, Supertrend BULLISH, RSI <= {MAX_CALL_RSI}):
+       - Emit BULL_CALL_SPREAD (VIX < 18) or BULL_PUT_SPREAD (VIX >= 18).
+    2. STRONG BEARISH TREND (ADX >= {MIN_DEBIT_ADX}, trend_15m == BEARISH, Spot < VWAP, Supertrend BEARISH, RSI >= {MIN_PUT_RSI}):
+       - Emit BEAR_PUT_SPREAD (VIX < 18) or BEAR_CALL_SPREAD (VIX >= 18).
+    3. SUPPORT / RESISTANCE REVERSALS (Hammer, Engulfing, Double Bottom/Top, RSI Divergence at PDH, PDL, ORB, or Fib 50%):
+       - Emit BULL_PUT_SPREAD at support or BEAR_CALL_SPREAD at resistance (collect theta instead of chasing).
+    4. INTRADAY RANGE CHOP (ADX < 21, price oscillating between ORB High/Low or PDH/PDL):
        - Emit IRON_CONDOR to harvest theta decay.
     5. HOLD:
-       - Emit HOLD (pattern_setup="NONE") if signals conflict or risk/reward is poor.
+       - Emit HOLD if ADX < {MIN_DEBIT_ADX} without clear range boundaries, if 5m and 15m trends conflict, or if RSI is overextended (> 68 or < 32).
 
     Live SPX Technical Snapshot:
     {json.dumps(snapshot, indent=2)}
@@ -946,7 +963,7 @@ def send_stage1_pre_buy_intimation(
 
     msg = (
         f"⏳ <b>[STAGE 1: PRE-BUY SPX SETUP ALERT — {esc(signal.action)}]</b>\n"
-        f"<b>Pattern Trigger:</b> {esc(signal.pattern_setup)} (Confidence: <b>{signal.confidence}%</b>)\n"
+        f"<b>AI Confidence:</b> <b>{signal.confidence}%</b> (Gate: ≥ {MIN_CONFIDENCE_GATE}%) | <b>Setup:</b> {esc(signal.pattern_setup)}\n"
         f"<b>Structure:</b> {esc(struct['structure_name'])}\n"
         f"<b>Expiration Date:</b> <code>{esc(struct['expiry_date'])}</code> (<b>{struct['dte']} DTE</b>)\n"
         f"<b>Net Position Greeks:</b> Δ <code>{ng['delta']:+.3f}</code> | Γ <code>{ng['gamma']:.4f}</code> | Θ <code>{ng['theta']:+.3f}/d</code> | ν <code>{ng['vega']:+.3f}</code>\n"
@@ -969,10 +986,10 @@ def send_stage2_bought_intimation(
     msg = (
         f"🟢 <b>[STAGE 2: SPX TRADE BOUGHT / EXECUTED — ID #{trade_id}]</b>\n"
         f"<b>Structure:</b> {esc(struct['structure_name'])}\n"
-        f"<b>Strategy:</b> {esc(signal.action)} ({esc(signal.pattern_setup)})\n"
+        f"<b>AI Confidence:</b> <b>{signal.confidence}%</b> | <b>Strategy:</b> {esc(signal.action)} ({esc(signal.pattern_setup)})\n"
         f"<b>Expiry:</b> <code>{esc(struct['expiry_date'])}</code> ({struct['dte']} DTE) | <b>Contracts:</b> {NUM_CONTRACTS}x100\n"
         f"<b>Fill Price ({action_verb}):</b> <b>${struct['entry_price']:.2f}</b> (${struct['entry_price'] * 100:,.2f} total)\n"
-        f"<b>Active Guardrails:</b> Target <b>${target_price:.2f}</b> | Stop-Loss <b>${stop_loss:.2f}</b>\n"
+        f"<b>Active Guardrails:</b> Target <b>${target_price:.2f}</b> | Stop-Loss <b>${stop_loss:.2f}</b> (+15% Breakeven Lock)\n"
         f"<b>Position Greeks:</b> Δ {ng['delta']:+.3f} | Γ {ng['gamma']:.4f} | Θ {ng['theta']:+.3f}/day | ν {ng['vega']:+.3f}\n"
         f"<b>Max Risk Committed:</b> ${struct['max_risk_usd']:,.2f} | <b>Remaining $5k Balance:</b> ${new_balance:,.2f}"
     )
@@ -1000,7 +1017,7 @@ def send_stage4_sold_intimation(
         f"{icon} <b>[STAGE 4: SPX TRADE SOLD / CLOSED — ID #{tr['id']}]</b>\n"
         f"<b>Structure:</b> {esc(tr['structure_name'])}\n"
         f"<b>Exit Reason:</b> <b>{esc(exit_reason)}</b>\n"
-        f"<b>Expiration:</b> {esc(tr['expiry_date'])} | <b>Strategy:</b> {esc(tr['strategy_type'])}\n"
+        f"<b>Expiration:</b> {esc(tr['expiry_date'])} | <b>Strategy:</b> {esc(tr['strategy_type'])} (Conf: {tr.get('confidence_pct', 0)}%)\n"
         f"<b>Entry Price:</b> ${tr['entry_price']:.2f} | <b>Exit Fill:</b> <b>${exit_val:.2f}</b>\n"
         f"<b>Realized P&amp;L:</b> <b>${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)</b>\n"
         f"<b>Updated Virtual Balance ($5k Start):</b> <b>${new_balance:,.2f}</b>"
@@ -1009,7 +1026,7 @@ def send_stage4_sold_intimation(
     send_telegram(msg)
 
 # ==========================================
-# 8. LIVE SPX POSITION MONITOR (PRE-SELL + SOLD)
+# 8. LIVE SPX POSITION MONITOR (BREAKEVEN + TRAILING + PRE-SELL + SOLD)
 # ==========================================
 def reprice_open_spx_structure(trade: dict) -> float:
     tk = yf.Ticker(CHAIN_TICKER)
@@ -1019,8 +1036,8 @@ def reprice_open_spx_structure(trade: dict) -> float:
     if legs[0]["contractSymbol"].startswith("SPXW_SYNTH_"):
         spot_df = yf.download(SPOT_TICKER, period="1d", interval="5m", progress=False)
         vix_df = yf.download("^VIX", period="1d", interval="15m", progress=False)
-        spot = float(spot_df["Close"].dropna().iloc[-1])
-        vix = float(vix_df["Close"].dropna().iloc[-1]) if not vix_df.empty else 15.0
+        spot = safe_last_float(spot_df, col="Close", default=5800.0)
+        vix = safe_last_float(vix_df, col="Close", default=15.0)
         exp_dt = datetime.strptime(trade["expiry_date"], "%Y-%m-%d").date()
         dte = max((exp_dt - datetime.now(EST).date()).days, 0)
         calls_df = build_synthetic_spx_chain(spot, vix, dte, is_call=True)
@@ -1074,10 +1091,14 @@ def evaluate_open_spx_trade():
     if is_credit:
         best_low = min(tr["peak_price"], curr_val)
         if curr_val < tr["peak_price"]:
-            if (entry - best_low) / entry >= 0.30:
+            decay_ratio = (entry - best_low) / entry
+            if decay_ratio >= 0.30:
                 new_sl = round(best_low * 1.25, 2)
                 if new_sl < stop_loss:
                     stop_loss = new_sl
+            elif decay_ratio >= 0.20 and stop_loss > entry:
+                stop_loss = entry  # Lock breakeven on credit spread once 20% decayed
+
             conn = sqlite3.connect(DB_PATH)
             conn.execute("UPDATE trades SET peak_price = ?, stop_loss = ? WHERE id = ?", (best_low, stop_loss, tr["id"]))
             conn.commit()
@@ -1089,7 +1110,12 @@ def evaluate_open_spx_trade():
         if curr_val <= target:
             exit_reason = "50% CREDIT DECAY TARGET HIT 🎯"
         elif curr_val >= stop_loss:
-            exit_reason = "CREDIT PROFIT LOCK 🔒" if stop_loss < entry else "CREDIT STOP LOSS HIT 🛑"
+            if stop_loss < entry:
+                exit_reason = "CREDIT TRAILING PROFIT LOCK 🔒"
+            elif stop_loss == entry:
+                exit_reason = "BREAKEVEN RISK-FREE EXIT 🛡️"
+            else:
+                exit_reason = "CREDIT STOP LOSS HIT 🛑"
         elif not presell_sent:
             target_dist = max(entry - target, 0.01)
             sl_dist = max(stop_loss - entry, 0.01)
@@ -1100,10 +1126,14 @@ def evaluate_open_spx_trade():
     else:
         peak = max(tr["peak_price"], curr_val)
         if curr_val > tr["peak_price"]:
-            if (peak - entry) / entry >= TRAIL_TRIGGER_PCT:
+            gain_ratio = (peak - entry) / entry
+            if gain_ratio >= TRAIL_TRIGGER_PCT:
                 new_sl = round(peak * (1 - TRAIL_STEP_PCT), 2)
                 if new_sl > stop_loss:
                     stop_loss = new_sl
+            elif gain_ratio >= BREAKEVEN_LOCK_PCT and stop_loss < entry:
+                stop_loss = entry  # Lock breakeven (+0% loss floor) once up +15%
+
             conn = sqlite3.connect(DB_PATH)
             conn.execute("UPDATE trades SET peak_price = ?, stop_loss = ? WHERE id = ?", (peak, stop_loss, tr["id"]))
             conn.commit()
@@ -1113,22 +1143,27 @@ def evaluate_open_spx_trade():
         pnl_pct = ((curr_val - entry) / entry) * 100
 
         if curr_val >= target:
-            exit_reason = "DEBIT PROFIT TARGET HIT 🎯"
+            exit_reason = "+45% DEBIT PROFIT TARGET HIT 🎯"
         elif curr_val <= stop_loss:
-            exit_reason = "TRAILING PROFIT LOCK 🔒" if stop_loss > entry else "STOP LOSS HIT 🛑"
+            if stop_loss > entry:
+                exit_reason = "TRAILING PROFIT LOCK 🔒"
+            elif stop_loss == entry:
+                exit_reason = "BREAKEVEN RISK-FREE EXIT 🛡️"
+            else:
+                exit_reason = "STOP LOSS HIT (-30%) 🛑"
         elif not presell_sent:
             target_dist = max(target - entry, 0.01)
             sl_dist = max(entry - stop_loss, 0.01)
             if (curr_val - entry) / target_dist >= 0.80:
-                presell_reason = "Approaching 80%+ of Profit Target (Trailing Profit Zone)"
+                presell_reason = "Approaching 80%+ of +45% Profit Target"
             elif (entry - curr_val) / sl_dist >= 0.80:
                 presell_reason = "Approaching 80%+ of Stop-Loss Limit (Risk Warning)"
 
     is_expiring_today = tr["expiry_date"] == now_est.strftime("%Y-%m-%d")
     if not exit_reason and is_expiring_today and now_est.time() >= dt_time(15, 45):
-        exit_reason = "0DTE EOD EXPIRY SQUARE-OFF ⏰"
+        exit_reason = "EXPIRY DAY EOD SQUARE-OFF ⏰"
     elif not exit_reason and not presell_sent and is_expiring_today and now_est.time() >= dt_time(15, 30):
-        presell_reason = "15 Minutes Before 0DTE EOD Square-Off (15:45 EST)"
+        presell_reason = "15 Minutes Before Expiry EOD Square-Off (15:45 EST)"
 
     if presell_reason and not exit_reason and not presell_sent:
         conn = sqlite3.connect(DB_PATH)
@@ -1157,7 +1192,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
     init_db()
     t0 = time.monotonic()
     now_est = datetime.now(EST)
-    print(f"\n[{now_est.strftime('%Y-%m-%d %H:%M:%S EST')}] Running SPX Options Scanner ($5,000 Cap | test_mode={test_mode})...", flush=True)
+    print(f"\n[{now_est.strftime('%Y-%m-%d %H:%M:%S EST')}] Running SPX Anti-Whipsaw Options Scanner ($5,000 Cap | Gate: >= {MIN_CONFIDENCE_GATE}% | test_mode={test_mode})...", flush=True)
 
     evaluate_open_spx_trade()
 
@@ -1185,11 +1220,28 @@ def run_single_cycle(test_mode: bool = False) -> bool:
     signal = analyze_spx_chart_with_ai(snapshot, chart_bytes)
 
     print(
-        f"[SPX] Spot: {snapshot['spot_price']} | VWAP: {snapshot['vwap']} | "
-        f"Patterns: {snapshot['detected_chart_patterns']} | ADX: {snapshot['adx_14']} -> "
-        f"{signal.action} [{signal.pattern_setup}] ({signal.confidence}%)",
+        f"[SPX] Spot: {snapshot['spot_price']} | VWAP: {snapshot['vwap']} | 15m: {snapshot['trend_15m']} | "
+        f"ADX: {snapshot['adx_14']} | RSI: {snapshot['rsi_14']} -> {signal.action} [{signal.pattern_setup}] | "
+        f"Confidence: {signal.confidence}% (Gate: >= {MIN_CONFIDENCE_GATE}%)",
         flush=True,
     )
+
+    # Hard Anti-Whipsaw Programmatic Verification
+    blocked_reason = None
+    if signal.action in ("BULL_CALL_SPREAD", "BEAR_PUT_SPREAD"):
+        if snapshot["in_lunch_chop_window"] and snapshot["adx_14"] < LUNCH_CHOP_MIN_ADX:
+            blocked_reason = f"Lunch-hour chop filter (ADX {snapshot['adx_14']} < {LUNCH_CHOP_MIN_ADX})"
+        elif snapshot["adx_14"] < MIN_DEBIT_ADX:
+            blocked_reason = f"Weak trend for debit spread (ADX {snapshot['adx_14']} < {MIN_DEBIT_ADX})"
+        elif signal.action == "BULL_CALL_SPREAD" and (snapshot["rsi_14"] > MAX_CALL_RSI or snapshot["trend_15m"] != "BULLISH"):
+            blocked_reason = f"Overextended RSI ({snapshot['rsi_14']}) or 15m trend ({snapshot['trend_15m']}) mismatch"
+        elif signal.action == "BEAR_PUT_SPREAD" and (snapshot["rsi_14"] < MIN_PUT_RSI or snapshot["trend_15m"] != "BEARISH"):
+            blocked_reason = f"Oversold RSI ({snapshot['rsi_14']}) or 15m trend ({snapshot['trend_15m']}) mismatch"
+
+    if blocked_reason:
+        print(f"[SPX] Anti-whipsaw filter overrode {signal.action} -> HOLD: {blocked_reason}", flush=True)
+        signal.action = "HOLD"
+        signal.reasoning = f"{blocked_reason}. {signal.reasoning}"
 
     if signal.action != "HOLD" and signal.confidence >= MIN_CONFIDENCE_GATE:
         struct = select_spx_spread_structure(snapshot["spot_price"], signal.action, snapshot["cboe_vix"])
@@ -1225,15 +1277,15 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 timestamp, structure_name, strategy_type, expiry_date, dte,
                 contracts, entry_price, peak_price, stop_loss, target_price,
                 max_risk_usd, max_profit_usd, breakeven_desc, iv_pct, est_win_prob_pct,
-                net_delta, net_gamma, net_theta, net_vega, presell_alerted,
+                confidence_pct, net_delta, net_gamma, net_theta, net_vega, presell_alerted,
                 status, legs_json, is_credit, ai_reasoning
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'OPEN', ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'OPEN', ?, ?, ?)
         """, (
             now_est.strftime("%Y-%m-%d %H:%M:%S EST"), struct["structure_name"],
             f"{signal.action}:{signal.pattern_setup}", struct["expiry_date"], struct["dte"],
             NUM_CONTRACTS, entry, entry, stop_loss, target_price,
             struct["max_risk_usd"], struct["max_profit_usd"], struct["breakeven_desc"],
-            struct["iv_pct"], struct["est_win_prob_pct"],
+            struct["iv_pct"], struct["est_win_prob_pct"], signal.confidence,
             ng["delta"], ng["gamma"], ng["theta"], ng["vega"],
             json.dumps(struct["legs"]), 1 if struct["is_credit"] else 0,
             f"{signal.chart_read} | {signal.reasoning}"
@@ -1249,7 +1301,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         elapsed_sec = round(time.monotonic() - t0, 1)
         if test_mode:
             msg = (
-                f"🧪 <b>[SPX TEST SCAN — HOLD ({signal.confidence}%)]</b>\n"
+                f"🧪 <b>[SPX TEST SCAN — {esc(signal.action)} | Confidence: {signal.confidence}% (Gate: ≥ {MIN_CONFIDENCE_GATE}%)]</b>\n"
                 f"<b>Spot:</b> {snapshot['spot_price']} | <b>VIX:</b> {snapshot['cboe_vix']} | <b>Scan Time:</b> {elapsed_sec}s\n"
                 + format_technical_summary_block(snapshot) + "\n"
                 f"<b>AI Read:</b> {esc(signal.chart_read)} — {esc(signal.reasoning)}"
@@ -1288,7 +1340,7 @@ def run_burst_loop(burst_minutes: int = 15):
         time.sleep(sleep_secs)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="SPX Defined-Risk Options Paper Trading Agent ($5,000 Cap)")
+    parser = argparse.ArgumentParser(description="SPX Anti-Whipsaw Defined-Risk Options Agent ($5,000 Cap)")
     parser.add_argument("--test", action="store_true", help="Run a single SPX test scan and send Telegram report")
     parser.add_argument("--burst-minutes", type=int, default=15, help="Burst loop duration in minutes")
     args = parser.parse_args()
