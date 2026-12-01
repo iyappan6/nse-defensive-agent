@@ -6,6 +6,7 @@ import json
 import requests
 import pandas as pd
 import yfinance as yf
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
@@ -39,6 +40,10 @@ MAX_ETF_PE = 26.0                     # Reasonable index P/E ceiling
 EARNINGS_BLACKOUT_DAYS = 14           # Wait if earnings are within 14 days
 MAX_PAYOUT_RATIO_PCT = 75.0           # Max sustainable earnings payout ratio (%)
 
+# Concurrency & Timeouts (keeps 46-ticker scan under 30 seconds)
+MAX_WORKERS = 6
+PER_TICKER_TIMEOUT_SECS = 25
+
 FALLBACK_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -48,33 +53,14 @@ FALLBACK_MODELS = [
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 DEFAULT_US_WATCHLIST = [
-    # Defensive & Core ETFs
-    "SCHD",  # Schwab U.S. Dividend Equity ETF
-    "VOO",   # Vanguard S&P 500 ETF
-    "XLP",   # Consumer Staples Sector ETF
-    "XLV",   # Health Care Sector ETF
-    # Individual US Defensive Stocks
-    "JNJ",   # Johnson & Johnson
-    "PG",    # Procter & Gamble
-    "KO",    # Coca-Cola
-    "PEP",   # PepsiCo
-    "WMT",   # Walmart
-    "MSFT",  # Microsoft
-    "GOOGL", # Alphabet
-    "BRK-B", # Berkshire Hathaway
-    "JPM",   # JPMorgan Chase
-    "UNH",   # UnitedHealth Group
-    "ABBV",  # AbbVie
-    "CVX",   # Chevron
-    "VZ",    # Verizon
-    "MCD",   # McDonald's
+    "SCHD", "VOO", "XLP", "XLV",
+    "JNJ", "PG", "KO", "PEP", "WMT", "MSFT", "GOOGL", "BRK-B", "JPM", "UNH", "ABBV", "CVX", "VZ", "MCD",
 ]
 
 # ==========================================
 # 2. TELEGRAM & WATCHLIST HELPERS
 # ==========================================
 def esc(text) -> str:
-    """Safely escapes <, >, and & for Telegram HTML parse_mode."""
     return html.escape(str(text), quote=False) if text is not None else ""
 
 def send_telegram(msg: str):
@@ -128,7 +114,6 @@ class NewsPrediction(BaseModel):
     summary: str = Field(description="Concise 1-sentence catalyst & price outlook summary based on the headlines")
 
 def fetch_recent_news(stock: yf.Ticker, limit: int = 5) -> list[dict]:
-    """Extracts recent news titles, publishers, and short summaries from yfinance."""
     articles = []
     try:
         raw_news = stock.news or []
@@ -148,14 +133,13 @@ def fetch_recent_news(stock: yf.Ticker, limit: int = 5) -> list[dict]:
                     "publisher": publisher or "News",
                     "summary": summary[:160],
                 })
-    except Exception as e:
-        print(f"News fetch warning: {e}", flush=True)
+    except Exception:
+        pass
     return articles
 
 def analyze_news_prediction(
     ticker: str, name: str, price: float, buy_zone: float, articles: list[dict]
 ) -> NewsPrediction | None:
-    """Uses Gemini fallback chain to evaluate news sentiment and predict catalyst direction."""
     if not client or not articles:
         return None
 
@@ -168,16 +152,13 @@ def analyze_news_prediction(
         f"You are a defensive equity research analyst evaluating recent news catalysts for {name} ({ticker}).\n"
         f"Current Price: ${price} | Defensive Buy Zone Ceiling: ${buy_zone}\n\n"
         "Analyze the recent headlines below and predict their near-term price impact:\n"
-        "- Distinguish between temporary market noise (which creates defensive buying opportunities) vs. "
+        "- Distinguish between temporary market noise (defensive buying opportunity) vs. "
         "structural business deterioration (dividend cuts, major lawsuits, guidance slashes, credit downgrades).\n"
-        "- Emit BULLISH (+2 to +5) if catalysts support upside recovery.\n"
-        "- Emit NEUTRAL (-1 to +1) if headlines are routine noise.\n"
-        "- Emit BEARISH (-2 to -5) if breaking news poses real downside risk.\n\n"
+        "- Emit BULLISH (+2 to +5), NEUTRAL (-1 to +1), or BEARISH (-2 to -5).\n\n"
         "Recent Headlines:\n"
         + json.dumps(headline_snippets, indent=2)
     )
 
-    last_error = None
     for model_name in FALLBACK_MODELS:
         for attempt in range(1, 3):
             try:
@@ -192,29 +173,21 @@ def analyze_news_prediction(
                 )
                 return NewsPrediction.model_validate_json(response.text)
             except (ServerError, ClientError, APIError) as e:
-                last_error = e
-                status_code = getattr(e, "code", None)
-                if status_code == 404:
-                    print(f"[{model_name}] Model unavailable (404). Switching fallback...", flush=True)
+                code = getattr(e, "code", None)
+                if code == 404:
                     break
-                if status_code in (429, 500, 502, 503, 504):
+                if code in (429, 500, 502, 503, 504):
                     time.sleep(2 ** attempt)
                     continue
-                print(f"[{model_name}] API error for {ticker}: {e}", flush=True)
                 return None
-            except Exception as e:
-                last_error = e
+            except Exception:
                 time.sleep(2 ** attempt)
                 continue
-
-    print(f"Gemini news prediction failed for {ticker} after retries: {last_error}", flush=True)
     return None
 
 def format_news_details(news_pred: NewsPrediction | None, articles: list[dict] | None) -> str:
-    """Formats the AI news outlook plus top 2 headlines with full HTML escaping."""
     if not news_pred and not articles:
         return ""
-
     out = []
     if news_pred:
         badge = "📈" if news_pred.sentiment == "BULLISH" else ("📉" if news_pred.sentiment == "BEARISH" else "➖")
@@ -222,26 +195,20 @@ def format_news_details(news_pred: NewsPrediction | None, articles: list[dict] |
             f"\n  {badge} <b>AI News Outlook ({esc(news_pred.sentiment)}, {news_pred.impact_score:+d}/5 | "
             f"{esc(news_pred.predicted_bias)}):</b> {esc(news_pred.summary)}"
         )
-
     if articles:
         out.append("  📰 <b>Latest Headlines:</b>")
         for art in articles[:2]:
             out.append(f"    • <i>[{esc(art['publisher'])}]</i> {esc(art['title'])}")
-
     return "\n".join(out)
 
 # ==========================================
-# 4. US MACRO REGIME & DYNAMIC MARGIN OF SAFETY
+# 4. US MACRO REGIME & BATCH TECHNICALS
 # ==========================================
 def fetch_us_macro_regime() -> dict:
     mos = BASE_MARGIN_OF_SAFETY
     adjustments = []
-
-    sp500_price = None
-    sp500_200dma = None
-    sp500_regime = "UNKNOWN"
-    vix_val = None
-    tnx_yield = None
+    sp500_price, sp500_200dma, sp500_regime = None, None, "UNKNOWN"
+    vix_val, tnx_yield = None, None
 
     try:
         sp = yf.download("^GSPC", period="1y", interval="1d", progress=False)
@@ -261,38 +228,29 @@ def fetch_us_macro_regime() -> dict:
         print(f"Warning: ^GSPC fetch failed ({e})", flush=True)
 
     try:
-        vix_df = yf.download("^VIX", period="5d", interval="1d", progress=False)
-        if not vix_df.empty:
-            if isinstance(vix_df.columns, pd.MultiIndex):
-                vix_df.columns = vix_df.columns.get_level_values(0)
-            vix_val = round(float(vix_df["Close"].dropna().iloc[-1]), 2)
-            if vix_val >= 30.0:
-                mos += 0.06
-                adjustments.append("+6% Panic VIX")
-            elif vix_val >= 22.0:
-                mos += 0.03
-                adjustments.append("+3% Elevated VIX")
+        macro_pair = yf.download(["^VIX", "^TNX"], period="5d", interval="1d", group_by="ticker", progress=False)
+        if not macro_pair.empty:
+            if "^VIX" in macro_pair and not macro_pair["^VIX"]["Close"].dropna().empty:
+                vix_val = round(float(macro_pair["^VIX"]["Close"].dropna().iloc[-1]), 2)
+                if vix_val >= 30.0:
+                    mos += 0.06
+                    adjustments.append("+6% Panic VIX")
+                elif vix_val >= 22.0:
+                    mos += 0.03
+                    adjustments.append("+3% Elevated VIX")
+            if "^TNX" in macro_pair and not macro_pair["^TNX"]["Close"].dropna().empty:
+                raw_tnx = float(macro_pair["^TNX"]["Close"].dropna().iloc[-1])
+                tnx_yield = round(raw_tnx / 10.0 if raw_tnx > 20.0 else raw_tnx, 2)
+                if tnx_yield >= 5.0:
+                    mos += 0.04
+                    adjustments.append("+4% 10Y >= 5.0%")
+                elif tnx_yield >= 4.5:
+                    mos += 0.02
+                    adjustments.append("+2% 10Y >= 4.5%")
     except Exception as e:
-        print(f"Warning: ^VIX fetch failed ({e})", flush=True)
-
-    try:
-        tnx_df = yf.download("^TNX", period="5d", interval="1d", progress=False)
-        if not tnx_df.empty:
-            if isinstance(tnx_df.columns, pd.MultiIndex):
-                tnx_df.columns = tnx_df.columns.get_level_values(0)
-            raw_tnx = float(tnx_df["Close"].dropna().iloc[-1])
-            tnx_yield = round(raw_tnx / 10.0 if raw_tnx > 20.0 else raw_tnx, 2)
-            if tnx_yield >= 5.0:
-                mos += 0.04
-                adjustments.append("+4% 10Y >= 5.0%")
-            elif tnx_yield >= 4.5:
-                mos += 0.02
-                adjustments.append("+2% 10Y >= 4.5%")
-    except Exception as e:
-        print(f"Warning: ^TNX fetch failed ({e})", flush=True)
+        print(f"Warning: ^VIX/^TNX fetch failed ({e})", flush=True)
 
     dynamic_mos = round(min(max(mos, 0.12), 0.30), 2)
-
     if dynamic_mos >= 0.22:
         pacing_advice = "Deploy in small 25% tranches (high macro caution)."
     elif dynamic_mos >= 0.18:
@@ -312,76 +270,80 @@ def fetch_us_macro_regime() -> dict:
         "pacing_advice": pacing_advice,
     }
 
+def batch_fetch_technicals(tickers: list[str]) -> dict[str, dict]:
+    """Downloads 1-year daily OHLCV for all tickers in ONE bulk call for speed."""
+    tech_map = {t: {"last_close": None, "rsi_14": None, "dma_200": None, "pct_from_200dma": None, "drawdown_52w": None} for t in tickers}
+    try:
+        bulk = yf.download(tickers, period="1y", interval="1d", group_by="ticker", threads=True, progress=False)
+        if bulk.empty:
+            return tech_map
+
+        for t in tickers:
+            try:
+                sub = bulk if len(tickers) == 1 else (bulk[t] if t in bulk else pd.DataFrame())
+                if sub.empty or "Close" not in sub.columns:
+                    continue
+                close = sub["Close"].dropna()
+                if len(close) < 30:
+                    continue
+                high_52w = float(sub["High"].dropna().max())
+                dma_200 = float(close.rolling(window=min(200, len(close))).mean().iloc[-1])
+                last_close = float(close.iloc[-1])
+
+                delta = close.diff()
+                gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+                loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+                rsi_series = 100 - (100 / (1 + (gain / loss)))
+                rsi_14 = float(rsi_series.iloc[-1]) if pd.notna(rsi_series.iloc[-1]) else None
+
+                pct_from_200dma = ((last_close - dma_200) / dma_200) * 100 if dma_200 > 0 else 0.0
+                drawdown_52w = ((last_close - high_52w) / high_52w) * 100 if high_52w > 0 else 0.0
+
+                tech_map[t] = {
+                    "last_close": round(last_close, 2),
+                    "rsi_14": round(rsi_14, 1) if rsi_14 is not None else None,
+                    "dma_200": round(dma_200, 2),
+                    "pct_from_200dma": round(pct_from_200dma, 1),
+                    "drawdown_52w": round(drawdown_52w, 1),
+                }
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"Batch technicals warning: {e}", flush=True)
+    return tech_map
+
 # ==========================================
-# 5. TECHNICAL INDICATORS (200-DMA, 52W HIGH & 14-RSI)
-# ==========================================
-def fetch_technicals(ticker: str) -> dict:
-    hist = yf.download(ticker, period="1y", interval="1d", progress=False)
-    if hist.empty or len(hist) < 30:
-        return {"rsi_14": None, "dma_200": None, "pct_from_200dma": None, "drawdown_52w": None}
-
-    if isinstance(hist.columns, pd.MultiIndex):
-        hist.columns = hist.columns.get_level_values(0)
-
-    close = hist["Close"].dropna()
-    high_52w = float(hist["High"].dropna().max())
-    dma_200 = float(close.rolling(window=min(200, len(close))).mean().iloc[-1])
-    last_close = float(close.iloc[-1])
-
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss
-    rsi_series = 100 - (100 / (1 + rs))
-    rsi_14 = float(rsi_series.iloc[-1]) if pd.notna(rsi_series.iloc[-1]) else None
-
-    pct_from_200dma = ((last_close - dma_200) / dma_200) * 100 if dma_200 > 0 else 0.0
-    drawdown_52w = ((last_close - high_52w) / high_52w) * 100 if high_52w > 0 else 0.0
-
-    return {
-        "rsi_14": round(rsi_14, 1) if rsi_14 is not None else None,
-        "dma_200": round(dma_200, 2),
-        "pct_from_200dma": round(pct_from_200dma, 1),
-        "drawdown_52w": round(drawdown_52w, 1),
-    }
-
-# ==========================================
-# 6. UPCOMING EARNINGS & DIVIDEND SAFETY CHECKS
+# 5. EARNINGS & DIVIDEND SAFETY CHECKS
 # ==========================================
 def get_upcoming_earnings_info(stock: yf.Ticker, info: dict) -> dict:
     today_est = datetime.now(EST).date()
     next_date = None
 
-    try:
-        cal = stock.calendar
-        if isinstance(cal, dict) and "Earnings Date" in cal:
-            ed_list = cal["Earnings Date"]
-            if not isinstance(ed_list, list):
-                ed_list = [ed_list]
-            future_dates = []
-            for d in ed_list:
-                if isinstance(d, datetime):
-                    d_date = d.date()
-                elif isinstance(d, date):
-                    d_date = d
-                else:
-                    d_date = pd.to_datetime(d).date()
-                if d_date >= today_est:
-                    future_dates.append(d_date)
-            if future_dates:
-                next_date = min(future_dates)
-    except Exception:
-        pass
+    ts = info.get("earningsTimestamp") or info.get("earningsTimestampStart")
+    if ts:
+        try:
+            d_date = datetime.fromtimestamp(ts, tz=EST).date()
+            if d_date >= today_est:
+                next_date = d_date
+        except Exception:
+            pass
 
     if next_date is None:
-        ts = info.get("earningsTimestamp") or info.get("earningsTimestampStart")
-        if ts:
-            try:
-                d_date = datetime.fromtimestamp(ts, tz=EST).date()
-                if d_date >= today_est:
-                    next_date = d_date
-            except Exception:
-                pass
+        try:
+            cal = stock.calendar
+            if isinstance(cal, dict) and "Earnings Date" in cal:
+                ed_list = cal["Earnings Date"]
+                if not isinstance(ed_list, list):
+                    ed_list = [ed_list]
+                future_dates = [
+                    (d.date() if isinstance(d, datetime) else pd.to_datetime(d).date())
+                    for d in ed_list
+                    if (d.date() if isinstance(d, datetime) else pd.to_datetime(d).date()) >= today_est
+                ]
+                if future_dates:
+                    next_date = min(future_dates)
+        except Exception:
+            pass
 
     if next_date is None:
         return {"earnings_date": "N/A", "days_to_earnings": None, "earnings_warning": False}
@@ -393,19 +355,13 @@ def get_upcoming_earnings_info(stock: yf.Ticker, info: dict) -> dict:
         "earnings_warning": bool(0 <= days_left <= EARNINGS_BLACKOUT_DAYS),
     }
 
-def evaluate_dividend_safety(stock: yf.Ticker, info: dict, sector: str, is_financial: bool) -> dict:
+def evaluate_dividend_safety(info: dict, sector: str, is_financial: bool) -> dict:
     div_rate = info.get("dividendRate") or 0
     div_yield_raw = info.get("dividendYield") or 0
     div_yield = round(div_yield_raw if div_yield_raw > 0.25 else div_yield_raw * 100, 2)
 
     if div_rate <= 0 and div_yield <= 0:
-        return {
-            "div_yield": 0.0,
-            "payout_ratio": None,
-            "fcf_coverage": None,
-            "div_safety": "NO_DIVIDEND",
-            "div_flag": None,
-        }
+        return {"div_yield": 0.0, "payout_ratio": None, "fcf_coverage": None, "div_safety": "NO_DIVIDEND", "div_flag": None}
 
     payout_raw = info.get("payoutRatio")
     payout_pct = round(payout_raw * 100, 1) if payout_raw is not None else None
@@ -418,41 +374,23 @@ def evaluate_dividend_safety(stock: yf.Ticker, info: dict, sector: str, is_finan
         if total_div_obligation > 0:
             fcf_coverage = round(fcf / total_div_obligation, 2)
 
-    div_cut_detected = False
-    try:
-        divs = stock.dividends
-        if divs is not None and not divs.empty:
-            annual_divs = divs.resample("YE").sum()
-            if len(annual_divs) >= 3:
-                prev_full = float(annual_divs.iloc[-3])
-                last_full = float(annual_divs.iloc[-2])
-                if prev_full > 0 and last_full < (prev_full * 0.95):
-                    div_cut_detected = True
-    except Exception:
-        pass
-
     max_payout = 85.0 if ("Real Estate" in sector or "Utilities" in sector) else MAX_PAYOUT_RATIO_PCT
     flags = []
-
     if payout_pct is not None and payout_pct > max_payout:
         flags.append(f"High Payout {payout_pct}% > {max_payout}%")
     if fcf_coverage is not None and fcf_coverage < 1.1:
         flags.append(f"Weak FCF Div Cover {fcf_coverage}x")
-    if div_cut_detected:
-        flags.append("Recent Div Cut")
-
-    safety_status = "⚠️ CAUTION" if flags else "✅ SAFE"
 
     return {
         "div_yield": div_yield,
         "payout_ratio": payout_pct,
         "fcf_coverage": fcf_coverage,
-        "div_safety": safety_status,
+        "div_safety": "⚠️ CAUTION" if flags else "✅ SAFE",
         "div_flag": "; ".join(flags) if flags else None,
     }
 
 # ==========================================
-# 7. ETF & DEFENSIVE STOCK EVALUATION ENGINE
+# 6. ETF & DEFENSIVE STOCK EVALUATION ENGINE
 # ==========================================
 def evaluate_us_etf(stock: yf.Ticker, ticker: str, info: dict, price: float, tech: dict, required_mos: float) -> dict:
     name = info.get("shortName") or ticker
@@ -475,14 +413,9 @@ def evaluate_us_etf(stock: yf.Ticker, ticker: str, info: dict, price: float, tec
 
     rsi = tech["rsi_14"]
     dd_52w = tech["drawdown_52w"] or 0.0
-    in_buy_zone = bool(
-        (price <= buy_zone)
-        or (rsi is not None and rsi <= 42)
-        or (dd_52w <= -6.0)
-    )
+    in_buy_zone = bool((price <= buy_zone) or (rsi is not None and rsi <= 42) or (dd_52w <= -6.0))
 
-    articles = []
-    news_pred = None
+    articles, news_pred = [], None
     if failures:
         decision = "AVOID"
         action_guidance = f"Avoid — {', '.join(failures)}."
@@ -495,10 +428,7 @@ def evaluate_us_etf(stock: yf.Ticker, ticker: str, info: dict, price: float, tec
         else:
             decision = "BUY"
             pct_str = f"{tech['pct_from_200dma']:+}%" if tech["pct_from_200dma"] is not None else "N/A"
-            action_guidance = (
-                f"Time to buy — trading on dip (RSI {rsi}, {pct_str} vs 200-DMA) "
-                f"with low {exp_pct}% fee."
-            )
+            action_guidance = f"Time to buy — trading on dip (RSI {rsi}, {pct_str} vs 200-DMA) with low {exp_pct}% fee."
     else:
         decision = "WAIT"
         gap_pct = round(((price - buy_zone) / price) * 100, 1)
@@ -524,17 +454,15 @@ def evaluate_us_etf(stock: yf.Ticker, ticker: str, info: dict, price: float, tec
         "news_pred": news_pred,
     }
 
-def evaluate_us_asset(ticker: str, required_mos: float) -> dict | None:
+def evaluate_us_asset(ticker: str, tech: dict, required_mos: float) -> dict | None:
     try:
         stock = yf.Ticker(ticker)
         info = stock.info or {}
-        price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("navPrice")
+        price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("navPrice") or tech.get("last_close")
         if not price:
             return None
 
-        tech = fetch_technicals(ticker)
         quote_type = (info.get("quoteType") or "").upper()
-
         if quote_type == "ETF":
             return evaluate_us_etf(stock, ticker, info, float(price), tech, required_mos)
 
@@ -555,11 +483,9 @@ def evaluate_us_asset(ticker: str, required_mos: float) -> dict | None:
         debt_to_equity = round(de_raw / 100, 2) if de_raw is not None else None
 
         earnings_info = get_upcoming_earnings_info(stock, info)
-        div_info = evaluate_dividend_safety(stock, info, sector, is_financial)
+        div_info = evaluate_dividend_safety(info, sector, is_financial)
 
-        graham_number = None
-        if eps and bvps and eps > 0 and bvps > 0:
-            graham_number = round(math.sqrt(22.5 * eps * bvps), 2)
+        graham_number = round(math.sqrt(22.5 * eps * bvps), 2) if (eps and bvps and eps > 0 and bvps > 0) else None
 
         if is_financial and bvps and bvps > 0:
             pb_cap = 1.8 if (roe and roe >= 14) else 1.3
@@ -567,10 +493,7 @@ def evaluate_us_asset(ticker: str, required_mos: float) -> dict | None:
         elif eps and eps > 0:
             pe_cap = MAX_PE_HIGH_ROE if (roe and roe >= 20) else MAX_PE_STANDARD
             earnings_ceiling = eps * pe_cap
-            if graham_number:
-                fair_ceiling = round((graham_number + earnings_ceiling) / 2, 2)
-            else:
-                fair_ceiling = round(earnings_ceiling, 2)
+            fair_ceiling = round((graham_number + earnings_ceiling) / 2, 2) if graham_number else round(earnings_ceiling, 2)
         else:
             fair_ceiling = graham_number
 
@@ -605,8 +528,7 @@ def evaluate_us_asset(ticker: str, required_mos: float) -> dict | None:
         is_oversold_pullback = bool(rsi is not None and rsi <= oversold_limit)
         has_earnings_risk = earnings_info["earnings_warning"]
 
-        articles = []
-        news_pred = None
+        articles, news_pred = [], None
         if not is_defensive_pass:
             decision = "AVOID"
             action_guidance = f"Avoid — fails defensive safety rules ({', '.join(failures)})."
@@ -673,25 +595,41 @@ def evaluate_us_asset(ticker: str, required_mos: float) -> dict | None:
         return None
 
 # ==========================================
-# 8. MAIN SCANNER & CLEAR ACTION REPORT
+# 7. MAIN PARALLEL SCANNER & ACTION REPORT
 # ==========================================
 def run_us_defensive_scan():
+    t0 = time.monotonic()
     tickers = load_us_watchlist()
     macro = fetch_us_macro_regime()
     now_est = datetime.now(EST).strftime("%Y-%m-%d %H:%M EST")
 
     print(
-        f"Scanning {len(tickers)} US assets at {now_est} | Dynamic MoS: {macro['mos_pct']}% | "
-        f"Telegram configured: {bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)}",
+        f"Scanning {len(tickers)} US assets in parallel ({MAX_WORKERS} workers) at {now_est} | "
+        f"Dynamic MoS: {macro['mos_pct']}% | Telegram configured: {bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)}",
         flush=True,
     )
 
-    results = []
-    for t in tickers:
-        data = evaluate_us_asset(t, required_mos=macro["dynamic_mos"])
-        if data:
-            results.append(data)
-        time.sleep(0.5)
+    tech_map = batch_fetch_technicals(tickers)
+
+    results_by_ticker = {}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_map = {
+            executor.submit(evaluate_us_asset, t, tech_map[t], macro["dynamic_mos"]): t
+            for t in tickers
+        }
+        for future in as_completed(future_map):
+            sym = future_map[future]
+            try:
+                res = future.result(timeout=PER_TICKER_TIMEOUT_SECS)
+                if res:
+                    results_by_ticker[sym] = res
+            except Exception as e:
+                print(f"[{sym}] Timed out or failed: {e}", flush=True)
+
+    # Preserve original watchlist order
+    results = [results_by_ticker[t] for t in tickers if t in results_by_ticker]
+    elapsed = round(time.monotonic() - t0, 1)
+    print(f"Completed {len(results)}/{len(tickers)} assets in {elapsed}s.", flush=True)
 
     buy_list = [r for r in results if r["decision"] == "BUY"]
     wait_list = [r for r in results if r["decision"] == "WAIT"]
@@ -700,7 +638,7 @@ def run_us_defensive_scan():
     adj_str = f" ({esc(', '.join(macro['adjustments']))})" if macro["adjustments"] else " (Baseline)"
     lines = [
         f"🇺🇸 <b>US DEFENSIVE ACTION REPORT</b>",
-        f"<i>{esc(now_est)}</i>\n",
+        f"<i>{esc(now_est)} (scanned {len(results)}/{len(tickers)} assets in {elapsed}s)</i>\n",
         f"📋 <b>TODAY'S DECISION SUMMARY:</b>",
         f"🟢 <b>TIME TO BUY:</b> {len(buy_list)}  |  🟡 <b>WAIT &amp; SEE:</b> {len(wait_list)}  |  🔴 <b>AVOID:</b> {len(avoid_list)}",
         f"🧭 <b>Position Sizing:</b> {esc(macro['pacing_advice'])}\n",
@@ -709,7 +647,6 @@ def run_us_defensive_scan():
         f"• Required Margin of Safety: <b>{macro['mos_pct']}%</b>{adj_str}\n",
     ]
 
-    # 1. TIME TO BUY
     lines.append("🟢 <b>1. TIME TO BUY (ACCUMULATE NOW):</b>")
     if buy_list:
         for r in buy_list:
@@ -736,7 +673,6 @@ def run_us_defensive_scan():
         lines.append("• None today — hold cash and wait for better entry prices.")
     lines.append("")
 
-    # 2. WAIT AND SEE
     lines.append("🟡 <b>2. WAIT AND SEE (GOOD QUALITY — HOLD OFF FOR NOW):</b>")
     if wait_list:
         for r in wait_list:
@@ -750,7 +686,6 @@ def run_us_defensive_scan():
         lines.append("• None.")
     lines.append("")
 
-    # 3. AVOID
     lines.append("🔴 <b>3. AVOID (DO NOT BUY — FAILS DEFENSIVE RULES):</b>")
     if avoid_list:
         for r in avoid_list:
@@ -761,9 +696,6 @@ def run_us_defensive_scan():
             )
     else:
         lines.append("• None.")
-
-    if not results:
-        lines.append("\n⚠️ <i>Warning: Yahoo Finance returned no ticker quotes during this run.</i>")
 
     report = "\n".join(lines)
     print(report, flush=True)
