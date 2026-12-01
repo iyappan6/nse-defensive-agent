@@ -2,14 +2,19 @@ name: Nifty 50 Paper Trading Agent
 
 on:
   schedule:
-    # Runs every 5 minutes during NSE market hours (03:45 to 10:00 UTC = 09:15 to 15:30 IST), Mon-Fri
+    # Runs every 5 minutes during NSE market hours (09:15 AM to 03:30 PM IST = 03:45 to 10:00 UTC), Mon-Fri
     - cron: '45-59/5 3 * * 1-5'
     - cron: '*/5 4-9 * * 1-5'
     - cron: '0-5/5 10 * * 1-5'
   workflow_dispatch:
     inputs:
       test_mode:
-        description: 'Run diagnostic test scan (--test)'
+        description: 'Force test scan and send Telegram chart now'
+        required: false
+        default: 'true'
+        type: boolean
+      send_hold_alerts:
+        description: 'Also send HOLD updates to Telegram'
         required: false
         default: 'false'
         type: boolean
@@ -18,11 +23,10 @@ permissions:
   contents: write
 
 jobs:
-  run-paper-agent:
+  check-nifty-trade:
     runs-on: ubuntu-latest
-    # Prevents overlapping runs if a retry cycle takes slightly longer
     concurrency:
-      group: nifty-paper-agent-lock
+      group: nifty-paper-agent
       cancel-in-progress: false
 
     steps:
@@ -40,16 +44,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Nifty Paper Trading Agent
+      - name: Run Nifty Paper Trading Check
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_HOLD_ALERTS: ${{ github.event.inputs.send_hold_alerts || 'false' }}
         run: |
           if [ "${{ github.event.inputs.test_mode }}" == "true" ]; then
             python -u nifty_paper_agent.py --test
           else
-            python -u nifty_paper_agent.py --once
+            python -u nifty_paper_agent.py
           fi
 
       - name: Commit updated paper_trades.db
@@ -59,9 +64,8 @@ jobs:
           git add paper_trades.db
           if ! git diff --staged --quiet; then
             git commit -m "chore: update paper_trades.db [skip ci]"
-            # Pull with rebase in case another workflow pushed simultaneously
             git pull --rebase origin "${{ github.ref_name }}"
             git push
           else
-            echo "No changes to paper_trades.db to commit."
+            echo "No changes to paper_trades.db."
           fi
