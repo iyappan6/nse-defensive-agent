@@ -39,8 +39,6 @@ NUM_CONTRACTS = 1
 RISK_FREE_RATE = 0.042
 
 # Stocks-Only 0DTE Universe (Zero Index/ETF Tickers):
-# - Mon/Wed/Fri 0DTE Stocks: NVDA, TSLA, AAPL, AMD, AMZN, META, MSFT, GOOGL, AVGO, MU, INTC
-# - Friday Weekly 0DTE Leaders: PLTR, SOFI, F, BAC, AAL, NFLX, COIN, UBER, CRM, JPM, ORCL, QCOM, SMCI, MARA, HOOD, RIVN
 ZERO_DTE_STOCK_UNIVERSE = [
     "NVDA", "TSLA", "AAPL", "AMD", "AMZN", "META", "MSFT", "GOOGL", "AVGO", "MU", "INTC",
     "PLTR", "SOFI", "F", "BAC", "AAL", "NFLX", "COIN", "UBER", "CRM", "JPM", "ORCL",
@@ -51,7 +49,7 @@ ZERO_DTE_STOCK_UNIVERSE = [
 ENTRY_START_TIME = dt_time(9, 45)      # Wait for 15m Opening Range (09:30-09:45 EST)
 ENTRY_CUTOFF_TIME = dt_time(14, 30)    # Stop opening new 0DTE trades at 14:30 EST
 PRESELL_TIME_WARN = dt_time(15, 25)    # Stage 3 warning 15 mins before mandatory close
-HARD_SQUARE_OFF_TIME = dt_time(15, 40) # Force exit all 0DTE stock positions before 16:00 EST (avoids stock assignment)
+HARD_SQUARE_OFF_TIME = dt_time(15, 40) # Force exit all 0DTE stock positions before 16:00 EST
 
 # Single-Leg Long Option Exit Rules (BUY_CALL / BUY_PUT)
 LONG_TARGET_PCT = 0.35                 # +35% profit target on single-leg 0DTE momentum buys
@@ -69,7 +67,7 @@ MIN_OPEN_INTEREST = 200
 
 MAX_TRADES_PER_DAY = 3
 POST_SL_COOLDOWN_MINS = 20
-MIN_CONFIDENCE_GATE = 78
+MIN_CONFIDENCE_GATE = 78               # Minimum AI confidence (%) required to execute a trade
 DB_PATH = "zero_dte_trades.db"
 
 OPEN_TRADE_POLL_SECS = 45
@@ -178,6 +176,7 @@ def init_db():
             breakeven_price REAL,
             iv_pct REAL,
             est_win_prob_pct REAL,
+            confidence_pct INTEGER DEFAULT 0,
             delta REAL,
             gamma REAL,
             theta_per_hr REAL,
@@ -189,6 +188,10 @@ def init_db():
             ai_reasoning TEXT
         )
     """)
+    c.execute("PRAGMA table_info(trades)")
+    cols = {row[1] for row in c.fetchall()}
+    if "confidence_pct" not in cols:
+        c.execute("ALTER TABLE trades ADD COLUMN confidence_pct INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -508,11 +511,6 @@ def compute_0dte_greeks(spot: float, strike: float, hours_left: float, iv_pct: f
     }
 
 def get_todays_0dte_stocks(test_mode: bool = False) -> list[str]:
-    """
-    Checks which individual stocks in ZERO_DTE_STOCK_UNIVERSE have a same-day expiration today
-    (Mon/Wed/Fri for top 11 mega-caps; Fridays for all 27 weekly stocks).
-    During --test on Tuesday/Thursday, includes nearest-expiry top stocks so test runs still work.
-    """
     today_str = datetime.now(EST).strftime("%Y-%m-%d")
     active = []
     for sym in ZERO_DTE_STOCK_UNIVERSE:
@@ -606,7 +604,7 @@ def select_single_leg_0dte_stock_contract(symbol: str, spot: float, action: str,
 class SingleLeg0DTEStockSignal(BaseModel):
     action: str = Field(description="BUY_CALL, BUY_PUT, SHORT_PUT, SHORT_CALL, or HOLD")
     pattern_setup: str = Field(description="ORB_BREAKOUT, VWAP_MOMENTUM, PDH_PDL_REVERSAL, SUPPORT_THETA_DECAY, or NONE")
-    confidence: int = Field(description="Confidence score 0-100")
+    confidence: int = Field(description="Confidence score 0-100 representing probability and confluence quality of the setup")
     reasoning: str = Field(description="Concise single-leg 0DTE stock thesis based on chart pattern, VWAP, ORB, ADX, and hours left")
 
 def analyze_single_leg_0dte_with_ai(snapshot: dict, chart_bytes: bytes) -> SingleLeg0DTEStockSignal:
@@ -622,13 +620,13 @@ def analyze_single_leg_0dte_with_ai(snapshot: dict, chart_bytes: bytes) -> Singl
 
     prompt = f"""
     You are a single-leg 0DTE individual stock options trader managing a $5,000 account.
-    Inspect BOTH the 4-panel 5m chart image and the live 0DTE stock metrics below:
-1. SINGLE-LEG BUY_CALL (Bullish Momentum Breakout):
-  - Spot > VWAP, Spot > EMA 9 > EMA 21, Supertrend BULLISH, ADX >= 22, and breaking ORB_HIGH or PDH with strong green candle.
-2. SINGLE-LEG BUY_PUT (Bearish Momentum Breakdown):
-  - Spot < VWAP, Spot < EMA 9 < EMA 21, Supertrend BEARISH, ADX >= 22, and breaking ORB_LOW or PDL with strong red candle.
+    Inspect BOTH the 4-panel 5m chart image and the live 0DTE stock metrics below, and output an honest confidence percentage (0-100):
+    1. SINGLE-LEG BUY_CALL (Bullish Momentum Breakout):
+       - Spot > VWAP, Spot > EMA 9 > EMA 21, Supertrend BULLISH, ADX >= 22, and breaking ORB_HIGH or PDH with strong green candle.
+    2. SINGLE-LEG BUY_PUT (Bearish Momentum Breakdown):
+       - Spot < VWAP, Spot < EMA 9 < EMA 21, Supertrend BEARISH, ADX >= 22, and breaking ORB_LOW or PDL with strong red candle.
     {short_rule}
-4. HOLD: Emit HOLD if signals conflict, ADX is weak without clear support/resistance, or confidence < {MIN_CONFIDENCE_GATE}.
+    4. HOLD: Emit HOLD (with your exact confidence % score) if signals conflict, ADX is weak without clear support/resistance, or confidence < {MIN_CONFIDENCE_GATE}.
 
     Live Single-Leg 0DTE Stock Snapshot:
     {json.dumps(snapshot, indent=2)}
@@ -779,7 +777,7 @@ def evaluate_open_0dte_trades():
             icon = "✅" if pnl_usd >= 0 else "❌"
             send_telegram(
                 f"{icon} <b>[STAGE 4: 0DTE STOCK CLOSED — ID #{tr['id']}]</b>\n"
-                f"<b>Contract:</b> <code>{esc(tr['contract_symbol'])}</code> ({esc(tr['strategy_type'])})\n"
+                f"<b>Contract:</b> <code>{esc(tr['contract_symbol'])}</code> ({esc(tr['strategy_type'])} | Conf: {tr.get('confidence_pct', 0)}%)\n"
                 f"<b>Exit Reason:</b> <b>{esc(exit_reason)}</b>\n"
                 f"<b>Entry:</b> ${entry:.2f} | <b>Exit Fill:</b> <b>${curr_val:.2f}</b>\n"
                 f"<b>Realized P&amp;L:</b> <b>${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)</b>\n"
@@ -815,6 +813,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         return False
 
     print(f"Active 0DTE Stocks Today ({now_est.strftime('%A')}): {todays_0dte_stocks}", flush=True)
+    scan_results = []
 
     for symbol in todays_0dte_stocks:
         if not test_mode:
@@ -828,9 +827,18 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             chart_bytes = generate_chart_image(df, snapshot, lookback=60)
             signal = analyze_single_leg_0dte_with_ai(snapshot, chart_bytes)
 
+            scan_results.append({
+                "symbol": symbol,
+                "spot": snapshot["spot_price"],
+                "action": signal.action,
+                "pattern": signal.pattern_setup,
+                "confidence": signal.confidence,
+                "reasoning": signal.reasoning,
+            })
+
             print(
                 f"[{symbol} 0DTE] Spot: ${snapshot['spot_price']} | VWAP: ${snapshot['vwap']} | "
-                f"ADX: {snapshot['adx_14']} -> {signal.action} [{signal.pattern_setup}] ({signal.confidence}%)",
+                f"ADX: {snapshot['adx_14']} -> {signal.action} [{signal.pattern_setup}] | Confidence: {signal.confidence}% (Gate: >= {MIN_CONFIDENCE_GATE}%)",
                 flush=True,
             )
 
@@ -852,6 +860,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 
                 pre_msg = (
                     f"⏳ <b>[STAGE 1: SINGLE-LEG 0DTE STOCK PRE-ENTRY — {esc(symbol)} {esc(signal.action)}]</b>\n"
+                    f"<b>AI Confidence:</b> <b>{signal.confidence}%</b> (Gate: ≥ {MIN_CONFIDENCE_GATE}%) | <b>Setup:</b> {esc(signal.pattern_setup)}\n"
                     f"<b>Contract:</b> <code>{esc(c_info['contract_symbol'])}</code> (<b>{esc(c_info['side'])} 1x ${c_info['strike']:.2f} {esc(c_info['opt_type'])}</b>)\n"
                     f"<b>Expiration:</b> <code>{esc(c_info['expiry_date'])}</code> (<b>0DTE — {snapshot['hours_until_close']}h left</b>)\n"
                     f"<b>Bid / Ask / Mid:</b> ${c_info['bid']:.2f} / ${c_info['ask']:.2f} / <b>${entry:.2f}</b> (${entry*100:,.2f})\n"
@@ -878,15 +887,15 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                         timestamp, underlying, contract_symbol, strategy_type, side, opt_type,
                         strike, expiry_date, contracts, entry_price, peak_price, stop_loss,
                         target_price, capital_required_usd, breakeven_price, iv_pct,
-                        est_win_prob_pct, delta, gamma, theta_per_hr, presell_alerted,
+                        est_win_prob_pct, confidence_pct, delta, gamma, theta_per_hr, presell_alerted,
                         status, ai_reasoning
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'OPEN', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'OPEN', ?)
                 """, (
                     now_est.strftime("%Y-%m-%d %H:%M:%S EST"), symbol, c_info["contract_symbol"],
                     f"{signal.action}:{signal.pattern_setup}", c_info["side"], c_info["opt_type"],
                     c_info["strike"], c_info["expiry_date"], NUM_CONTRACTS, entry, entry,
                     stop_loss, target_price, c_info["capital_required_usd"], c_info["breakeven_price"],
-                    c_info["iv_pct"], g["win_prob_pct"], g["delta"], g["gamma"], g["theta_per_hr"],
+                    c_info["iv_pct"], g["win_prob_pct"], signal.confidence, g["delta"], g["gamma"], g["theta_per_hr"],
                     signal.reasoning
                 ))
                 trade_id = cur.lastrowid
@@ -897,6 +906,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 send_telegram(
                     f"🟢 <b>[STAGE 2: SINGLE-LEG 0DTE STOCK OPENED — ID #{trade_id}]</b>\n"
                     f"<b>Contract:</b> <code>{esc(c_info['contract_symbol'])}</code> ({esc(c_info['side'])} {esc(c_info['opt_type'])})\n"
+                    f"<b>AI Confidence:</b> <b>{signal.confidence}%</b> | <b>Setup:</b> {esc(signal.pattern_setup)}\n"
                     f"<b>Fill ({price_lbl}):</b> <b>${entry:.2f}</b> | <b>Target:</b> ${target_price:.2f} | <b>Stop-Loss:</b> ${stop_loss:.2f}\n"
                     f"<b>Free $5k Buying Power:</b> ${rem_free:,.2f} | <b>Mandatory Close:</b> 15:40 EST"
                 )
@@ -906,10 +916,16 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 
     elapsed = round(time.monotonic() - t0, 1)
     if test_mode:
+        scan_results.sort(key=lambda x: x["confidence"], reverse=True)
+        breakdown_lines = [
+            f"  • <b>{r['symbol']}</b> (${r['spot']}) — <b>{r['confidence']}%</b> [{esc(r['action'])} | {esc(r['pattern'])}]"
+            for r in scan_results
+        ]
         send_telegram(
             f"🧪 <b>[STOCKS-ONLY SINGLE-LEG 0DTE TEST COMPLETE ({elapsed}s)]</b>\n"
-            f"<b>Stocks Scanned:</b> {', '.join(todays_0dte_stocks)} | <b>VIX:</b> {vix_val:.2f}\n"
-            f"<i>No single-leg 0DTE stock setup met the {MIN_CONFIDENCE_GATE}% confluence gate right now.</i>"
+            f"<b>VIX:</b> {vix_val:.2f} | <b>Entry Confidence Gate:</b> ≥ {MIN_CONFIDENCE_GATE}%\n"
+            f"<b>Confidence Scores by Stock:</b>\n" + "\n".join(breakdown_lines) + "\n"
+            f"<i>No single-leg 0DTE stock setup cleared the {MIN_CONFIDENCE_GATE}% confidence gate right now.</i>"
         )
         return False
 
