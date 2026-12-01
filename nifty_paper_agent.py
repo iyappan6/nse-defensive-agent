@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 import mplfinance as mpf
+import matplotlib.pyplot as plt
 from scipy.stats import norm
 from datetime import datetime, timedelta, time as dt_time
 from zoneinfo import ZoneInfo
@@ -374,10 +375,8 @@ def detect_rsi_divergence(df: pd.DataFrame, lookback: int = 12) -> str:
     first_half = sub.iloc[:half]
     second_half = sub.iloc[half:]
 
-    # Bullish divergence: price makes lower low, RSI makes higher low
     if second_half["Low"].min() < first_half["Low"].min() and second_half["RSI_14"].min() > (first_half["RSI_14"].min() + 2.0):
         return "BULLISH_RSI_DIVERGENCE"
-    # Bearish divergence: price makes higher high, RSI makes lower high
     if second_half["High"].max() > first_half["High"].max() and second_half["RSI_14"].max() < (first_half["RSI_14"].max() - 2.0):
         return "BEARISH_RSI_DIVERGENCE"
     return "NONE"
@@ -508,7 +507,7 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     fib_500 = round(day_high - 0.500 * swing_range, 2)
     fib_618 = round(day_high - 0.618 * swing_range, 2)
 
-    # Supertrend Flip Detection (did Supertrend just flip on the last 2 bars?)
+    # Supertrend Flip Detection
     st_now = int(latest["ST_DIR"])
     st_prev = int(prev["ST_DIR"])
     if st_now == 1 and st_prev == -1:
@@ -724,7 +723,7 @@ def generate_chart_image(
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
-    mpf.plt.close(fig)
+    plt.close(fig)
     buf.seek(0)
     return buf.read()
 
