@@ -32,29 +32,31 @@ SEND_HEARTBEAT = os.getenv("SEND_HEARTBEAT", "true").lower() == "true"
 
 EST = ZoneInfo("America/New_York")
 STARTING_CAPITAL = 5000.0         # $5,000 USD virtual capital
-MAX_COLLATERAL_USD = 4000.0       # Max $4,000 (80% of $5k) collateral/risk per trade
-MAX_SPREAD_RISK_USD = 600.0       # Max $600 risk per defined-risk credit spread
+MAX_COLLATERAL_USD = 4000.0       # Max $4,000 (80% of $5k) total collateral per trade
+MAX_SPREAD_RISK_USD = 1000.0      # Max $1,000 (20% of $5k) risk per defined-risk credit spread
 MAX_CSP_STOCK_PRICE = 40.0        # Stocks <= $40 eligible for Cash-Secured Put (100 shares <= $4,000)
 SPREAD_WING_WIDTH = 5.0           # $5-wide defined-risk wings for spreads & all short calls
 CONTRACT_MULTIPLIER = 100
 NUM_CONTRACTS = 1
 RISK_FREE_RATE = 0.042
 
+# Expanded Major US Stocks Universe (Includes AMD, DELL, NVDA, TSLA, Sub-$40 CSPs, etc.)
 STOCK_OPTIONS_UNIVERSE = [
+    "AMD", "DELL", "NVDA", "TSLA", "AAPL", "META", "MSFT", "AMZN", "GOOGL", "AVGO", "MU",
+    "PLTR", "NFLX", "COIN", "UBER", "CRM", "JPM", "ORCL", "QCOM", "SMCI", "ARM", "TSM",
+    "SNOW", "SHOP", "BA", "GE", "LLY",
     "F", "SOFI", "INTC", "BAC", "AAL", "MARA", "RIVN", "SNAP", "PFE", "T", "VZ", "HOOD",
-    "NVDA", "TSLA", "AAPL", "AMD", "PLTR", "META", "MSFT", "AMZN", "GOOGL", "AVGO", "MU",
-    "NFLX", "COIN", "UBER", "CRM", "JPM", "ORCL", "QCOM", "SMCI",
 ]
 
 TOP_CANDIDATES_PER_CYCLE = 6
 
 # Option Selection & Liquidity Rules
-TARGET_SHORT_DELTA = 0.20         # Target ~0.20 Delta OTM short leg
-MAX_DELTA_DEVIATION = 0.08        # Reject strikes outside [0.12, 0.28] Delta
-MIN_OPEN_INTEREST = 50            # Minimum open interest for executable fills
-MAX_BID_ASK_SPREAD_PCT = 0.25     # Reject illiquid strikes with bid-ask > 25% of mid
-MIN_DTE = 4
-MAX_DTE = 18
+TARGET_SHORT_DELTA = 0.22         # Target ~0.22 Delta OTM short leg (~78-82% expiry POP)
+MAX_DELTA_DEVIATION = 0.10        # Accept strikes in [0.12, 0.32] Delta range
+MIN_OPEN_INTEREST = 20            # Realistic OI floor across weekly stock chains
+MAX_BID_ASK_SPREAD_PCT = 0.40     # Allow realistic $0.10-$0.30 bid-ask spreads on OTM equity options
+MIN_DTE = 3
+MAX_DTE = 21
 
 # Exit & Risk Guardrails
 SHORT_TARGET_DECAY_PCT = 0.50     # Buy back once 50% of credit collected decays
@@ -64,7 +66,7 @@ TRAIL_TRIGGER_DECAY = 0.35        # Lock profit once 35% of credit has decayed
 
 MAX_TRADES_PER_DAY = 3
 POST_SL_COOLDOWN_MINS = 20
-MIN_CONFIDENCE_GATE = 70          # Minimum technical setup quality score (0-100)
+MIN_CONFIDENCE_GATE = 68          # Minimum technical setup quality score (0-100)
 DB_PATH = "naked_options_trades.db"
 
 OPEN_TRADE_POLL_SECS = 60
@@ -211,7 +213,6 @@ def get_locked_collateral() -> float:
     return round(float(locked), 2)
 
 def get_empirical_win_stats() -> tuple[int, int, float]:
-    """Returns (wins, total_closed, empirical_win_rate_pct) from completed trades."""
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("SELECT COUNT(*), COALESCE(SUM(CASE WHEN pnl_usd > 0 THEN 1 ELSE 0 END), 0) FROM trades WHERE status = 'CLOSED'")
@@ -268,12 +269,12 @@ def check_daily_guardrails(ticker: str) -> tuple[bool, str]:
     return True, "OK"
 
 # ==========================================
-# 4. MULTI-INDICATOR SETUP RANKER (STAGE 1-2)
+# 4. MULTI-INDICATOR + BIG-MOVER RANKER
 # ==========================================
 def pre_rank_stocks(tickers: list[str], test_mode: bool = False) -> list[tuple[str, float, str]]:
     """
-    Ranks stocks by multi-indicator setup quality (RSI + Bollinger Band position + EMA 9/21 trend)
-    rather than raw RSI distance from 50 alone. Returns [(ticker, score, bias_hint), ...].
+    Ranks stocks by BOTH big intraday percentage surges/drops (like AMD/DELL +6% to +8%)
+    AND mean-reversion setups (RSI + Bollinger Bands + EMA 9/21 trend).
     """
     unique_tickers = list(dict.fromkeys(tickers))
     bulk = yf.download(unique_tickers, period="5d", interval="5m", group_by="ticker", threads=True, progress=False)
@@ -295,6 +296,16 @@ def pre_rank_stocks(tickers: list[str], test_mode: bool = False) -> list[tuple[s
                 continue
 
             spot = float(close.iloc[-1])
+
+            # Calculate % change vs prior session close (catches +6% to +8% movers like AMD/DELL)
+            idx_est = close.index.tz_localize("UTC").tz_convert(EST) if close.index.tz is None else close.index.tz_convert(EST)
+            dates = sorted(set(idx_est.date))
+            if len(dates) >= 2:
+                prev_close = float(close[idx_est.date == dates[-2]].iloc[-1])
+                day_chg_pct = ((spot - prev_close) / prev_close) * 100.0
+            else:
+                day_chg_pct = ((spot - float(close.iloc[0])) / float(close.iloc[0])) * 100.0
+
             ema9 = close.ewm(span=9, adjust=False).mean()
             ema21 = close.ewm(span=21, adjust=False).mean()
 
@@ -303,10 +314,7 @@ def pre_rank_stocks(tickers: list[str], test_mode: bool = False) -> list[tuple[s
             loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
             avg_gain = float(gain.iloc[-1])
             avg_loss = float(loss.iloc[-1])
-            if avg_loss == 0:
-                rsi = 100.0 if avg_gain > 0 else 50.0
-            else:
-                rsi = 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+            rsi = 100.0 if avg_loss == 0 and avg_gain > 0 else (50.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss))))
 
             bb_mid = close.rolling(20).mean().iloc[-1]
             bb_std = close.rolling(20).std().iloc[-1]
@@ -315,23 +323,27 @@ def pre_rank_stocks(tickers: list[str], test_mode: bool = False) -> list[tuple[s
 
             bb_position = (spot - bb_mid) / (2.0 * bb_std)
 
-            # RSI + Bollinger Band + EMA Trend confirmation scores
-            put_rsi_score = max(0.0, 45.0 - rsi)
-            call_rsi_score = max(0.0, rsi - 55.0)
+            # 1. Strong Breakout Surge (+3.5% or more) -> Sell OTM Put below new support (ride momentum with high IV)
+            surge_put_score = (day_chg_pct * 5.0) if (day_chg_pct >= 3.0 and ema9.iloc[-1] > ema21.iloc[-1]) else 0.0
+            # 2. Sharp Flush (-3.5% or more) -> Sell OTM Call above breakdown resistance
+            flush_call_score = (abs(day_chg_pct) * 5.0) if (day_chg_pct <= -3.0 and ema9.iloc[-1] < ema21.iloc[-1]) else 0.0
 
-            put_bb_score = max(0.0, -bb_position) * 15.0
-            call_bb_score = max(0.0, bb_position) * 15.0
+            # 3. Standard Pullback / Resistance Mean-Reversion Scores
+            put_rev_score = max(0.0, 48.0 - rsi) + max(0.0, -bb_position) * 15.0 + (8.0 if ema9.iloc[-1] > ema21.iloc[-1] else 0.0)
+            call_rev_score = max(0.0, rsi - 52.0) + max(0.0, bb_position) * 15.0 + (8.0 if ema9.iloc[-1] < ema21.iloc[-1] else 0.0)
 
-            put_trend_score = 10.0 if ema9.iloc[-1] > ema21.iloc[-1] else 0.0
-            call_trend_score = 10.0 if ema9.iloc[-1] < ema21.iloc[-1] else 0.0
+            put_total = max(surge_put_score, put_rev_score)
+            call_total = max(flush_call_score, call_rev_score)
 
-            put_score = put_rsi_score + put_bb_score + put_trend_score
-            call_score = call_rsi_score + call_bb_score + call_trend_score
+            best_score = max(put_total, call_total)
+            if surge_put_score > put_rev_score and surge_put_score >= call_total:
+                bias_hint = f"SURGE_PUT (+{day_chg_pct:.1f}%)"
+            elif flush_call_score > call_rev_score and flush_call_score >= put_total:
+                bias_hint = f"FLUSH_CALL ({day_chg_pct:.1f}%)"
+            else:
+                bias_hint = "PUT_SETUP" if put_total >= call_total else "CALL_SETUP"
 
-            best_score = max(put_score, call_score)
-            bias_hint = "PUT_SETUP" if put_score >= call_score else "CALL_SETUP"
-
-            if best_score >= 10.0:
+            if best_score >= 8.0:
                 scored.append((best_score, sym, bias_hint))
         except Exception:
             continue
@@ -392,9 +404,11 @@ def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFram
         prev_df = df[df["trade_date"] == unique_dates[-2]]
         pdh = round(float(prev_df["High"].max()), 2)
         pdl = round(float(prev_df["Low"].min()), 2)
+        pdc = float(prev_df["Close"].iloc[-1])
     else:
         pdh = round(float(df["High"].max()), 2)
         pdl = round(float(df["Low"].min()), 2)
+        pdc = float(df["Close"].iloc[0])
 
     tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
     vol = df["Volume"].replace(0, 1.0)
@@ -422,6 +436,7 @@ def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFram
     df = df.dropna(subset=["EMA_9", "EMA_21", "RSI_14", "MACD", "BB_UPPER"])
     latest = df.iloc[-1]
     spot = round(float(latest["Close"]), 2)
+    day_chg_pct = round(((spot - pdc) / pdc) * 100.0, 2)
 
     headlines = []
     try:
@@ -436,6 +451,7 @@ def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFram
     put_mode = "CASH_SECURED_PUT" if spot <= MAX_CSP_STOCK_PRICE else "BULL_PUT_SPREAD ($5w)"
     snapshot = {
         "ticker": ticker,
+        "day_change_pct": day_chg_pct,
         "put_structure_mode": put_mode,
         "call_structure_mode": "BEAR_CALL_SPREAD ($5w Defined-Risk)",
         "est_time": datetime.now(EST).strftime("%Y-%m-%d %H:%M EST"),
@@ -479,7 +495,7 @@ def generate_chart_image(df: pd.DataFrame, snapshot: dict, lookback: int = 60) -
 
     fig, _ = mpf.plot(
         plot_df, type="candle", style="yahoo",
-        title=f"{snapshot['ticker']} (5m Short Options Scanner) | Spot: ${snapshot['spot_price']} | RSI: {snapshot['rsi_14']}",
+        title=f"{snapshot['ticker']} ({snapshot['day_change_pct']:+.1f}%) | Spot: ${snapshot['spot_price']} | RSI: {snapshot['rsi_14']}",
         ylabel="Price ($)", addplot=apds, panel_ratios=(4, 1.2, 1.2),
         figratio=(12, 7.5), figscale=1.05, datetime_format="%H:%M", xrotation=20, returnfig=True,
     )
@@ -491,7 +507,7 @@ def generate_chart_image(df: pd.DataFrame, snapshot: dict, lookback: int = 60) -
 
 def compute_greeks(spot: float, strike: float, dte: int, iv_pct: float, opt_type: str, is_short: bool = True) -> dict:
     T = max(dte, 0.5) / 365.0
-    sigma = max(iv_pct / 100.0, 0.12)
+    sigma = max(iv_pct / 100.0, 0.15)
     d1 = (np.log(spot / strike) + (RISK_FREE_RATE + 0.5 * sigma ** 2) * T) / (sigma * np.sqrt(T))
     pdf_d1 = norm.pdf(d1)
     gamma = pdf_d1 / (spot * sigma * np.sqrt(T))
@@ -510,7 +526,7 @@ def compute_greeks(spot: float, strike: float, dte: int, iv_pct: float, opt_type
         "delta": round(float(mult * delta), 3),
         "gamma": round(float(mult * gamma), 4),
         "theta": round(float(mult * theta), 3),
-        "win_prob_pct": 0.0,  # Populated via calculate_expiry_pop() using exact breakeven
+        "win_prob_pct": 0.0,
     }
 
 def calculate_expiry_pop(
@@ -541,30 +557,26 @@ def calculate_expiry_pop(
 
     return round(float(probability * 100.0), 1)
 
-def validate_option_quote(row: pd.Series, label: str) -> tuple[float, float, float, float]:
-    """Validates executable bid/ask quotes, spread width, and IV without substituting stale lastPrice."""
+def safe_iv_pct(iv_raw, fallback_iv: float) -> float:
+    """Handles Yahoo Finance's 0.00001 IV bug on OTM strikes by falling back to VIX-scaled IV."""
+    if pd.notna(iv_raw) and float(iv_raw) > 0.05:
+        return round(float(iv_raw) * 100.0, 1)
+    return round(fallback_iv, 1)
+
+def validate_option_quote(row: pd.Series, label: str, fallback_iv: float) -> tuple[float, float, float, float]:
     bid = float(row["bid"]) if pd.notna(row.get("bid")) else 0.0
     ask = float(row["ask"]) if pd.notna(row.get("ask")) else 0.0
-    if bid <= 0.04 or ask <= bid:
+    if bid <= 0.03 or ask <= bid:
         raise ValueError(f"Invalid or crossed bid/ask quote on {label} (${bid}/${ask})")
 
     mid = round((bid + ask) / 2.0, 2)
     if (ask - bid) / mid > MAX_BID_ASK_SPREAD_PCT:
         raise ValueError(f"Wide bid-ask spread on {label} (${bid:.2f}/${ask:.2f})")
 
-    iv_raw = row.get("impliedVolatility")
-    if pd.isna(iv_raw) or float(iv_raw) <= 0.01:
-        raise ValueError(f"Invalid implied volatility on {label}")
+    iv_pct = safe_iv_pct(row.get("impliedVolatility"), fallback_iv)
+    return round(bid, 2), round(ask, 2), mid, iv_pct
 
-    return round(bid, 2), round(ask, 2), mid, round(float(iv_raw) * 100.0, 1)
-
-def select_short_option_structure(ticker: str, spot: float, action: str) -> dict:
-    """
-    Validates DTE window, executable bid/ask quotes, delta bounds, positive net credit,
-    maximum risk budget, and breakeven-based model POP.
-    - SHORT_PUT on stocks <= $40: Cash-Secured Put (collateral = strike * 100 <= $4,000).
-    - SHORT_PUT on stocks > $40 & ALL SHORT_CALL trades: $5-wide defined-risk credit spread.
-    """
+def select_short_option_structure(ticker: str, spot: float, action: str, vix_val: float = 15.0) -> dict:
     tk = yf.Ticker(ticker)
     expirations = list(tk.options or ())
     if not expirations:
@@ -582,6 +594,7 @@ def select_short_option_structure(ticker: str, spot: float, action: str) -> dict
         raise ValueError(f"No expiration between {MIN_DTE} and {MAX_DTE} DTE for {ticker}")
 
     chosen_exp, chosen_dte = min(valid_expirations, key=lambda item: abs(item[1] - 7))
+    fallback_iv = max(vix_val * 1.8, 35.0)
 
     chain = tk.option_chain(chosen_exp)
     is_put = action == "SHORT_PUT"
@@ -591,14 +604,14 @@ def select_short_option_structure(ticker: str, spot: float, action: str) -> dict
     if is_put:
         otm_df = df[
             (df["strike"] < spot * 0.99)
-            & (df["bid"].fillna(0) > 0.04)
+            & (df["bid"].fillna(0) > 0.03)
             & (df["ask"].fillna(0) > df["bid"].fillna(0))
             & (df["openInterest"].fillna(0) >= MIN_OPEN_INTEREST)
         ].copy()
     else:
         otm_df = df[
             (df["strike"] > spot * 1.01)
-            & (df["bid"].fillna(0) > 0.04)
+            & (df["bid"].fillna(0) > 0.03)
             & (df["ask"].fillna(0) > df["bid"].fillna(0))
             & (df["openInterest"].fillna(0) >= MIN_OPEN_INTEREST)
         ].copy()
@@ -609,10 +622,7 @@ def select_short_option_structure(ticker: str, spot: float, action: str) -> dict
     best_row = None
     best_diff = 999.0
     for _, r in otm_df.iterrows():
-        iv_raw = r.get("impliedVolatility")
-        if pd.isna(iv_raw) or float(iv_raw) <= 0.01:
-            continue
-        iv = float(iv_raw) * 100.0
+        iv = safe_iv_pct(r.get("impliedVolatility"), fallback_iv)
         g = compute_greeks(spot, float(r["strike"]), chosen_dte, iv, opt_type, is_short=True)
         diff = abs(abs(g["delta"]) - TARGET_SHORT_DELTA)
         if diff <= MAX_DELTA_DEVIATION and diff < best_diff:
@@ -622,7 +632,7 @@ def select_short_option_structure(ticker: str, spot: float, action: str) -> dict
     if best_row is None:
         raise ValueError(f"No {opt_type} strike within {TARGET_SHORT_DELTA:.2f} ± {MAX_DELTA_DEVIATION:.2f} Delta for {ticker}")
 
-    bid, ask, mid, iv = validate_option_quote(best_row, str(best_row["contractSymbol"]))
+    bid, ask, mid, iv = validate_option_quote(best_row, str(best_row["contractSymbol"]), fallback_iv)
     short_strike = float(best_row["strike"])
     short_g = compute_greeks(spot, short_strike, chosen_dte, iv, opt_type, is_short=True)
 
@@ -666,7 +676,7 @@ def select_short_option_structure(ticker: str, spot: float, action: str) -> dict
 
     wing_idx = (wing_candidates["strike"] - wing_target).abs().idxmin()
     wing_row = wing_candidates.loc[wing_idx]
-    w_bid, w_ask, wing_mid, wing_iv = validate_option_quote(wing_row, str(wing_row["contractSymbol"]))
+    w_bid, w_ask, wing_mid, wing_iv = validate_option_quote(wing_row, str(wing_row["contractSymbol"]), fallback_iv)
     wing_strike = float(wing_row["strike"])
 
     width = abs(short_strike - wing_strike)
@@ -710,11 +720,11 @@ def select_short_option_structure(ticker: str, spot: float, action: str) -> dict
     }
 
 # ==========================================
-# 6. GEMINI SETUP QUALITY EVALUATOR (ALLOWS HOLD)
+# 6. GEMINI SETUP QUALITY EVALUATOR
 # ==========================================
 class ShortOptionSetupSignal(BaseModel):
     action: str = Field(description="SHORT_PUT, SHORT_CALL, or HOLD")
-    pattern_setup: str = Field(description="SUPPORT_HOLD, OVERSOLD_REVERSAL, RESISTANCE_REJECTION, OVERBOUGHT_FADE, or NONE")
+    pattern_setup: str = Field(description="MOMENTUM_BREAKOUT_PUT, SUPPORT_HOLD_PUT, RESISTANCE_REJECTION_CALL, OVERBOUGHT_FADE_CALL, or NONE")
     confidence: int = Field(description="Technical setup quality score 0-100 (NOT probability of profit)")
     reasoning: str = Field(description="Objective technical and news evaluation")
 
@@ -723,30 +733,18 @@ def analyze_with_ai(snapshot: dict, chart_bytes: bytes) -> ShortOptionSetupSigna
         return ShortOptionSetupSignal(action="HOLD", pattern_setup="NONE", confidence=0, reasoning="GEMINI_API_KEY missing.")
 
     prompt = f"""
-    You are an options setup evaluation assistant.
-    Your job is to identify high-quality potential options setups on a $5,000 defined-risk account.
+    You are an options setup evaluation assistant managing a $5,000 defined-risk account.
+    Evaluate the chart and live snapshot below to identify high-quality SHORT_PUT or SHORT_CALL setups:
 
-    Rules:
-1. SHORT_PUT:
-  - Require bullish confirmation (price holding above PDL, Lower BB, VWAP, or EMA 21 with stabilizing momentum) and favorable downside risk.
-2. SHORT_CALL:
-  - Require bearish confirmation (price rejecting PDH, Upper BB, or VWAP with stalling/fading momentum) and favorable upside risk.
+1. SHORT_PUT (Sell OTM Put / Bull Put Spread below support):
+  - Trigger on strong bullish breakouts (day_change_pct >= +3.0% with Spot > VWAP and EMA 9 > EMA 21 — ride the breakout by selling OTM puts underneath new support) OR pullbacks holding above PDL / Lower BB / VWAP.
+2. SHORT_CALL (Sell OTM Bear Call Spread above resistance):
+  - Trigger on sharp bearish breakdowns (day_change_pct <= -3.0% below VWAP and EMA 9 < EMA 21) OR rallies rejecting PDH / Upper BB with fading MACD/RSI. Do NOT sell calls against a +5% bullish breakout!
 3. HOLD:
-  - Select HOLD whenever neither setup is sufficiently confirmed, indicators conflict, or recent_news shows binary event risk.
+  - Select HOLD if indicators conflict, price is flat mid-range, or recent_news shows binary event risk (buyout, SEC probe, dividend cut).
 
-    Never force a trade.
     Never invent probability estimates.
     Confidence (0-100) represents technical setup quality ONLY — it is NOT the probability of profit.
-
-    Evaluate:
-    - RSI (14)
-    - Bollinger Bands (20, 2)
-    - VWAP
-    - EMA 9 / 21 alignment
-    - Supertrend (10, 3)
-    - MACD Histogram
-    - Previous day high / low (PDH / PDL)
-    - Recent news headlines
 
     Live Snapshot:
     {json.dumps(snapshot, indent=2)}
@@ -919,24 +917,28 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             chart_bytes = generate_chart_image(df, snapshot, lookback=60)
             signal = analyze_with_ai(snapshot, chart_bytes)
 
-            scan_summary.append({
-                "ticker": ticker,
-                "spot": snapshot["spot_price"],
-                "rsi": snapshot["rsi_14"],
-                "rank_score": rank_score,
-                "action": signal.action,
-                "confidence": signal.confidence,
-            })
-
+            status_note = f"{signal.action}"
             print(
-                f"[{ticker}] Spot: ${snapshot['spot_price']} | RSI: {snapshot['rsi_14']} | Rank: {rank_score} ({bias_hint}) -> "
-                f"{signal.action} [{signal.pattern_setup}] | Setup Quality: {signal.confidence}% (Gate: >= {MIN_CONFIDENCE_GATE}%)",
+                f"[{ticker}] Spot: ${snapshot['spot_price']} ({snapshot['day_change_pct']:+.1f}%) | RSI: {snapshot['rsi_14']} | "
+                f"Rank: {rank_score} ({bias_hint}) -> {signal.action} [{signal.pattern_setup}] | Quality: {signal.confidence}%",
                 flush=True,
             )
 
             if signal.action in ("SHORT_PUT", "SHORT_CALL") and signal.confidence >= MIN_CONFIDENCE_GATE:
-                # Validate chain, quotes, delta, max risk, and breakeven POP BEFORE entering
-                struct = select_short_option_structure(ticker, snapshot["spot_price"], signal.action)
+                try:
+                    struct = select_short_option_structure(ticker, snapshot["spot_price"], signal.action, vix_val=vix_val)
+                except Exception as chain_err:
+                    status_note = f"{signal.action} (Chain skipped: {chain_err})"
+                    print(f"[{ticker}] {status_note}", flush=True)
+                    scan_summary.append({
+                        "ticker": ticker,
+                        "spot": snapshot["spot_price"],
+                        "chg": snapshot["day_change_pct"],
+                        "status": status_note,
+                        "confidence": signal.confidence,
+                    })
+                    continue
+
                 credit = struct["credit_mid"]
                 target_buyback = round(max(credit * (1 - SHORT_TARGET_DECAY_PCT), 0.04), 2)
                 stop_loss_price = round(credit * SHORT_SL_MULT, 2)
@@ -948,7 +950,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 )
 
                 pre_msg = (
-                    f"⏳ <b>[STAGE 1: PRE-SELL {struct['opt_type']} SETUP — {esc(ticker)}]</b>\n"
+                    f"⏳ <b>[STAGE 1: PRE-SELL {struct['opt_type']} SETUP — {esc(ticker)} ({snapshot['day_change_pct']:+.1f}%)]</b>\n"
                     f"<b>Setup Quality Score:</b> <b>{signal.confidence}%</b> (Gate: ≥ {MIN_CONFIDENCE_GATE}%)\n"
                     f"<b>Model Expiry POP (vs Breakeven):</b> <b>{g['win_prob_pct']}%</b> (BS risk-neutral est.)\n"
                     f"<b>Structure:</b> {esc(struct['structure_name'])} ({struct['dte']} DTE)\n"
@@ -1000,8 +1002,16 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                     f"<b>Free $5k Buying Power:</b> ${rem_free:,.2f}"
                 )
                 break
+
+            scan_summary.append({
+                "ticker": ticker,
+                "spot": snapshot["spot_price"],
+                "chg": snapshot["day_change_pct"],
+                "status": status_note,
+                "confidence": signal.confidence,
+            })
         except Exception as e:
-            print(f"[{ticker}] Rejected/Error: {e}", flush=True)
+            print(f"[{ticker}] Scan error: {e}", flush=True)
 
     elapsed = round(time.monotonic() - t0, 1)
     is_half_hour = (now_est.minute % 30) < 5
@@ -1010,11 +1020,11 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         scan_summary.sort(key=lambda x: x["confidence"], reverse=True)
         lines = (
             [
-                f"  • <b>{r['ticker']}</b> (${r['spot']}, RSI {r['rsi']}, Rank {r['rank_score']}) — Quality <b>{r['confidence']}%</b> [{esc(r['action'])}]"
+                f"  • <b>{r['ticker']}</b> (${r['spot']}, {r['chg']:+.1f}%) — Quality <b>{r['confidence']}%</b> [{esc(r['status'])}]"
                 for r in scan_summary
             ]
             if scan_summary
-            else ["  • No stocks cleared the multi-indicator rank threshold (>= 10.0) right now."]
+            else ["  • No stocks cleared the multi-indicator rank threshold right now."]
         )
         send_telegram(
             f"📡 <b>[OPTIONS SCANNER HEARTBEAT ({elapsed}s)]</b>\n"
