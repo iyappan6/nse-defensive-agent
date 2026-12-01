@@ -3,6 +3,7 @@ import html
 import math
 import time
 import json
+import socket
 import requests
 import pandas as pd
 import yfinance as yf
@@ -13,6 +14,9 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from google.genai.errors import ServerError, ClientError, APIError
+
+# Enforce a global 15-second socket timeout so hung HTTP connections cannot stall the job
+socket.setdefaulttimeout(15)
 
 # ==========================================
 # 1. CONFIGURATION & DEFENSIVE THRESHOLDS
@@ -40,9 +44,9 @@ MAX_ETF_PE = 26.0                     # Reasonable index P/E ceiling
 EARNINGS_BLACKOUT_DAYS = 14           # Wait if earnings are within 14 days
 MAX_PAYOUT_RATIO_PCT = 75.0           # Max sustainable earnings payout ratio (%)
 
-# Concurrency & Timeouts (keeps 46-ticker scan under 30 seconds)
+# Concurrency & Hard Batch Deadline
 MAX_WORKERS = 6
-PER_TICKER_TIMEOUT_SECS = 25
+BATCH_SCAN_DEADLINE_SECS = 90
 
 FALLBACK_MODELS = [
     "gemini-3.8-flash",
@@ -61,6 +65,7 @@ DEFAULT_US_WATCHLIST = [
 # 2. TELEGRAM & WATCHLIST HELPERS
 # ==========================================
 def esc(text) -> str:
+    """Safely escapes <, >, and & for Telegram HTML parse_mode."""
     return html.escape(str(text), quote=False) if text is not None else ""
 
 def send_telegram(msg: str):
@@ -272,7 +277,10 @@ def fetch_us_macro_regime() -> dict:
 
 def batch_fetch_technicals(tickers: list[str]) -> dict[str, dict]:
     """Downloads 1-year daily OHLCV for all tickers in ONE bulk call for speed."""
-    tech_map = {t: {"last_close": None, "rsi_14": None, "dma_200": None, "pct_from_200dma": None, "drawdown_52w": None} for t in tickers}
+    tech_map = {
+        t: {"last_close": None, "rsi_14": None, "dma_200": None, "pct_from_200dma": None, "drawdown_52w": None}
+        for t in tickers
+    }
     try:
         bulk = yf.download(tickers, period="1y", interval="1d", group_by="ticker", threads=True, progress=False)
         if bulk.empty:
@@ -604,7 +612,7 @@ def run_us_defensive_scan():
     now_est = datetime.now(EST).strftime("%Y-%m-%d %H:%M EST")
 
     print(
-        f"Scanning {len(tickers)} US assets in parallel ({MAX_WORKERS} workers) at {now_est} | "
+        f"Scanning {len(tickers)} US assets in parallel ({MAX_WORKERS} workers, {BATCH_SCAN_DEADLINE_SECS}s hard deadline) at {now_est} | "
         f"Dynamic MoS: {macro['mos_pct']}% | Telegram configured: {bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)}",
         flush=True,
     )
@@ -612,19 +620,31 @@ def run_us_defensive_scan():
     tech_map = batch_fetch_technicals(tickers)
 
     results_by_ticker = {}
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        future_map = {
-            executor.submit(evaluate_us_asset, t, tech_map[t], macro["dynamic_mos"]): t
-            for t in tickers
-        }
-        for future in as_completed(future_map):
+    executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+    future_map = {
+        executor.submit(evaluate_us_asset, t, tech_map[t], macro["dynamic_mos"]): t
+        for t in tickers
+    }
+
+    try:
+        for future in as_completed(future_map, timeout=BATCH_SCAN_DEADLINE_SECS):
             sym = future_map[future]
             try:
-                res = future.result(timeout=PER_TICKER_TIMEOUT_SECS)
+                res = future.result(timeout=5)
                 if res:
                     results_by_ticker[sym] = res
+                    print(f"[{sym}] -> {res['decision']}", flush=True)
             except Exception as e:
-                print(f"[{sym}] Timed out or failed: {e}", flush=True)
+                print(f"[{sym}] Failed: {e}", flush=True)
+    except Exception as e:
+        print(
+            f"Batch scan deadline reached ({BATCH_SCAN_DEADLINE_SECS}s): {e} — "
+            f"proceeding with {len(results_by_ticker)}/{len(tickers)} completed tickers.",
+            flush=True,
+        )
+    finally:
+        # Non-blocking shutdown so hung Yahoo Finance sockets never stall script completion
+        executor.shutdown(wait=False, cancel_futures=True)
 
     # Preserve original watchlist order
     results = [results_by_ticker[t] for t in tickers if t in results_by_ticker]
@@ -700,6 +720,9 @@ def run_us_defensive_scan():
     report = "\n".join(lines)
     print(report, flush=True)
     send_telegram(report)
+
+    # Terminate immediately so lingering background Yahoo Finance threads cannot block process exit
+    os._exit(0)
 
 if __name__ == "__main__":
     run_us_defensive_scan()
