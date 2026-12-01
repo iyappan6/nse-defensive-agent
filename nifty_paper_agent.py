@@ -3,6 +3,7 @@ import os
 import json
 import time
 import sqlite3
+import argparse
 import requests
 import numpy as np
 import pandas as pd
@@ -38,6 +39,11 @@ MAX_TRADES_PER_DAY = 2          # Hard daily trade cap
 POST_SL_COOLDOWN_MINS = 30      # Cooldown after any losing stop-loss exit
 DB_PATH = "paper_trades.db"
 
+# Continuous Loop Intervals
+ENTRY_SCAN_INTERVAL_SECS = 300  # Check new setups every 5 minutes (300s)
+OPEN_TRADE_CHECK_SECS = 60      # Monitor open trade SL/Target every 60 seconds
+OFF_HOURS_SLEEP_SECS = 300      # Sleep 5 minutes when market is closed
+
 # Models tried in order when experiencing 503/429 spikes or 404 unavailability
 FALLBACK_MODELS = [
     "gemini-3.8-flash",
@@ -53,7 +59,7 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 def send_telegram(msg: str, photo_bytes: bytes = None):
     """Sends HTML-formatted notifications to Telegram, attaching a PNG chart via sendPhoto when provided."""
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials missing; skipping notification.")
+        print("Telegram credentials missing; skipping notification.", flush=True)
         return
 
     base_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
@@ -76,7 +82,7 @@ def send_telegram(msg: str, photo_bytes: bytes = None):
             resp.raise_for_status()
             return
         except Exception as e:
-            print(f"Telegram sendPhoto failed ({e}); falling back to text message.")
+            print(f"Telegram sendPhoto failed ({e}); falling back to text message.", flush=True)
 
     # Default text-only sendMessage (used for SELL alerts or fallback)
     text_url = f"{base_url}/sendMessage"
@@ -90,7 +96,7 @@ def send_telegram(msg: str, photo_bytes: bytes = None):
         resp = requests.post(text_url, json=payload, timeout=10)
         resp.raise_for_status()
     except Exception as e:
-        print(f"Telegram sendMessage failed: {e}")
+        print(f"Telegram sendMessage failed: {e}", flush=True)
 
 # ==========================================
 # 3. VIRTUAL LEDGER & DAILY GUARDRAIL QUERIES
@@ -526,17 +532,16 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
                 last_error = e
                 status_code = getattr(e, "code", None)
                 if status_code == 404:
-                    print(f"[{model_name}] Model not available (404). Switching to next fallback model...")
-                    break  # Skip remaining retries for this model and move to the next model
+                    print(f"[{model_name}] Model not available (404). Switching to next fallback model...", flush=True)
+                    break
                 if status_code in (429, 500, 502, 503, 504):
                     wait_secs = 2 ** attempt  # 2s, 4s, 8s
-                    print(f"[{model_name}] Transient API {status_code} on attempt {attempt}/3. Retrying in {wait_secs}s...")
+                    print(f"[{model_name}] Transient API {status_code} on attempt {attempt}/3. Retrying in {wait_secs}s...", flush=True)
                     time.sleep(wait_secs)
                     continue
-                raise  # Re-raise authentication/permission errors (400/401/403)
+                raise
 
-    # Graceful fallback so the 5-minute GitHub Action finishes cleanly instead of failing
-    print(f"All Gemini models unavailable after retries ({last_error}). Defaulting to HOLD for this cycle.")
+    print(f"All Gemini models unavailable after retries ({last_error}). Defaulting to HOLD for this cycle.", flush=True)
     return TradeSignal(
         action="HOLD",
         strategy="NONE",
@@ -549,7 +554,7 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
 # 7. MANAGE EXISTING OPEN POSITION (SELL CHECK)
 # ==========================================
 def evaluate_open_trade(trade: dict, snapshot: dict):
-    """Evaluates an open paper trade every 5 minutes and triggers SELL + Telegram alert on exit."""
+    """Evaluates an open paper trade and triggers SELL + Telegram alert on target, SL, or EOD exit."""
     current_premium = black_scholes_option_price(
         spot=snapshot["spot_price"],
         strike=trade["strike"],
@@ -597,43 +602,54 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
             f"<b>Nifty Spot:</b> {snapshot['spot_price']}\n"
             f"<b>Updated Virtual Balance:</b> ₹{new_balance:,.2f}"
         )
-        print(sell_msg)
+        print(sell_msg, flush=True)
         send_telegram(sell_msg)
     else:
         unrealized_pnl = (current_premium - entry_price) * qty
         print(
-            f"Holding {trade['symbol']} [{trade.get('strategy')}] | Buy: ₹{entry_price:.2f} | "
-            f"LTP: ₹{current_premium:.2f} | SL: ₹{stop_loss:.2f} | "
-            f"Target: ₹{target_price:.2f} | Unrealized P&L: ₹{unrealized_pnl:,.2f}"
+            f"[{now_ist.strftime('%H:%M:%S IST')}] Holding {trade['symbol']} [{trade.get('strategy')}] | "
+            f"Buy: ₹{entry_price:.2f} | LTP: ₹{current_premium:.2f} | SL: ₹{stop_loss:.2f} | "
+            f"Target: ₹{target_price:.2f} | Unrealized P&L: ₹{unrealized_pnl:,.2f}",
+            flush=True,
         )
 
 # ==========================================
-# 8. MAIN ENTRYPOINT (5-MINUTE CRON EXECUTION)
+# 8. SINGLE CYCLE & CONTINUOUS RUNNER
 # ==========================================
-def run_paper_agent():
+def run_single_cycle(test_mode: bool = False) -> bool:
+    """
+    Executes one check cycle.
+    Returns True if an OPEN position exists after this cycle (so the loop can poll faster).
+    """
     init_db()
+    now_ist = datetime.now(IST)
+    print(f"\n[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] Checking Nifty Paper Agent...", flush=True)
+
     snapshot, nifty_df = fetch_market_data()
     open_trade = get_open_trade()
 
     # Step 1: If a trade is already open, monitor & check SELL conditions
-    if open_trade:
+    if open_trade and not test_mode:
         evaluate_open_trade(open_trade, snapshot)
-        return
+        return get_open_trade() is not None
 
-    # Step 2: Check market time window (09:30 AM - 03:05 PM IST)
-    now_ist = datetime.now(IST)
-    if now_ist.time() < dt_time(9, 30):
-        print("Waiting for 09:30 AM IST opening range completion.")
-        return
-    if now_ist.time() >= dt_time(15, 5):
-        print("Past 03:05 PM IST cutoff. No new intraday entries.")
-        return
+    # Step 2: Check market time window (09:30 AM - 03:05 PM IST) unless --test
+    if not test_mode:
+        if now_ist.weekday() >= 5:
+            print("Weekend detected (NSE closed).", flush=True)
+            return False
+        if now_ist.time() < dt_time(9, 30):
+            print("Waiting for 09:30 AM IST opening range completion.", flush=True)
+            return False
+        if now_ist.time() >= dt_time(15, 5):
+            print("Past 03:05 PM IST cutoff. No new intraday entries.", flush=True)
+            return False
 
-    # Step 3: Enforce Max 2 Trades/Day & 30-Min Post-SL Cooldown
-    can_trade, guard_msg = check_daily_guardrails()
-    if not can_trade:
-        print(f"Trade blocked by risk guardrail: {guard_msg}")
-        return
+        # Step 3: Enforce Max 2 Trades/Day & 30-Min Post-SL Cooldown
+        can_trade, guard_msg = check_daily_guardrails()
+        if not can_trade:
+            print(f"Trade blocked by risk guardrail: {guard_msg}", flush=True)
+            return False
 
     # Step 4: Render 5m Chart (EMAs + PDH/PDL + ORB + RSI) & analyze 3 strategies with Gemini Vision
     balance = get_virtual_balance()
@@ -649,9 +665,24 @@ def run_paper_agent():
     signal = analyze_chart_with_ai(snapshot, chart_png_bytes=chart_bytes)
 
     print(
-        f"Spot: {snapshot['spot_price']} | Strategy: {signal.strategy} | "
-        f"Signal: {signal.action} ({signal.confidence}%)"
+        f"Spot: {snapshot['spot_price']} | VIX: {snapshot['india_vix']} | "
+        f"15m Trend: {snapshot['trend_15m']} | Strategy: {signal.strategy} | "
+        f"Signal: {signal.action} ({signal.confidence}%)",
+        flush=True,
     )
+
+    if test_mode:
+        test_msg = (
+            f"🧪 <b>[TEST SCAN - NO ORDER PLACED]</b>\n"
+            f"<b>Signal:</b> {signal.action} ({signal.confidence}%)\n"
+            f"<b>Strategy:</b> {signal.strategy} | <b>Regime:</b> {signal.market_regime}\n"
+            f"<b>Nifty Spot:</b> {snapshot['spot_price']} | <b>VIX:</b> {snapshot['india_vix']}\n"
+            f"<b>15m Trend:</b> {snapshot['trend_15m']} | <b>ORB:</b> {snapshot['orb_low']}–{snapshot['orb_high']}\n"
+            f"<b>AI Setup:</b> {signal.reasoning}"
+        )
+        print(f"Test Reasoning: {signal.reasoning}", flush=True)
+        send_telegram(test_msg, photo_bytes=chart_bytes)
+        return get_open_trade() is not None
 
     if signal.action in ("BUY_CE", "BUY_PE") and signal.strategy != "NONE" and signal.confidence >= 75:
         opt_type = "CE" if signal.action == "BUY_CE" else "PE"
@@ -668,8 +699,8 @@ def run_paper_agent():
         total_cost = entry_price * qty
 
         if total_cost > balance:
-            print(f"Insufficient virtual balance (₹{balance:,.2f}) for ₹{total_cost:,.2f} order.")
-            return
+            print(f"Insufficient virtual balance (₹{balance:,.2f}) for ₹{total_cost:,.2f} order.", flush=True)
+            return False
 
         stop_loss = round(entry_price * (1 - INITIAL_SL_PCT), 2)
         target_price = round(entry_price * (1 + TARGET_PROFIT_PCT), 2)
@@ -699,11 +730,61 @@ def run_paper_agent():
             f"<b>Confidence:</b> {signal.confidence}%\n"
             f"<b>AI Setup:</b> {signal.reasoning}"
         )
-        print(buy_msg)
-        # Attaches the rendered mplfinance PNG chart directly to the Telegram BUY alert
+        print(buy_msg, flush=True)
         send_telegram(buy_msg, photo_bytes=chart_bytes)
+        return True
     else:
-        print(f"HOLD ({signal.market_regime}): {signal.reasoning}")
+        print(f"HOLD ({signal.market_regime}): {signal.reasoning}", flush=True)
+        return False
+
+def run_continuous_loop():
+    """Runs continuously: polls every 60s when a trade is open, every 5m on candle close when flat."""
+    print(
+        f"Starting Nifty Paper Trading Agent (Continuous Mode) | "
+        f"Entry Scan: {ENTRY_SCAN_INTERVAL_SECS}s | Open Trade Check: {OPEN_TRADE_CHECK_SECS}s",
+        flush=True,
+    )
+    while True:
+        try:
+            has_open_trade = run_single_cycle(test_mode=False)
+        except KeyboardInterrupt:
+            print("\nStopped by user.", flush=True)
+            break
+        except Exception as e:
+            print(f"[ERROR] Cycle failed ({e}); will retry next interval.", flush=True)
+            has_open_trade = get_open_trade() is not None
+
+        now_ist = datetime.now(IST)
+        market_open = (
+            now_ist.weekday() < 5
+            and dt_time(9, 15) <= now_ist.time() <= dt_time(15, 35)
+        )
+
+        if has_open_trade:
+            sleep_secs = OPEN_TRADE_CHECK_SECS
+        elif market_open:
+            # Align sleep to the next 5-minute candle boundary (+3s buffer for Yahoo Finance bar close)
+            elapsed_in_bar = (now_ist.minute % 5) * 60 + now_ist.second
+            sleep_secs = max(ENTRY_SCAN_INTERVAL_SECS - elapsed_in_bar + 3, 10)
+        else:
+            sleep_secs = OFF_HOURS_SLEEP_SECS
+
+        print(f"Sleeping {sleep_secs}s until next check...", flush=True)
+        try:
+            time.sleep(sleep_secs)
+        except KeyboardInterrupt:
+            print("\nStopped by user.", flush=True)
+            break
 
 if __name__ == "__main__":
-    run_paper_agent()
+    parser = argparse.ArgumentParser(description="Nifty 50 Intraday Options Paper Trading Agent")
+    parser.add_argument("--once", action="store_true", help="Run a single cycle and exit (for cron/GitHub Actions)")
+    parser.add_argument("--test", action="store_true", help="Run a diagnostic scan and send chart to Telegram")
+    args = parser.parse_args()
+
+    if args.test:
+        run_single_cycle(test_mode=True)
+    elif args.once:
+        run_single_cycle(test_mode=False)
+    else:
+        run_continuous_loop()
