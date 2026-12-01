@@ -1,8 +1,8 @@
-name: Nifty 50 Paper Trading Agent (Continuous Chain)
+name: Nifty 50 Paper Trading Agent (Directional)
 
 on:
   schedule:
-    # Starts the daily chain at 09:15 AM IST (03:45 UTC) + backup triggers every 30m in case of network hiccup
+    # Starts the daily chain at 09:15 AM IST (03:45 UTC) + backup triggers every 30m
     - cron: '45 3 * * 1-5'
     - cron: '15,45 4-9 * * 1-5'
   workflow_dispatch:
@@ -23,9 +23,8 @@ permissions:
   actions: write
 
 jobs:
-  run-nifty-chain:
+  run-nifty-directional:
     runs-on: ubuntu-latest
-    # Ensures only one burst runs at a time even if a backup cron fires
     concurrency:
       group: nifty-paper-agent-chain
       cancel-in-progress: false
@@ -45,7 +44,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Nifty Paper Trading 15m Burst
+      - name: Run Nifty Directional Paper Trading 15m Burst
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -58,6 +57,7 @@ jobs:
           fi
 
       - name: Commit updated paper_trades.db
+        if: always()
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
@@ -77,11 +77,12 @@ jobs:
         run: |
           IST_DAY=$(TZ="Asia/Kolkata" date +%u)
           IST_HHMM=$(TZ="Asia/Kolkata" date +%H%M)
-          echo "Current IST Day: $IST_DAY | Time: $IST_HHMM"
+          WORKFLOW_FILE=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          echo "Current IST Day: $IST_DAY | Time: $IST_HHMM | Workflow: $WORKFLOW_FILE"
 
           if [ "$IST_DAY" -le 5 ] && [ "$IST_HHMM" -ge "0915" ] && [ "$IST_HHMM" -lt "1530" ]; then
-            echo "NSE market is open. Dispatching next 15-minute burst..."
-            gh workflow run "nifty_paper_trade.yml" --ref "${{ github.ref_name }}" -f chain_next=true -f test_mode=false
+            echo "NSE market is open. Dispatching next directional burst..."
+            gh workflow run "$WORKFLOW_FILE" --ref "${{ github.ref_name }}" -f chain_next=true -f test_mode=false
           else
-            echo "NSE market is closed. Ending continuous chain for today."
+            echo "NSE market is closed. Ending directional chain for today."
           fi
