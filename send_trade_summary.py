@@ -18,36 +18,9 @@ CONTRACT_MULTIPLIER = 100
 RISK_FREE_RATE = 0.042
 
 DATABASES = [
-    {
-        "label": "Single-Leg",
-        "path": "single_leg_trades.db",
-        "contract_col": "contract_symbol",
-        "side_expr": "side || ' 1x '",
-        "entry_col": "entry_price",
-        "target_col": "target_price",
-        "sl_col": "stop_loss",
-        "exit_col": "exit_price",
-    },
-    {
-        "label": "Naked/Spread",
-        "path": "naked_options_trades.db",
-        "contract_col": "structure_name",
-        "side_expr": "'SELL 1x '",
-        "entry_col": "credit_received",
-        "target_col": "target_buyback",
-        "sl_col": "stop_loss_price",
-        "exit_col": "exit_buyback",
-    },
-    {
-        "label": "SPX Multi-Leg",
-        "path": "spx_trades.db",
-        "contract_col": "structure_name",
-        "side_expr": "''",
-        "entry_col": "entry_price",
-        "target_col": "target_price",
-        "sl_col": "stop_loss",
-        "exit_col": "exit_price",
-    },
+    {"label": "Single-Leg", "path": "single_leg_trades.db"},
+    {"label": "Naked/Spread", "path": "naked_options_trades.db"},
+    {"label": "SPX Multi-Leg", "path": "spx_trades.db"},
 ]
 
 def esc(val) -> str:
@@ -71,6 +44,17 @@ def send_telegram(msg: str):
         )
         resp.raise_for_status()
 
+def get_table_columns(conn: sqlite3.Connection, table: str = "trades") -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {r[1] for r in rows}
+
+def pick_first(row: sqlite3.Row, candidates: list[str], default=None):
+    keys = set(row.keys())
+    for col in candidates:
+        if col in keys and row[col] is not None:
+            return row[col]
+    return default
+
 def resolve_row_price(row: pd.Series, fallback: float) -> float:
     bid = float(row["bid"]) if pd.notna(row.get("bid")) and float(row["bid"]) > 0 else 0.0
     ask = float(row["ask"]) if pd.notna(row.get("ask")) and float(row["ask"]) > 0 else 0.0
@@ -92,54 +76,32 @@ def bs_theoretical_price(spot: float, strike: float, dte: int, vix_val: float, i
         val = strike * np.exp(-RISK_FREE_RATE * T) * norm.cdf(-d2) - spot * norm.cdf(-d1)
     return round(max(float(val), 0.05), 2)
 
-def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict, spx_ctx: dict) -> tuple[float, float, float, bool]:
-    """
-    Returns (live_mark, unrealized_pnl_usd, unrealized_pnl_pct, is_credit).
-    Works across Single-Leg, Naked/Spread, and SPX Multi-Leg schemas.
-    """
-    keys = set(row.keys())
-    entry = float(row["entry"] or 0.0)
-    contracts = int(row["contracts"] if "contracts" in keys and row["contracts"] else 1)
+def format_contract_label(row: sqlite3.Row) -> str:
+    name = pick_first(row, ["structure_name", "contract_symbol", "symbol"])
+    if name:
+        side = pick_first(row, ["side"], "")
+        prefix = f"{side} 1x " if side and not str(name).startswith(("BUY", "SELL", "SPX")) else ""
+        return f"{prefix}{name}"
+    ticker = pick_first(row, ["ticker"], "OPT")
+    strike = pick_first(row, ["strike"], 0)
+    opt_type = pick_first(row, ["opt_type", "option_type"], "")
+    exp = pick_first(row, ["expiry_date", "expiration"], "")
+    return f"{ticker} {exp} ${strike} {opt_type}".strip()
 
-    if db_label == "Single-Leg":
-        is_credit = (row["side"] == "SELL")
-        ticker = row["ticker"]
-        exp = row["expiry_date"]
-        cache_key = (ticker, exp)
-        if cache_key not in chain_cache:
-            chain_cache[cache_key] = yf.Ticker(ticker).option_chain(exp)
-        ch = chain_cache[cache_key]
-        df = ch.calls if row["opt_type"] == "CALL" else ch.puts
-        match = df[df["contractSymbol"] == row["contract_symbol"]]
-        opt_row = match.iloc[0] if not match.empty else df.loc[(df["strike"] - float(row["strike"])).abs().idxmin()]
-        live_mark = resolve_row_price(opt_row, entry)
+def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict, spx_ctx: dict) -> tuple[float, float, float]:
+    """Returns (live_mark, unrealized_pnl_usd, unrealized_pnl_pct) for any schema variant."""
+    entry = float(pick_first(row, ["entry_price", "credit_received", "fill_price"], 0.0))
+    contracts = int(pick_first(row, ["contracts", "qty"], 1) or 1)
+    exp = str(pick_first(row, ["expiry_date", "expiration"], ""))
+    ticker = str(pick_first(row, ["ticker"], "SPX" if db_label == "SPX Multi-Leg" else ""))
+    opt_type = str(pick_first(row, ["opt_type", "option_type"], "CALL")).upper()
+    side = str(pick_first(row, ["side"], "SELL" if db_label == "Naked/Spread" else "BUY")).upper()
+    is_credit = bool(pick_first(row, ["is_credit"], side == "SELL"))
+    legs_raw = pick_first(row, ["legs_json"], None)
 
-    elif db_label == "Naked/Spread":
-        is_credit = True
-        ticker = row["ticker"]
-        exp = row["expiry_date"]
-        cache_key = (ticker, exp)
-        if cache_key not in chain_cache:
-            chain_cache[cache_key] = yf.Ticker(ticker).option_chain(exp)
-        ch = chain_cache[cache_key]
-        df = ch.puts if row["opt_type"] == "PUT" else ch.calls
-        legs = json.loads(row["legs_json"]) if ("legs_json" in keys and row["legs_json"]) else []
-        if not legs:
-            legs = [{"side": "SELL", "strike": float(row["strike"]), "contractSymbol": "", "entry_mid": entry}]
-
-        net_short = 0.0
-        for leg in legs:
-            match = df[df["contractSymbol"] == leg.get("contractSymbol", "")]
-            opt_row = match.iloc[0] if not match.empty else df.loc[(df["strike"] - float(leg["strike"])).abs().idxmin()]
-            px = resolve_row_price(opt_row, float(leg.get("entry_mid", entry)))
-            net_short += px if leg["side"] == "SELL" else -px
-        live_mark = round(max(net_short, 0.02), 2)
-
-    else:  # SPX Multi-Leg
-        is_credit = bool(row["is_credit"]) if "is_credit" in keys else False
-        exp = row["expiry_date"]
-        legs = json.loads(row["legs_json"]) if ("legs_json" in keys and row["legs_json"]) else []
-        if legs and str(legs[0].get("contractSymbol", "")).startswith(("SPXW_CAL_", "SPXW_SYNTH_")):
+    if legs_raw:
+        legs = json.loads(legs_raw)
+        if db_label == "SPX Multi-Leg" and str(legs[0].get("contractSymbol", "")).startswith(("SPXW_CAL_", "SPXW_SYNTH_")):
             if "spot" not in spx_ctx:
                 gspc = yf.Ticker("^GSPC").history(period="2d", interval="5m")
                 vix = yf.Ticker("^VIX").history(period="2d", interval="15m")
@@ -152,9 +114,10 @@ def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict,
                 net_long += px if leg["side"] == "BUY" else -px
             live_mark = round(max(-net_long if is_credit else net_long, 0.05), 2)
         else:
-            cache_key = ("^SPX", exp)
+            chain_sym = "^SPX" if db_label == "SPX Multi-Leg" else ticker
+            cache_key = (chain_sym, exp)
             if cache_key not in chain_cache:
-                chain_cache[cache_key] = yf.Ticker("^SPX").option_chain(exp)
+                chain_cache[cache_key] = yf.Ticker(chain_sym).option_chain(exp)
             ch = chain_cache[cache_key]
             net_long = 0.0
             for leg in legs:
@@ -164,6 +127,17 @@ def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict,
                 px = resolve_row_price(opt_row, float(leg.get("entry_mid", entry)))
                 net_long += px if leg["side"] == "BUY" else -px
             live_mark = round(max(-net_long if is_credit else net_long, 0.05), 2)
+    else:
+        cache_key = (ticker, exp)
+        if cache_key not in chain_cache:
+            chain_cache[cache_key] = yf.Ticker(ticker).option_chain(exp)
+        ch = chain_cache[cache_key]
+        df = ch.calls if opt_type == "CALL" else ch.puts
+        sym = str(pick_first(row, ["contract_symbol", "symbol"], ""))
+        match = df[df["contractSymbol"] == sym] if sym else pd.DataFrame()
+        strike = float(pick_first(row, ["strike"], 0.0))
+        opt_row = match.iloc[0] if not match.empty else df.loc[(df["strike"] - strike).abs().idxmin()]
+        live_mark = resolve_row_price(opt_row, entry)
 
     if is_credit:
         unreal_usd = (entry - live_mark) * contracts * CONTRACT_MULTIPLIER
@@ -172,7 +146,7 @@ def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict,
         unreal_usd = (live_mark - entry) * contracts * CONTRACT_MULTIPLIER
         unreal_pct = ((live_mark - entry) / entry) * 100.0 if entry > 0 else 0.0
 
-    return live_mark, round(unreal_usd, 2), round(unreal_pct, 1), is_credit
+    return live_mark, round(unreal_usd, 2), round(unreal_pct, 1)
 
 def build_and_send_summary():
     open_lines = []
@@ -190,22 +164,21 @@ def build_and_send_summary():
 
         conn = sqlite3.connect(db["path"])
         conn.row_factory = sqlite3.Row
-        c = conn.cursor()
+        cols = get_table_columns(conn, "trades")
+        if not cols or "status" not in cols:
+            conn.close()
+            continue
 
-        opens = c.execute(
-            f"""
-            SELECT *, {db['side_expr']} || {db['contract_col']} AS contract,
-                   {db['entry_col']} AS entry, {db['target_col']} AS target,
-                   {db['sl_col']} AS stop_loss
-            FROM trades
-            WHERE status = 'OPEN'
-            ORDER BY id DESC
-            """
-        ).fetchall()
-
+        opens = conn.execute("SELECT * FROM trades WHERE status = 'OPEN' ORDER BY id DESC").fetchall()
         for r in opens:
+            contract = format_contract_label(r)
+            entry = float(pick_first(r, ["entry_price", "credit_received", "fill_price"], 0.0))
+            target = float(pick_first(r, ["target_price", "target_buyback"], 0.0))
+            stop_loss = float(pick_first(r, ["stop_loss", "stop_loss_price"], 0.0))
+            exp = str(pick_first(r, ["expiry_date", "expiration"], "N/A"))
+
             try:
-                live_mark, unreal_usd, unreal_pct, _ = fetch_live_position_mark(db["label"], r, chain_cache, spx_ctx)
+                live_mark, unreal_usd, unreal_pct = fetch_live_position_mark(db["label"], r, chain_cache, spx_ctx)
                 total_unrealized_pnl += unreal_usd
                 pnl_icon = "🟢" if unreal_usd >= 0 else "🔴"
                 mark_str = f"Live: <b>${live_mark:.2f}</b> | Unrealized: {pnl_icon} <b>${unreal_usd:+,.2f} ({unreal_pct:+.1f}%)</b>"
@@ -213,24 +186,13 @@ def build_and_send_summary():
                 mark_str = f"Live Quote: <i>Unavailable ({esc(str(e)[:40])})</i>"
 
             open_lines.append(
-                f"• <b>[{esc(db['label'])}]</b> {esc(r['contract'])}\n"
-                f"  Entry: ${r['entry']:.2f} | {mark_str}\n"
-                f"  Target: ${r['target']:.2f} | Stop: ${r['stop_loss']:.2f} | Exp: <code>{esc(r['expiry_date'])}</code>"
+                f"• <b>[{esc(db['label'])}]</b> {esc(contract)}\n"
+                f"  Entry: ${entry:.2f} | {mark_str}\n"
+                f"  Target: ${target:.2f} | Stop: ${stop_loss:.2f} | Exp: <code>{esc(exp)}</code>"
             )
 
-        closed = c.execute(
-            f"""
-            SELECT id, exit_timestamp, {db['contract_col']} AS contract,
-                   {db['entry_col']} AS entry, {db['exit_col']} AS exit_val,
-                   pnl_usd, exit_reason
-            FROM trades
-            WHERE status = 'CLOSED'
-            ORDER BY id DESC
-            LIMIT 10
-            """
-        ).fetchall()
-
-        stats = c.execute(
+        closed = conn.execute("SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY id DESC LIMIT 10").fetchall()
+        stats = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN pnl_usd > 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(pnl_usd), 0) FROM trades WHERE status = 'CLOSED'"
         ).fetchone()
         conn.close()
@@ -240,14 +202,17 @@ def build_and_send_summary():
         total_realized_pnl += float(stats[2])
 
         for r in closed:
-            pnl = float(r["pnl_usd"] or 0.0)
-            entry = float(r["entry"] or 0.0)
+            contract = format_contract_label(r)
+            pnl = float(pick_first(r, ["pnl_usd"], 0.0))
+            entry = float(pick_first(r, ["entry_price", "credit_received", "fill_price"], 0.0))
+            reason = str(pick_first(r, ["exit_reason"], "CLOSED"))
+            exit_ts = str(pick_first(r, ["exit_timestamp"], ""))
             pnl_pct = (pnl / (entry * 100.0) * 100.0) if entry > 0 else 0.0
             icon = "✅" if pnl >= 0 else "❌"
             closed_rows.append((
-                r["exit_timestamp"] or "",
-                f"{icon} <b>[{esc(db['label'])}]</b> {esc(r['contract'])} — "
-                f"<b>${pnl:+,.2f} ({pnl_pct:+.1f}%)</b> [{esc(r['exit_reason'])}]"
+                exit_ts,
+                f"{icon} <b>[{esc(db['label'])}]</b> {esc(contract)} — "
+                f"<b>${pnl:+,.2f} ({pnl_pct:+.1f}%)</b> [{esc(reason)}]"
             ))
 
     closed_rows.sort(key=lambda x: x[0], reverse=True)
