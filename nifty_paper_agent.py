@@ -32,14 +32,18 @@ LOT_SIZE = 75                   # Nifty lot size
 NUM_LOTS = 1
 RISK_FREE_RATE = 0.065          # 6.5% RBI repo rate proxy
 
-# Profit Lock, Daily Cap & Cooldown Rules
-TARGET_PROFIT_PCT = 0.20        # +20% target on option premium
+# Profit Lock, Daily Cap & Cooldown Rules (Faster Intraday Scalp Settings)
+TARGET_PROFIT_PCT = 0.15        # +15% target on option premium
 INITIAL_SL_PCT = 0.12           # -12% initial hard stop-loss
-TRAIL_TRIGGER_PCT = 0.10        # Start trailing once up +10%
-TRAIL_STEP_PCT = 0.05           # Lock profit 5% below peak premium
+TRAIL_TRIGGER_PCT = 0.08        # Start trailing once up +8%
+TRAIL_STEP_PCT = 0.04           # Lock profit 4% below peak premium
 MAX_TRADES_PER_DAY = 2          # Hard daily trade cap
 POST_SL_COOLDOWN_MINS = 30      # Cooldown after any losing stop-loss exit
 DB_PATH = "paper_trades.db"
+
+# Burst Loop Intervals
+OPEN_TRADE_POLL_SECS = 60       # Check open position SL/Target every 60 seconds
+ENTRY_SCAN_BAR_SECS = 300       # Scan for new entries on 5-minute candle boundaries
 
 FALLBACK_MODELS = [
     "gemini-3.8-flash",
@@ -229,9 +233,9 @@ def log_close_trade(trade_id: int, exit_price: float, pnl: float, reason: str):
 # 4. SYNTHETIC OPTION PRICER (BLACK-SCHOLES)
 # ==========================================
 def get_days_to_weekly_expiry() -> float:
-    """Calculates fractional days until next Thursday 15:30 IST."""
+    """Calculates fractional days until next Tuesday 15:30 IST (Nifty weekly expiry)."""
     now = datetime.now(IST)
-    days_ahead = (3 - now.weekday()) % 7  # Thursday = 3
+    days_ahead = (1 - now.weekday()) % 7  # Tuesday = 1
     if days_ahead == 0 and (now.hour > 15 or (now.hour == 15 and now.minute >= 30)):
         days_ahead = 7
     expiry = (now + timedelta(days=days_ahead)).replace(hour=15, minute=30, second=0, microsecond=0)
@@ -239,7 +243,7 @@ def get_days_to_weekly_expiry() -> float:
     return seconds_left / (365.0 * 24 * 3600)
 
 def black_scholes_option_price(spot: float, strike: float, vix: float, option_type: str) -> float:
-    """Computes realistic option premium from Nifty Spot and India VIX."""
+    """Computes realistic CE/PE option premium from Nifty Spot and India VIX."""
     T = get_days_to_weekly_expiry()
     sigma = max(vix / 100.0, 0.08)
     r = RISK_FREE_RATE
@@ -258,7 +262,6 @@ def black_scholes_option_price(spot: float, strike: float, vix: float, option_ty
 # 5. MULTI-INDICATOR & PATTERN DETECTION ENGINE
 # ==========================================
 def compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> tuple[pd.Series, pd.Series]:
-    """Computes Supertrend level and direction (+1 bullish, -1 bearish)."""
     high = df["High"]
     low = df["Low"]
     close = df["Close"]
@@ -301,7 +304,6 @@ def compute_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3
     return supertrend, direction
 
 def compute_adx(df: pd.DataFrame, period: int = 14) -> tuple[pd.Series, pd.Series, pd.Series]:
-    """Computes ADX, +DI, and -DI."""
     high = df["High"]
     low = df["Low"]
     close = df["Close"]
@@ -328,7 +330,6 @@ def compute_adx(df: pd.DataFrame, period: int = 14) -> tuple[pd.Series, pd.Serie
     return adx, plus_di, minus_di
 
 def classify_candle_pattern(row: pd.Series, prev_row: pd.Series) -> dict:
-    """Classifies candlestick structure, wick rejections, and engulfing patterns."""
     o, h, l, c = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
     po, pc = float(prev_row["Open"]), float(prev_row["Close"])
 
@@ -367,7 +368,6 @@ def classify_candle_pattern(row: pd.Series, prev_row: pd.Series) -> dict:
     }
 
 def detect_rsi_divergence(df: pd.DataFrame, lookback: int = 12) -> str:
-    """Detects basic bullish or bearish RSI divergence over the recent swing."""
     sub = df.tail(lookback)
     if len(sub) < lookback:
         return "NONE"
@@ -399,7 +399,7 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     else:
         nifty.index = nifty.index.tz_convert(IST)
 
-    # Previous Day High (PDH) & Previous Day Low (PDL)
+    # Previous Day High (PDH), Low (PDL), and Close (PDC)
     nifty["trade_date"] = nifty.index.date
     unique_dates = sorted(nifty["trade_date"].unique())
     latest_date = unique_dates[-1]
@@ -409,14 +409,18 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
         prev_day_df = nifty[nifty["trade_date"] == prev_date]
         pdh = round(float(prev_day_df["High"].max()), 2)
         pdl = round(float(prev_day_df["Low"].min()), 2)
+        pdc = round(float(prev_day_df["Close"].iloc[-1]), 2)
     else:
         pdh = round(float(nifty["High"].max()), 2)
         pdl = round(float(nifty["Low"].min()), 2)
+        pdc = round(float(nifty["Close"].iloc[0]), 2)
 
     # Today's Session High/Low & 15-Minute Opening Range (09:15 - 09:30 IST)
     today_df = nifty[nifty["trade_date"] == latest_date]
     day_high = round(float(today_df["High"].max()), 2) if not today_df.empty else pdh
     day_low = round(float(today_df["Low"].min()), 2) if not today_df.empty else pdl
+    today_open = round(float(today_df["Open"].iloc[0]), 2) if not today_df.empty else pdc
+    opening_gap_pts = round(today_open - pdc, 2)
 
     orb_window = today_df[
         (today_df.index.time >= dt_time(9, 15)) & (today_df.index.time < dt_time(9, 30))
@@ -501,13 +505,11 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     atr_avg = round(float(latest["ATR_SMA_20"]), 2) if pd.notna(latest["ATR_SMA_20"]) else atr_val
     current_vix = float(vix_df["Close"].iloc[-1]) if not vix_df.empty else 13.5
 
-    # Intraday Fibonacci Retracement Levels (from Day Low to Day High)
     swing_range = max(day_high - day_low, 1.0)
     fib_382 = round(day_high - 0.382 * swing_range, 2)
     fib_500 = round(day_high - 0.500 * swing_range, 2)
     fib_618 = round(day_high - 0.618 * swing_range, 2)
 
-    # Supertrend Flip Detection
     st_now = int(latest["ST_DIR"])
     st_prev = int(prev["ST_DIR"])
     if st_now == 1 and st_prev == -1:
@@ -517,7 +519,6 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     else:
         st_flip = "NO_RECENT_FLIP"
 
-    # Bollinger Band Squeeze & Breakout Detection
     bb_width_now = round(float(latest["BB_WIDTH_PCT"]), 3)
     bb_width_prev = round(float(prev["BB_WIDTH_PCT"]), 3)
     bb_width_avg = round(float(nifty["BB_WIDTH_PCT"].tail(20).mean()), 3)
@@ -528,7 +529,6 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     else:
         bb_state = "NORMAL_EXPANSION"
 
-    # MACD Histogram Momentum
     macd_hist_now = round(float(latest["MACD_HIST"]), 2)
     macd_hist_prev = round(float(prev["MACD_HIST"]), 2)
     macd_momentum = (
@@ -556,6 +556,9 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     snapshot = {
         "current_ist_time": datetime.now(IST).strftime("%H:%M IST"),
         "spot_price": spot,
+        "today_open": today_open,
+        "prev_day_close": pdc,
+        "opening_gap_pts": opening_gap_pts,
         "india_vix": round(current_vix, 2),
         "latest_candle_structure": candle_info,
         "ema_9_5m": round(float(latest["EMA_9"]), 2),
@@ -611,13 +614,7 @@ def generate_chart_image(
     orb_high: float, orb_low: float, orb_ready: bool,
     fib_levels: dict = None, lookback: int = 60
 ) -> bytes:
-    """
-    Renders a 4-panel institutional 5m chart with direct visual annotations:
-      - Panel 0: Candlesticks + EMA 9/21 + Bollinger Bands + Supertrend + PDH/PDL/ORB/Fib lines + Labels
-      - Panel 1: RSI (14) with 70/30 thresholds
-      - Panel 2: MACD (12, 26, 9) + Color-coded Histogram
-      - Panel 3: ADX (14) +DI / -DI with 25 threshold
-    """
+    """Renders a 4-panel institutional 5m chart with direct visual annotations."""
     plot_df = df.tail(lookback).copy()
 
     rsi_70 = pd.Series(70.0, index=plot_df.index)
@@ -629,7 +626,6 @@ def generate_chart_image(
     hist_colors = ["#0f9d58" if val >= 0 else "#db4437" for val in plot_df["MACD_HIST"]]
 
     apds = [
-        # Panel 0: EMAs, Bollinger Bands, Supertrend
         mpf.make_addplot(plot_df["EMA_9"], panel=0, color="#1a73e8", width=1.2),
         mpf.make_addplot(plot_df["EMA_21"], panel=0, color="#f9ab00", width=1.2),
         mpf.make_addplot(plot_df["BB_UPPER"], panel=0, color="#78909c", linestyle=":", width=0.9),
@@ -637,17 +633,14 @@ def generate_chart_image(
         mpf.make_addplot(st_bull, panel=0, color="#00c853", width=1.5),
         mpf.make_addplot(st_bear, panel=0, color="#ff1744", width=1.5),
 
-        # Panel 1: RSI (14)
         mpf.make_addplot(plot_df["RSI_14"], panel=1, color="#8e24aa", width=1.2, ylabel="RSI (14)", ylim=(10, 90)),
         mpf.make_addplot(rsi_70, panel=1, color="#d93025", linestyle="--", width=0.7),
         mpf.make_addplot(rsi_30, panel=1, color="#1e8e3e", linestyle="--", width=0.7),
 
-        # Panel 2: MACD (12, 26, 9)
         mpf.make_addplot(plot_df["MACD_HIST"], type="bar", panel=2, color=hist_colors, alpha=0.5, ylabel="MACD"),
         mpf.make_addplot(plot_df["MACD"], panel=2, color="#1a73e8", width=1.1),
         mpf.make_addplot(plot_df["MACD_SIGNAL"], panel=2, color="#ff6d00", width=1.1),
 
-        # Panel 3: ADX (14)
         mpf.make_addplot(plot_df["ADX_14"], panel=3, color="#212121", width=1.3, ylabel="ADX (14)"),
         mpf.make_addplot(plot_df["PLUS_DI"], panel=3, color="#0f9d58", width=0.9),
         mpf.make_addplot(plot_df["MINUS_DI"], panel=3, color="#db4437", width=0.9),
@@ -685,7 +678,7 @@ def generate_chart_image(
     plot_kwargs = dict(
         type="candle",
         style="yahoo",
-        title=f"NIFTY 50 (5m Multi-Strategy) | PDH: {pdh} | PDL: {pdl}{title_orb}",
+        title=f"NIFTY 50 (5m CE/PE Scalp) | PDH: {pdh} | PDL: {pdl}{title_orb}",
         ylabel="Spot Price",
         addplot=apds,
         panel_ratios=(4, 1.2, 1.2, 1.2),
@@ -707,7 +700,6 @@ def generate_chart_image(
     fig, axes = mpf.plot(plot_df, **plot_kwargs)
     ax_price = axes[0]
 
-    # Annotate key horizontal levels directly on the left edge of the price panel
     for price_val, color, label_text in level_annotations:
         ax_price.text(
             0.5,
@@ -728,65 +720,69 @@ def generate_chart_image(
     return buf.read()
 
 # ==========================================
-# 6. 6-STRATEGY ADAPTIVE AI AGENT (MULTI-PANEL VISION)
+# 6. CE / PE ONLY DIRECTIONAL AI AGENT
 # ==========================================
 class TradeSignal(BaseModel):
-    action: str = Field(description="BUY_CE, BUY_PE, or HOLD")
+    action: str = Field(description="Strictly BUY_CE, BUY_PE, or HOLD")
     strategy: str = Field(
         description=(
-            "ORB_BREAKOUT, MTF_TREND_PULLBACK, PDH_PDL_REVERSAL, "
-            "BB_SQUEEZE_BREAKOUT, FIB_GOLDEN_ZONE_BOUNCE, SUPERTREND_MACD_FLIP, or NONE"
+            "ORB_BREAKOUT, GAP_AND_GO_CONTINUATION, MTF_TREND_PULLBACK, "
+            "PDH_PDL_REVERSAL, BB_SQUEEZE_BREAKOUT, FIB_GOLDEN_ZONE_BOUNCE, "
+            "SUPERTREND_MACD_FLIP, or NONE"
         )
     )
     strike_preference: str = Field(
-        description="ATM (for breakouts/flips) or ITM (for pullbacks/reversals)"
+        description="ATM (for momentum breakouts/flips) or ITM (for pullbacks/reversals)"
     )
     confidence: int = Field(description="Confidence score 0-100")
     market_regime: str = Field(description="TRENDING_UP, TRENDING_DOWN, RANGING, or VOLATILE")
     chart_pattern_read: str = Field(
         description="Visual reading of candlestick structure, Bollinger Bands, Supertrend, Fibonacci, MACD, and ADX"
     )
-    reasoning: str = Field(description="Concise technical justification citing the chosen strategy and multi-panel confluence")
+    reasoning: str = Field(description="Concise technical justification for BUY_CE, BUY_PE, or HOLD")
 
 def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal:
     prompt = f"""
-    You are an institutional intraday Nifty 50 options trader performing multi-panel chart analysis.
+    You are an active intraday Nifty 50 options buyer trading ONLY single-leg Call (BUY_CE) or Put (BUY_PE) options.
     Inspect BOTH the attached 4-panel 5-minute chart image:
 - Panel 0 (Price): Candlesticks, 5m EMA 9 (blue), 5m EMA 21 (orange), Bollinger Bands 20,2 (grey dotted), Supertrend 10,3 (green/red step line), plus labeled PDH, PDL, 15m ORB High/Low, and Fibonacci 50%/61.8% lines.
 - Panel 1 (RSI 14): Purple line with 70/30 thresholds.
 - Panel 2 (MACD 12,26,9): Blue MACD line, orange Signal line, green/red momentum histogram.
 - Panel 3 (ADX 14): Black ADX trend-strength line (25 threshold dashed), green +DI, red -DI.
-    AND the live technical metrics below. Evaluate against SIX strategies and emit BUY_CE, BUY_PE, or HOLD (strategy="NONE" if holding):
+    AND the live metrics below. Look proactively for high-probability intraday momentum and reversal setups across SEVEN strategies and emit ONLY BUY_CE, BUY_PE, or HOLD (strategy="NONE" if holding):
 
-    STRATEGY 1: ORB_BREAKOUT (Early Momentum Breakout, valid 09:30 AM - 11:30 AM IST | strike_preference="ATM")
-- Requires orb_ready == true.
-- BUY_CE: Strong bullish candle (Marubozu/Engulfing) closes above orb_high, Spot > ema_9_5m > ema_21_5m, supertrend_signal == "BULLISH", RSI 55–72, MACD histogram bullish/expanding, ADX >= 20 (+DI > -DI), and points_to_pdh > 20 (or already above PDH).
-- BUY_PE: Strong bearish candle closes below orb_low, Spot < ema_9_5m < ema_21_5m, supertrend_signal == "BEARISH", RSI 28–45, MACD histogram bearish/expanding, ADX >= 20 (-DI > +DI), and points_above_pdl > 20 (or already below PDL).
+    1. ORB_BREAKOUT (09:30–12:30 IST | strike_preference="ATM"):
+       - BUY_CE: orb_ready == true, 5m candle closes above orb_high, Spot > ema_9_5m > ema_21_5m, supertrend_signal == "BULLISH", and RSI 52–75.
+       - BUY_PE: orb_ready == true, 5m candle closes below orb_low, Spot < ema_9_5m < ema_21_5m, supertrend_signal == "BEARISH", and RSI 25–48.
 
-    STRATEGY 2: MTF_TREND_PULLBACK (Trend Continuation Pullback, valid 10:00 AM - 02:45 PM IST | strike_preference="ITM")
-- BUY_CE: trend_15m == "BULLISH", supertrend_signal == "BULLISH", 5m ema_9_5m > ema_21_5m. Price pulls back to 5m EMA 9/21 and prints a bullish continuation candle with RSI 55–70, positive MACD, and ADX >= 22 (+DI > -DI).
-- BUY_PE: trend_15m == "BEARISH", supertrend_signal == "BEARISH", 5m ema_9_5m < ema_21_5m. Price rallies to 5m EMA 9/21 and prints a bearish continuation candle with RSI 30–45, negative MACD, and ADX >= 22 (-DI > +DI).
+    2. GAP_AND_GO_CONTINUATION (09:30–02:30 PM IST | strike_preference="ATM"):
+       - BUY_PE: Market gaps down below Previous Day Close / key round level, fails to reclaim ORB High or 5m EMA 21 on morning bounce, and breaks lower with Spot < ema_9_5m < ema_21_5m and supertrend_signal == "BEARISH".
+       - BUY_CE: Market gaps up above Previous Day Close / key round level, holds above ORB Low or 5m EMA 21 on morning dip, and breaks higher with Spot > ema_9_5m > ema_21_5m and supertrend_signal == "BULLISH".
 
-    STRATEGY 3: PDH_PDL_REVERSAL (Liquidity Sweep & Rejection at Major Levels | strike_preference="ITM")
-- BUY_PE: Price sweeps/wicks above PDH or upper Bollinger Band and rejects with a Shooting Star / Bearish Engulfing closing back BELOW PDH, while RSI > 65 hooks down (or bearish divergence) and MACD histogram contracts.
-- BUY_CE: Price sweeps/wicks below PDL or lower Bollinger Band and rejects with a Hammer / Bullish Engulfing closing back ABOVE PDL, while RSI < 35 hooks up (or bullish divergence) and MACD histogram ticks up.
+    3. MTF_TREND_PULLBACK (10:00–02:45 PM IST | strike_preference="ITM"):
+       - BUY_CE: trend_15m == "BULLISH" and supertrend_signal == "BULLISH". Price pulls back near 5m EMA 9/21 and prints a green continuation candle with RSI > 50.
+       - BUY_PE: trend_15m == "BEARISH" and supertrend_signal == "BEARISH". Price bounces into 5m EMA 9/21 and prints a red rejection candle with RSI < 50.
 
-    STRATEGY 4: BB_SQUEEZE_BREAKOUT (Volatility Compression Breakout | strike_preference="ATM")
-- BUY_CE: bollinger_bands.state == "SQUEEZE_RELEASE_BREAKOUT" with a strong green candle closing above upper BB, supertrend_signal == "BULLISH", atr_expanding == true, MACD histogram expanding upward, and ADX rising above 20.
-- BUY_PE: bollinger_bands.state == "SQUEEZE_RELEASE_BREAKOUT" with a strong red candle closing below lower BB, supertrend_signal == "BEARISH", atr_expanding == true, MACD histogram expanding downward, and ADX rising above 20.
+    4. PDH_PDL_REVERSAL (Liquidity Sweep & Rejection | strike_preference="ITM"):
+       - BUY_PE: Price wicks above PDH or upper Bollinger Band and closes back BELOW PDH with a red rejection candle and RSI > 62 turning down.
+       - BUY_CE: Price wicks below PDL or lower Bollinger Band and closes back ABOVE PDL with a green reversal candle and RSI < 38 turning up.
 
-    STRATEGY 5: FIB_GOLDEN_ZONE_BOUNCE (Intraday 50%–61.8% Retracement Reversal | strike_preference="ITM")
-- BUY_CE: After an intraday upswing, price pulls back into the Fibonacci 50%–61.8% zone (fib_500 to fib_618) and prints a Hammer or Bullish Engulfing reversal candle supported by bullish RSI divergence or RSI turning up from 35–48.
-- BUY_PE: After an intraday downswing, price retraces into the Fibonacci 50%–61.8% zone and prints a Shooting Star or Bearish Engulfing rejection candle supported by bearish RSI divergence or RSI turning down from 52–65.
+    5. BB_SQUEEZE_BREAKOUT (Volatility Compression Breakout | strike_preference="ATM"):
+       - BUY_CE: Close above upper Bollinger Band with supertrend_signal == "BULLISH" and MACD histogram > 0.
+       - BUY_PE: Close below lower Bollinger Band with supertrend_signal == "BEARISH" and MACD histogram < 0.
 
-    STRATEGY 6: SUPERTREND_MACD_FLIP (Intraday Trend Reversal & Momentum Crossover | strike_preference="ATM")
-- BUY_CE: supertrend_flip == "FLIPPED_BULLISH_NOW" (or flipped within last 2 candles) with Spot > ema_9_5m > ema_21_5m, MACD line crossing above Signal line with positive histogram, and +DI crossing above -DI.
-- BUY_PE: supertrend_flip == "FLIPPED_BEARISH_NOW" (or flipped within last 2 candles) with Spot < ema_9_5m < ema_21_5m, MACD line crossing below Signal line with negative histogram, and -DI crossing above +DI.
+    6. FIB_GOLDEN_ZONE_BOUNCE (Intraday 50%–61.8% Retracement | strike_preference="ITM"):
+       - BUY_CE: Pullback into Fib 50%–61.8% (fib_500 to fib_618) followed by a green reversal candle and rising RSI.
+       - BUY_PE: Bounce into Fib 50%–61.8% followed by a red rejection candle and falling RSI.
 
-    GLOBAL HOLD RULES (Strict):
-- Emit HOLD (strategy="NONE") if India VIX < 10.5, if price is trapped inside a tight Bollinger Band squeeze inside the ORB with ADX < 18, or if none of the 6 strategies has clean multi-panel confirmation.
+    7. SUPERTREND_MACD_FLIP (Trend Flip Crossover | strike_preference="ATM"):
+       - BUY_CE: supertrend_flip == "FLIPPED_BULLISH_NOW" with Spot > ema_9_5m and MACD > Signal.
+       - BUY_PE: supertrend_flip == "FLIPPED_BEARISH_NOW" with Spot < ema_9_5m and MACD < Signal.
 
-    Live Market & Multi-Panel Technical Metrics:
+    HOLD RULES:
+    - Emit HOLD (strategy="NONE") only if India VIX < 10.0, if price is stuck in narrow sideways chop inside the ORB with ADX < 16, or if trend_15m and Supertrend directly contradict the trade.
+
+    Live Market & Technical Metrics:
     {json.dumps(snapshot, indent=2)}
     """
 
@@ -834,10 +830,10 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
     )
 
 # ==========================================
-# 7. MANAGE EXISTING OPEN POSITION (SELL CHECK)
+# 7. MANAGE EXISTING OPEN CE / PE POSITION
 # ==========================================
 def evaluate_open_trade(trade: dict, snapshot: dict):
-    """Evaluates an open paper trade and triggers SELL + Telegram alert on exit."""
+    """Evaluates an open CE or PE paper trade and triggers SELL + Telegram alert on exit."""
     current_premium = black_scholes_option_price(
         spot=snapshot["spot_price"],
         strike=trade["strike"],
@@ -862,7 +858,7 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
     exit_reason = None
 
     if current_premium >= target_price:
-        exit_reason = "TARGET PROFIT HIT 🎯"
+        exit_reason = "TARGET PROFIT HIT (+15%) 🎯"
     elif current_premium <= stop_loss:
         exit_reason = "TRAILING PROFIT LOCK 🔒" if stop_loss > entry_price else "STOP LOSS HIT 🛑"
     elif now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 20):
@@ -899,7 +895,7 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
             send_telegram(hold_pos_msg)
 
 # ==========================================
-# 8. SINGLE CYCLE & 15-MINUTE BURST LOOP
+# 8. SINGLE CYCLE & 60s/5m BURST LOOP
 # ==========================================
 def select_option_strike(spot: float, opt_type: str, strike_preference: str) -> float:
     """Selects ATM or 1-strike ITM Nifty strike (50-point intervals)."""
@@ -909,23 +905,18 @@ def select_option_strike(spot: float, opt_type: str, strike_preference: str) -> 
     return float(atm)
 
 def run_single_cycle(test_mode: bool = False) -> bool:
-    """
-    Runs one check cycle.
-    Returns True if market is active and loop should continue; False if market is closed/idle.
-    """
+    """Runs one CE/PE check cycle."""
     init_db()
     now_ist = datetime.now(IST)
-    print(f"\n[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] Running Nifty Check (test_mode={test_mode})...", flush=True)
+    print(f"\n[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] Running Nifty CE/PE Check (test_mode={test_mode})...", flush=True)
 
     snapshot, nifty_df = fetch_market_data()
     open_trade = get_open_trade()
 
-    # Step 1: If a trade is already open, monitor & check SELL conditions
     if open_trade and not test_mode:
         evaluate_open_trade(open_trade, snapshot)
         return True
 
-    # Step 2: Check market time window (09:30 AM - 03:05 PM IST) unless --test
     if not test_mode:
         if now_ist.weekday() >= 5:
             print("Weekend detected (NSE closed). Exiting burst early.", flush=True)
@@ -940,13 +931,11 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             print("Past 03:05 PM IST cutoff (no open position to square off). Exiting burst early.", flush=True)
             return False
 
-        # Step 3: Enforce Max 2 Trades/Day & 30-Min Post-SL Cooldown
         can_trade, guard_msg = check_daily_guardrails()
         if not can_trade:
             print(f"Trade blocked by risk guardrail: {guard_msg}", flush=True)
             return False
 
-    # Step 4: Render Annotated 4-Panel 5m Chart & analyze 6 strategies with Gemini Vision
     balance = get_virtual_balance()
     chart_bytes = generate_chart_image(
         nifty_df,
@@ -961,22 +950,19 @@ def run_single_cycle(test_mode: bool = False) -> bool:
     signal = analyze_chart_with_ai(snapshot, chart_png_bytes=chart_bytes)
 
     print(
-        f"Spot: {snapshot['spot_price']} | ST: {snapshot['supertrend_signal']} | "
+        f"Spot: {snapshot['spot_price']} | Gap: {snapshot['opening_gap_pts']} | ST: {snapshot['supertrend_signal']} | "
         f"ADX: {snapshot['adx_trend_strength']['adx_14']} | MACD: {snapshot['macd']['momentum_state']} | "
-        f"Pattern: {snapshot['latest_candle_structure']['pattern']} | "
         f"Strategy: {signal.strategy} -> {signal.action} ({signal.confidence}%)",
         flush=True,
     )
 
     if test_mode:
         test_msg = (
-            f"🧪 <b>[GITHUB TEST SCAN - 6-STRATEGY CHART]</b>\n"
+            f"🧪 <b>[GITHUB TEST SCAN - CE/PE SCALP]</b>\n"
             f"<b>Signal:</b> {signal.action} ({signal.confidence}%) | <b>Strategy:</b> {signal.strategy} ({signal.strike_preference})\n"
-            f"<b>Nifty Spot:</b> {snapshot['spot_price']} | <b>VIX:</b> {snapshot['india_vix']}\n"
+            f"<b>Nifty Spot:</b> {snapshot['spot_price']} | <b>Gap:</b> {snapshot['opening_gap_pts']:+.1f} pts | <b>VIX:</b> {snapshot['india_vix']}\n"
             f"<b>15m Trend:</b> {snapshot['trend_15m']} | <b>Supertrend:</b> {snapshot['supertrend_signal']} ({snapshot['supertrend_level']})\n"
             f"<b>RSI:</b> {snapshot['rsi_14_5m']} ({snapshot['rsi_divergence']}) | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']}\n"
-            f"<b>MACD:</b> {snapshot['macd']['momentum_state']} | <b>BB:</b> {snapshot['bollinger_bands']['state']}\n"
-            f"<b>Candle:</b> {snapshot['latest_candle_structure']['pattern']}\n"
             f"<b>Chart Read:</b> {signal.chart_pattern_read}\n"
             f"<b>AI Setup:</b> {signal.reasoning}"
         )
@@ -984,7 +970,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         send_telegram(test_msg, photo_bytes=chart_bytes)
         return False
 
-    if signal.action in ("BUY_CE", "BUY_PE") and signal.strategy != "NONE" and signal.confidence >= 75:
+    if signal.action in ("BUY_CE", "BUY_PE") and signal.strategy != "NONE" and signal.confidence >= 68:
         opt_type = "CE" if signal.action == "BUY_CE" else "PE"
         selected_strike = select_option_strike(snapshot["spot_price"], opt_type, signal.strike_preference)
         symbol = f"NIFTY_{int(selected_strike)}_{opt_type}"
@@ -1018,13 +1004,14 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         )
 
         buy_msg = (
-            f"🟢 <b>[PAPER ORDER - BUY PLACED]</b>\n"
+            f"🟢 <b>[PAPER ORDER - {signal.action} PLACED]</b>\n"
             f"<b>Strategy:</b> {signal.strategy} ({signal.strike_preference})\n"
             f"<b>Contract:</b> {symbol}\n"
             f"<b>Buy Price:</b> ₹{entry_price:.2f} | <b>Qty:</b> {qty}\n"
             f"<b>Order Value:</b> ₹{total_cost:,.2f}\n"
             f"<b>Target (+{int(TARGET_PROFIT_PCT*100)}%):</b> ₹{target_price:.2f}\n"
             f"<b>Initial SL (-{int(INITIAL_SL_PCT*100)}%):</b> ₹{stop_loss:.2f}\n"
+            f"<b>Trail Trigger (+{int(TRAIL_TRIGGER_PCT*100)}%):</b> Locks -{int(TRAIL_STEP_PCT*100)}% from peak\n"
             f"<b>Spot:</b> {snapshot['spot_price']} | <b>15m:</b> {snapshot['trend_15m']} | <b>ST:</b> {snapshot['supertrend_signal']}\n"
             f"<b>RSI:</b> {snapshot['rsi_14_5m']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']} | <b>Confidence:</b> {signal.confidence}%\n"
             f"<b>Chart Read:</b> {signal.chart_pattern_read}\n"
@@ -1047,45 +1034,58 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 
 def run_burst_loop(burst_minutes: int = 15):
     """
-    Runs up to `burst_minutes // 5` aligned 5-minute checks (default 3 checks in 15 mins)
-    before exiting so GitHub Actions can commit paper_trades.db cleanly.
+    Runs inside a `burst_minutes` window before exiting to commit paper_trades.db:
+      - When an OPEN trade exists: polls every 60 seconds so +15% target & +8% trailing SL trigger fast.
+      - When flat (no open trade): sleeps until the next 5-minute candle boundary (+3s buffer).
     """
-    total_checks = max(1, burst_minutes // 5)
     deadline = time.monotonic() + (burst_minutes * 60) - 20
-    print(f"Starting {burst_minutes}-minute burst loop ({total_checks} scheduled 5m checks)...", flush=True)
+    check_num = 0
+    print(
+        f"Starting {burst_minutes}-minute CE/PE burst loop "
+        f"(Open-trade poll: {OPEN_TRADE_POLL_SECS}s | Entry scan: {ENTRY_SCAN_BAR_SECS}s)...",
+        flush=True,
+    )
 
-    for check_num in range(1, total_checks + 1):
-        print(f"=== Burst Check {check_num}/{total_checks} ===", flush=True)
+    while True:
+        check_num += 1
+        print(f"=== Burst Check #{check_num} ===", flush=True)
         try:
             keep_going = run_single_cycle(test_mode=False)
         except Exception as e:
-            print(f"[ERROR] Check {check_num} failed ({e}); continuing burst...", flush=True)
+            print(f"[ERROR] Check #{check_num} failed ({e}); continuing burst...", flush=True)
             keep_going = True
 
-        if not keep_going or check_num == total_checks:
+        if not keep_going:
             break
 
+        has_open_trade = get_open_trade() is not None
         now_ist = datetime.now(IST)
-        elapsed_in_bar = (now_ist.minute % 5) * 60 + now_ist.second
-        sleep_secs = max(300 - elapsed_in_bar + 3, 15)
+
+        if has_open_trade:
+            sleep_secs = OPEN_TRADE_POLL_SECS
+            mode_label = "OPEN TRADE MONITOR (60s)"
+        else:
+            elapsed_in_bar = (now_ist.minute % 5) * 60 + now_ist.second
+            sleep_secs = max(ENTRY_SCAN_BAR_SECS - elapsed_in_bar + 3, 15)
+            mode_label = "NEXT 5M CANDLE"
 
         if time.monotonic() + sleep_secs > deadline:
-            print("Approaching burst window end; exiting loop to commit database.", flush=True)
+            print(f"Approaching {burst_minutes}-minute burst end; exiting loop to commit paper_trades.db.", flush=True)
             break
 
-        print(f"Sleeping {sleep_secs}s until next 5-minute candle...", flush=True)
+        print(f"[{mode_label}] Sleeping {sleep_secs}s...", flush=True)
         time.sleep(sleep_secs)
 
     print("Burst loop complete. Ready to commit paper_trades.db.", flush=True)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Nifty 50 Paper Trading Agent (6-Strategy Multi-Panel Vision)")
+    parser = argparse.ArgumentParser(description="Nifty 50 CE/PE Only Paper Trading Agent")
     parser.add_argument("--test", action="store_true", help="Force a single test scan and send Telegram chart now")
     parser.add_argument(
         "--burst-minutes",
         type=int,
         default=15,
-        help="Duration of internal 5m polling burst in minutes (default: 15, use 5 for single check)",
+        help="Duration of internal polling burst in minutes (default: 15, use 5 for single check)",
     )
     args = parser.parse_args()
 
