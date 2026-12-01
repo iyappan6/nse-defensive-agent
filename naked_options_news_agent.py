@@ -12,7 +12,7 @@ import yfinance as yf
 import mplfinance as mpf
 import matplotlib.pyplot as plt
 from scipy.stats import norm
-from datetime import datetime, timedelta, time as dt_time
+from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 from google import genai
@@ -20,7 +20,7 @@ from google.genai import types
 from google.genai.errors import ServerError, ClientError, APIError
 
 # ==========================================
-# 1. CONFIGURATION & $5,000 NAKED GUARDRAILS
+# 1. CONFIGURATION & $5,000 CASH-SECURED PUT GUARDRAILS
 # ==========================================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -29,24 +29,24 @@ SEND_HOLD_ALERTS = os.getenv("SEND_HOLD_ALERTS", "false").lower() == "true"
 
 EST = ZoneInfo("America/New_York")
 STARTING_CAPITAL = 5000.0       # $5,000 USD virtual capital
-MAX_COLLATERAL_PCT = 0.80       # Max $4,000 collateral locked per naked contract (stocks <= $40)
+MAX_COLLATERAL_PCT = 0.80       # Max $4,000 collateral locked per put (stocks <= $40)
 CONTRACT_MULTIPLIER = 100
 NUM_CONTRACTS = 1
 RISK_FREE_RATE = 0.042
+ALLOW_NAKED_CALLS = False       # Strictly Cash-Secured Puts only (zero unlimited upside risk)
 
-# Liquid US Stocks Under $45 Ideal for Naked Puts & Naked Calls on a $5,000 Account
-NAKED_WATCHLIST = ["F", "SOFI", "AAL", "INTC", "PLTR", "T", "VZ", "BAC"]
+# Liquid US Stocks Under $42 Ideal for Cash-Secured Puts on a $5,000 Account
+CSP_WATCHLIST = ["F", "SOFI", "AAL", "INTC", "PLTR", "T", "VZ", "BAC"]
 
-# Naked Short Option Exit Rules (Profit by buying back cheaper; Loss if option price surges)
+# Cash-Secured Put Exit Rules (Profit by buying back cheaper; Loss if option price surges)
 TARGET_DECAY_PCT = 0.50         # Buy back to close once 50% of premium collected decays
 STOP_LOSS_MULT = 2.00           # Buy back to close if option premium doubles (2.0x credit)
 TRAIL_TRIGGER_DECAY = 0.30      # Start locking profit once premium decays 30%
-EARNINGS_BLACKOUT_DAYS = 10     # Never hold naked short options across earnings within 10 days
+EARNINGS_BLACKOUT_DAYS = 10     # Never hold short puts across earnings within 10 days
 
 MAX_TRADES_PER_DAY = 2
 POST_SL_COOLDOWN_MINS = 30
 MIN_CONFIDENCE_PUT = 76
-MIN_CONFIDENCE_CALL = 82        # Stricter gate for naked calls due to unlimited upside risk
 DB_PATH = "naked_options_trades.db"
 
 OPEN_TRADE_POLL_SECS = 60
@@ -61,10 +61,32 @@ FALLBACK_MODELS = [
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 # ==========================================
-# 2. TELEGRAM & HTML HELPERS
+# 2. TELEGRAM, HTML & YFINANCE SCALAR HELPERS
 # ==========================================
 def esc(text) -> str:
     return html.escape(str(text), quote=False) if text is not None else ""
+
+def flatten_yf_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Flattens MultiIndex columns returned by newer yfinance versions."""
+    if df is not None and not df.empty and isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        df.columns = df.columns.get_level_values(0)
+    return df
+
+def safe_last_float(df: pd.DataFrame, col: str = "Close", default: float = 15.0) -> float:
+    """Safely extracts the last scalar float from a yfinance DataFrame even with MultiIndex columns."""
+    if df is None or df.empty:
+        return default
+    clean_df = flatten_yf_df(df)
+    if col not in clean_df.columns:
+        return default
+    series_or_df = clean_df[col].dropna()
+    if series_or_df.empty:
+        return default
+    val = series_or_df.iloc[-1]
+    if isinstance(val, pd.Series):
+        val = val.iloc[0]
+    return float(val)
 
 def send_telegram(msg: str, photo_bytes: bytes = None):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -80,7 +102,7 @@ def send_telegram(msg: str, photo_bytes: bytes = None):
             resp = requests.post(
                 photo_url,
                 data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
-                files={"photo": ("naked_option_chart.png", photo_bytes, "image/png")},
+                files={"photo": ("csp_option_chart.png", photo_bytes, "image/png")},
                 timeout=15,
             )
             resp.raise_for_status()
@@ -190,7 +212,7 @@ def check_daily_guardrails(ticker: str) -> tuple[bool, str]:
     c.execute("SELECT COUNT(*) AS cnt FROM trades WHERE status = 'OPEN' AND ticker = ?", (ticker,))
     if c.fetchone()["cnt"] > 0:
         conn.close()
-        return False, f"Already holding an open naked position on {ticker}."
+        return False, f"Already holding an open Cash-Secured Put on {ticker}."
 
     c.execute("""
         SELECT exit_timestamp, exit_reason, pnl_usd
@@ -223,7 +245,11 @@ def fetch_stock_news_and_earnings(tk: yf.Ticker) -> tuple[list[str], int | None]
         for item in (tk.news or [])[:5]:
             content = item.get("content") if isinstance(item.get("content"), dict) else item
             title = (content.get("title") or "").strip()
-            pub = (content.get("provider") or {}).get("displayName") if isinstance(content.get("provider"), dict) else (content.get("publisher") or "News")
+            pub = (
+                (content.get("provider") or {}).get("displayName")
+                if isinstance(content.get("provider"), dict)
+                else (content.get("publisher") or "News")
+            )
             if title:
                 headlines.append(f"[{pub}] {title}")
     except Exception:
@@ -309,7 +335,6 @@ def detect_chart_patterns(df: pd.DataFrame) -> list[str]:
     po, pc = float(prev["Open"]), float(prev["Close"])
     rng = max(h - l, 0.01)
     body = abs(c - o)
-    upper_wick = h - max(o, c)
     lower_wick = min(o, c) - l
     is_green = c >= o
 
@@ -317,27 +342,19 @@ def detect_chart_patterns(df: pd.DataFrame) -> list[str]:
         patterns.append("DOJI_INDECISION")
     elif lower_wick / rng >= 0.55 and body / rng <= 0.30:
         patterns.append("BULLISH_HAMMER")
-    elif upper_wick / rng >= 0.55 and body / rng <= 0.30:
-        patterns.append("BEARISH_SHOOTING_STAR")
     elif is_green and pc < po and c > po and o <= pc:
         patterns.append("BULLISH_ENGULFING")
-    elif not is_green and pc > po and c < po and o >= pc:
-        patterns.append("BEARISH_ENGULFING")
 
     sub = df.tail(24)
     first_half, second_half = sub.iloc[:12], sub.iloc[12:]
     tol = c * 0.002
-    if abs(first_half["High"].max() - second_half["High"].max()) <= tol and c < sub["Low"].quantile(0.35):
-        patterns.append("DOUBLE_TOP_RESISTANCE")
     if abs(first_half["Low"].min() - second_half["Low"].min()) <= tol and c > sub["High"].quantile(0.65):
         patterns.append("DOUBLE_BOTTOM_SUPPORT")
 
     if second_half["Low"].min() < first_half["Low"].min() and second_half["RSI_14"].min() > (first_half["RSI_14"].min() + 2.5):
         patterns.append("BULLISH_RSI_DIVERGENCE")
-    if second_half["High"].max() > first_half["High"].max() and second_half["RSI_14"].max() < (first_half["RSI_14"].max() - 2.5):
-        patterns.append("BEARISH_RSI_DIVERGENCE")
 
-    return patterns if patterns else ["RANGE_OR_TREND_BAR"]
+    return patterns if patterns else ["CONSOLIDATION_OR_TREND_BAR"]
 
 def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFrame]:
     tk = yf.Ticker(ticker)
@@ -345,8 +362,7 @@ def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFram
     if df.empty:
         raise ValueError(f"No 5m data for {ticker}")
 
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
+    df = flatten_yf_df(df)
 
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC").tz_convert(EST)
@@ -369,12 +385,10 @@ def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFram
     day_high = round(float(today_df["High"].max()), 2) if not today_df.empty else pdh
     day_low = round(float(today_df["Low"].min()), 2) if not today_df.empty else pdl
 
-    # VWAP
     tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
     vol = df["Volume"].replace(0, 1.0)
     df["VWAP"] = (tp * vol).groupby(df["trade_date"]).cumsum() / vol.groupby(df["trade_date"]).cumsum()
 
-    # EMAs, BB, Supertrend, RSI, Stochastic, MACD, ADX, ATR
     df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
     df["EMA_21"] = df["Close"].ewm(span=21, adjust=False).mean()
     df["EMA_50"] = df["Close"].ewm(span=50, adjust=False).mean()
@@ -390,11 +404,6 @@ def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFram
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     df["RSI_14"] = 100 - (100 / (1 + (gain / loss)))
-
-    low_14 = df["Low"].rolling(window=14).min()
-    high_14 = df["High"].rolling(window=14).max()
-    df["STOCH_K"] = 100 * ((df["Close"] - low_14) / (high_14 - low_14).replace(0, np.nan))
-    df["STOCH_D"] = df["STOCH_K"].rolling(window=3).mean()
 
     ema_12 = df["Close"].ewm(span=12, adjust=False).mean()
     ema_26 = df["Close"].ewm(span=26, adjust=False).mean()
@@ -425,7 +434,6 @@ def fetch_stock_snapshot(ticker: str, vix_val: float) -> tuple[dict, pd.DataFram
         "bb_upper": round(float(latest["BB_UPPER"]), 2),
         "bb_lower": round(float(latest["BB_LOWER"]), 2),
         "rsi_14": round(float(latest["RSI_14"]), 2),
-        "stoch_k": round(float(latest["STOCH_K"]), 1) if pd.notna(latest["STOCH_K"]) else None,
         "macd_hist": round(float(latest["MACD_HIST"]), 3),
         "adx_14": round(float(latest["ADX_14"]), 2),
         "pdh": pdh,
@@ -461,7 +469,7 @@ def generate_chart_image(df: pd.DataFrame, snapshot: dict, lookback: int = 60) -
 
     fig, _ = mpf.plot(
         plot_df, type="candle", style="yahoo",
-        title=f"{snapshot['ticker']} (5m Naked Put/Call Scanner) | Spot: ${snapshot['spot_price']} | RSI: {snapshot['rsi_14']}",
+        title=f"{snapshot['ticker']} (5m Cash-Secured Put Scanner | $5k Cap) | Spot: ${snapshot['spot_price']} | RSI: {snapshot['rsi_14']}",
         ylabel="Price ($)", addplot=apds, panel_ratios=(4, 1.2, 1.2, 1.2),
         figratio=(12, 8), figscale=1.05, datetime_format="%H:%M", xrotation=20, returnfig=True,
     )
@@ -472,9 +480,9 @@ def generate_chart_image(df: pd.DataFrame, snapshot: dict, lookback: int = 60) -
     return buf.read()
 
 # ==========================================
-# 6. LIVE NAKED PUT / CALL CONTRACT SELECTOR
+# 6. LIVE CASH-SECURED PUT CONTRACT SELECTOR
 # ==========================================
-def compute_greeks(spot: float, strike: float, dte: int, iv_pct: float, opt_type: str) -> dict:
+def compute_put_greeks(spot: float, strike: float, dte: int, iv_pct: float) -> dict:
     T = max(dte, 0.5) / 365.0
     sigma = max(iv_pct / 100.0, 0.12)
     d1 = (np.log(spot / strike) + (RISK_FREE_RATE + 0.5 * sigma ** 2) * T) / (sigma * np.sqrt(T))
@@ -482,17 +490,11 @@ def compute_greeks(spot: float, strike: float, dte: int, iv_pct: float, opt_type
     pdf_d1 = norm.pdf(d1)
     gamma = pdf_d1 / (spot * sigma * np.sqrt(T))
     vega = (spot * pdf_d1 * np.sqrt(T)) / 100.0
+    delta = norm.cdf(d1) - 1.0
+    theta = (-(spot * pdf_d1 * sigma) / (2 * np.sqrt(T)) + RISK_FREE_RATE * strike * np.exp(-RISK_FREE_RATE * T) * norm.cdf(-d2)) / 365.0
+    pop = norm.cdf(d2) * 100.0
 
-    if opt_type == "CALL":
-        delta = norm.cdf(d1)
-        theta = (-(spot * pdf_d1 * sigma) / (2 * np.sqrt(T)) - RISK_FREE_RATE * strike * np.exp(-RISK_FREE_RATE * T) * norm.cdf(d2)) / 365.0
-        pop = norm.cdf(-d2) * 100.0  # Probability short call expires OTM
-    else:
-        delta = norm.cdf(d1) - 1.0
-        theta = (-(spot * pdf_d1 * sigma) / (2 * np.sqrt(T)) + RISK_FREE_RATE * strike * np.exp(-RISK_FREE_RATE * T) * norm.cdf(-d2)) / 365.0
-        pop = norm.cdf(d2) * 100.0   # Probability short put expires OTM
-
-    # Short position Greeks are inverted (-1x)
+    # Short put Greeks are inverted (-1x)
     return {
         "delta": round(float(-delta), 3),
         "gamma": round(float(-gamma), 4),
@@ -501,8 +503,8 @@ def compute_greeks(spot: float, strike: float, dte: int, iv_pct: float, opt_type
         "win_prob_pct": round(float(pop), 1),
     }
 
-def select_naked_option_contract(ticker: str, spot: float, action: str) -> dict:
-    """Selects a 7-16 DTE ~20-25 delta OTM Put (SHORT_PUT) or OTM Call (SHORT_CALL)."""
+def select_cash_secured_put_contract(ticker: str, spot: float) -> dict:
+    """Selects a 6-18 DTE ~7% OTM Cash-Secured Put contract."""
     tk = yf.Ticker(ticker)
     expirations = list(tk.options or ())
     if not expirations:
@@ -517,14 +519,8 @@ def select_naked_option_contract(ticker: str, spot: float, action: str) -> dict:
             break
 
     chain = tk.option_chain(chosen_exp)
-    if action == "SHORT_PUT":
-        df = chain.puts.copy()
-        opt_type = "PUT"
-        target_strike = spot * 0.93  # ~7% OTM support cushion
-    else:
-        df = chain.calls.copy()
-        opt_type = "CALL"
-        target_strike = spot * 1.07  # ~7% OTM resistance cushion
+    df = chain.puts.copy()
+    target_strike = spot * 0.93  # ~7% OTM support cushion
 
     idx = (df["strike"] - target_strike).abs().idxmin()
     row = df.loc[idx]
@@ -535,13 +531,13 @@ def select_naked_option_contract(ticker: str, spot: float, action: str) -> dict:
     mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else round(max(last, 0.10), 2)
     iv_pct = round(float(row["impliedVolatility"]) * 100, 1) if pd.notna(row["impliedVolatility"]) else 35.0
 
-    greeks = compute_greeks(spot, strike, chosen_dte, iv_pct, opt_type)
+    greeks = compute_put_greeks(spot, strike, chosen_dte, iv_pct)
     collateral_usd = round(strike * CONTRACT_MULTIPLIER * NUM_CONTRACTS, 2)
-    breakeven = round(strike - mid, 2) if opt_type == "PUT" else round(strike + mid, 2)
+    breakeven = round(strike - mid, 2)
 
     return {
         "contract_symbol": str(row["contractSymbol"]),
-        "opt_type": opt_type,
+        "opt_type": "PUT",
         "strike": strike,
         "expiry_date": chosen_exp,
         "dte": chosen_dte,
@@ -555,37 +551,35 @@ def select_naked_option_contract(ticker: str, spot: float, action: str) -> dict:
     }
 
 # ==========================================
-# 7. GEMINI NEWS + TECHNICAL NAKED STRATEGIST
+# 7. GEMINI NEWS + TECHNICAL CSP STRATEGIST
 # ==========================================
-class NakedOptionSignal(BaseModel):
-    action: str = Field(description="SHORT_PUT (sell naked put), SHORT_CALL (sell naked call), or HOLD")
+class CashSecuredPutSignal(BaseModel):
+    action: str = Field(description="SHORT_PUT (sell cash-secured put) or HOLD")
     news_sentiment: str = Field(description="BULLISH_TAILWIND, NEUTRAL_NOISE, or BEARISH_RISK")
-    pattern_setup: str = Field(description="SUPPORT_PUT_WRITE, OVERSOLD_RSI_BOUNCE, RESISTANCE_CALL_WRITE, OVERBOUGHT_REJECTION, or NONE")
+    pattern_setup: str = Field(description="SUPPORT_PUT_WRITE, OVERSOLD_RSI_BOUNCE, DOUBLE_BOTTOM_SUPPORT, or NONE")
     confidence: int = Field(description="Confidence score 0-100")
-    top_news_takeaway: str = Field(description="1-sentence summary of how today's news affects this stock's safety")
-    reasoning: str = Field(description="Technical + news justification for selling this naked put or call")
+    top_news_takeaway: str = Field(description="1-sentence summary of how today's news affects this stock's support safety")
+    reasoning: str = Field(description="Technical + news justification for selling this cash-secured put")
 
-def analyze_naked_setup_with_ai(snapshot: dict, chart_bytes: bytes) -> NakedOptionSignal:
+def analyze_csp_setup_with_ai(snapshot: dict, chart_bytes: bytes) -> CashSecuredPutSignal:
     if not client:
-        return NakedOptionSignal(
+        return CashSecuredPutSignal(
             action="HOLD", news_sentiment="NEUTRAL_NOISE", pattern_setup="NONE",
             confidence=0, top_news_takeaway="GEMINI_API_KEY missing.",
             reasoning="Skipped AI scan because GEMINI_API_KEY is not set."
         )
 
     prompt = f"""
-    You are an institutional options seller evaluating whether to sell a NAKED PUT (SHORT_PUT) or NAKED CALL (SHORT_CALL) on {snapshot['ticker']}.
+    You are a conservative options income strategist evaluating whether to sell a CASH-SECURED PUT (SHORT_PUT) on {snapshot['ticker']} for a $5,000 account.
     Inspect BOTH the attached 4-panel 5m chart image and the live news + technical snapshot below.
+    IMPORTANT: NEVER recommend SHORT_CALL or naked calls—only SHORT_PUT or HOLD.
 
     STRICT NEWS & TECHNICAL RULES:
     1. EARNINGS SAFETY: If days_to_earnings is not null and <= {EARNINGS_BLACKOUT_DAYS}, you MUST emit HOLD.
-    2. SHORT_PUT (Sell OTM Naked Put — Bullish/Neutral Support Play):
-       - News check: No bankruptcy, accounting fraud, dividend cut, or SEC investigation headlines. Bullish or neutral sector news is ideal.
-       - Technicals: Price pulling back near PDL, Lower Bollinger Band, VWAP, or EMA 50 with bullish reversal signs (Hammer, Bullish Engulfing, Bullish RSI Divergence, or RSI 30–48 stabilizing) and ADX not crashing sharply downward.
-    3. SHORT_CALL (Sell OTM Naked Call — Bearish/Overbought Resistance Rejection | High Risk):
-       - News check: NO buyout rumors, activist bids, FDA approvals, or major analyst upgrades (naked calls have unlimited upside risk). Bearish/sluggish news is preferred.
-       - Technicals: Price stalling at PDH or Upper Bollinger Band with Shooting Star / Bearish Engulfing / Bearish RSI Divergence, RSI >= 65 hooking down, and Spot below or rejecting resistance.
-    4. HOLD: Emit HOLD if headlines are binary/unpredictable or technicals are mid-range without clear support/resistance.
+    2. NEWS FILTER: Emit HOLD if headlines mention dividend cuts, accounting issues, SEC probes, guidance slashes, or severe company-specific selloffs. Bullish or neutral sector news is required.
+    3. TECHNICAL ENTRY (SHORT_PUT):
+       - Price pulling back near PDL, Lower Bollinger Band, VWAP, or EMA 50 with bullish stabilization (Hammer, Bullish Engulfing, Double Bottom, Bullish RSI Divergence, or RSI 30–48 turning higher).
+    4. HOLD: Emit HOLD if price is overextended at highs or falling in a sharp breakdown without support confirmation.
 
     Live News & Technical Snapshot:
     {json.dumps(snapshot, indent=2)}
@@ -600,11 +594,14 @@ def analyze_naked_setup_with_ai(snapshot: dict, chart_bytes: bytes) -> NakedOpti
                     contents=contents,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        response_schema=NakedOptionSignal,
+                        response_schema=CashSecuredPutSignal,
                         temperature=0.1,
                     ),
                 )
-                return NakedOptionSignal.model_validate_json(resp.text)
+                sig = CashSecuredPutSignal.model_validate_json(resp.text)
+                if sig.action != "SHORT_PUT":
+                    sig.action = "HOLD"
+                return sig
             except (ServerError, ClientError, APIError) as e:
                 code = getattr(e, "code", None)
                 if code == 404:
@@ -617,7 +614,7 @@ def analyze_naked_setup_with_ai(snapshot: dict, chart_bytes: bytes) -> NakedOpti
                 time.sleep(2 ** attempt)
                 continue
 
-    return NakedOptionSignal(
+    return CashSecuredPutSignal(
         action="HOLD", news_sentiment="NEUTRAL_NOISE", pattern_setup="NONE",
         confidence=0, top_news_takeaway="API retry exhausted.",
         reasoning="Defaulted to HOLD due to transient API error."
@@ -626,7 +623,7 @@ def analyze_naked_setup_with_ai(snapshot: dict, chart_bytes: bytes) -> NakedOpti
 # ==========================================
 # 8. 4-STAGE TELEGRAM INTIMATIONS & MONITOR
 # ==========================================
-def evaluate_open_naked_trades():
+def evaluate_open_csp_trades():
     open_trades = get_open_trades()
     if not open_trades:
         return
@@ -636,7 +633,7 @@ def evaluate_open_naked_trades():
         try:
             tk = yf.Ticker(tr["ticker"])
             chain = tk.option_chain(tr["expiry_date"])
-            df = chain.puts if tr["opt_type"] == "PUT" else chain.calls
+            df = chain.puts
             match = df[df["contractSymbol"] == tr["contract_symbol"]]
             row = match.iloc[0] if not match.empty else df.loc[(df["strike"] - tr["strike"]).abs().idxmin()]
             bid = float(row["bid"]) if pd.notna(row["bid"]) and row["bid"] > 0 else 0.0
@@ -678,7 +675,7 @@ def evaluate_open_naked_trades():
             elif (curr_buyback - credit) / max(stop_loss - credit, 0.01) >= 0.80:
                 preclose_reason = "Approaching 80%+ of Stop-Loss Buyback Limit (Risk Warning)"
 
-        # Stage 3: Pre-Buyback / Pre-Close Warning
+        # Stage 3: Pre-Buyback Warning
         if preclose_reason and not exit_reason and not preclose_sent:
             conn = sqlite3.connect(DB_PATH)
             conn.execute("UPDATE trades SET preclose_alerted = 1 WHERE id = ?", (tr["id"],))
@@ -687,7 +684,7 @@ def evaluate_open_naked_trades():
             send_telegram(
                 f"⚠️ <b>[STAGE 3: PRE-CLOSE BUYBACK WARNING — ID #{tr['id']}]</b>\n"
                 f"<b>Alert:</b> {esc(preclose_reason)}\n"
-                f"<b>Contract:</b> {esc(tr['contract_symbol'])} ({esc(tr['strategy_type'])})\n"
+                f"<b>Contract:</b> {esc(tr['contract_symbol'])} (Cash-Secured Put)\n"
                 f"<b>Credit Sold:</b> ${credit:.2f} | <b>Live Buyback Cost:</b> <b>${curr_buyback:.2f}</b>\n"
                 f"<b>Target Buyback:</b> ${target:.2f} | <b>Stop-Loss:</b> ${stop_loss:.2f}\n"
                 f"<b>Unrealized P&amp;L:</b> <b>${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)</b>"
@@ -707,7 +704,7 @@ def evaluate_open_naked_trades():
             bal = get_virtual_balance()
             icon = "✅" if pnl_usd >= 0 else "❌"
             send_telegram(
-                f"{icon} <b>[STAGE 4: NAKED OPTION CLOSED / BOUGHT BACK — ID #{tr['id']}]</b>\n"
+                f"{icon} <b>[STAGE 4: CASH-SECURED PUT CLOSED — ID #{tr['id']}]</b>\n"
                 f"<b>Contract:</b> {esc(tr['contract_symbol'])} ({esc(tr['strategy_type'])})\n"
                 f"<b>Exit Reason:</b> <b>{esc(exit_reason)}</b>\n"
                 f"<b>Sold At:</b> ${credit:.2f} | <b>Bought Back At:</b> <b>${curr_buyback:.2f}</b>\n"
@@ -718,9 +715,9 @@ def evaluate_open_naked_trades():
 def run_single_cycle(test_mode: bool = False) -> bool:
     init_db()
     now_est = datetime.now(EST)
-    print(f"\n[{now_est.strftime('%Y-%m-%d %H:%M:%S EST')}] Running Naked Put/Call News Scanner (test_mode={test_mode})...", flush=True)
+    print(f"\n[{now_est.strftime('%Y-%m-%d %H:%M:%S EST')}] Running Cash-Secured Put Scanner ($5k Cap | test_mode={test_mode})...", flush=True)
 
-    evaluate_open_naked_trades()
+    evaluate_open_csp_trades()
 
     if not test_mode:
         if now_est.weekday() >= 5:
@@ -729,9 +726,9 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             return False
 
     vix_df = yf.download("^VIX", period="2d", interval="15m", progress=False)
-    vix_val = float(vix_df["Close"].dropna().iloc[-1]) if not vix_df.empty else 15.0
+    vix_val = safe_last_float(vix_df, col="Close", default=15.0)
 
-    for ticker in NAKED_WATCHLIST:
+    for ticker in CSP_WATCHLIST:
         if not test_mode:
             ok, reason = check_daily_guardrails(ticker)
             if not ok:
@@ -745,7 +742,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 continue
 
             chart_bytes = generate_chart_image(df, snapshot, lookback=60)
-            signal = analyze_naked_setup_with_ai(snapshot, chart_bytes)
+            signal = analyze_csp_setup_with_ai(snapshot, chart_bytes)
 
             print(
                 f"[{ticker}] Spot: ${snapshot['spot_price']} | RSI: {snapshot['rsi_14']} | "
@@ -753,24 +750,23 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 flush=True,
             )
 
-            min_conf = MIN_CONFIDENCE_CALL if signal.action == "SHORT_CALL" else MIN_CONFIDENCE_PUT
-            if signal.action in ("SHORT_PUT", "SHORT_CALL") and signal.confidence >= min_conf:
-                contract = select_naked_option_contract(ticker, snapshot["spot_price"], signal.action)
+            if signal.action == "SHORT_PUT" and signal.confidence >= MIN_CONFIDENCE_PUT:
+                contract = select_cash_secured_put_contract(ticker, snapshot["spot_price"])
                 credit = contract["credit_mid"]
                 target_buyback = round(max(credit * (1 - TARGET_DECAY_PCT), 0.05), 2)
                 stop_loss_price = round(credit * STOP_LOSS_MULT, 2)
                 g = contract["greeks"]
 
-                # Stage 1: Pre-Entry Alert with News, Technicals, Expiry & Greeks
+                # Stage 1: Pre-Sell Alert
                 pre_msg = (
-                    f"⏳ <b>[STAGE 1: PRE-SELL NAKED {contract['opt_type']} ALERT — {esc(ticker)}]</b>\n"
-                    f"<b>Strategy:</b> {esc(signal.action)} ({esc(signal.pattern_setup)} | {signal.confidence}%)\n"
-                    f"<b>Contract:</b> <code>{esc(contract['contract_symbol'])}</code> (${contract['strike']:.2f} {contract['opt_type']})\n"
+                    f"⏳ <b>[STAGE 1: PRE-SELL CASH-SECURED PUT ALERT — {esc(ticker)}]</b>\n"
+                    f"<b>Strategy:</b> SHORT_PUT ({esc(signal.pattern_setup)} | {signal.confidence}%)\n"
+                    f"<b>Contract:</b> <code>{esc(contract['contract_symbol'])}</code> (${contract['strike']:.2f} PUT)\n"
                     f"<b>Expiration Date:</b> <code>{esc(contract['expiry_date'])}</code> (<b>{contract['dte']} DTE</b>)\n"
                     f"<b>Bid / Ask / Credit:</b> ${contract['bid']:.2f} / ${contract['ask']:.2f} / <b>${credit:.2f}</b> (${credit*100:,.2f})\n"
                     f"<b>IV &amp; Win Prob:</b> IV {contract['iv_pct']}% | Est. OTM Win Prob: <b>{g['win_prob_pct']}%</b>\n"
                     f"<b>Short Greeks:</b> Δ {g['delta']:+.3f} | Γ {g['gamma']:.4f} | Θ {g['theta']:+.3f}/d | ν {g['vega']:+.3f}\n"
-                    f"<b>Collateral Required:</b> ${contract['collateral_usd']:,.2f} | <b>Break-Even:</b> ${contract['breakeven_price']:.2f}\n"
+                    f"<b>Cash Collateral Required:</b> ${contract['collateral_usd']:,.2f} | <b>Break-Even:</b> ${contract['breakeven_price']:.2f}\n"
                     f"<b>Target Buyback (-50%):</b> ${target_buyback:.2f} | <b>Stop-Loss (2x):</b> ${stop_loss_price:.2f}\n"
                     f"📰 <b>News Catalyst ({esc(signal.news_sentiment)}):</b> {esc(signal.top_news_takeaway)}\n"
                     f"📊 <b>Technicals:</b> Spot ${snapshot['spot_price']} | VWAP ${snapshot['vwap']} | RSI {snapshot['rsi_14']} | ADX {snapshot['adx_14']} | Patterns: {esc(', '.join(snapshot['detected_patterns']))}\n"
@@ -800,7 +796,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'OPEN', ?, ?)
                 """, (
                     now_est.strftime("%Y-%m-%d %H:%M:%S EST"), ticker, contract["contract_symbol"],
-                    f"{signal.action}:{signal.pattern_setup}", contract["opt_type"], contract["strike"],
+                    f"SHORT_PUT:{signal.pattern_setup}", "PUT", contract["strike"],
                     contract["expiry_date"], contract["dte"], NUM_CONTRACTS, credit, credit,
                     stop_loss_price, target_buyback, contract["collateral_usd"], contract["breakeven_price"],
                     contract["iv_pct"], g["win_prob_pct"], g["delta"], g["gamma"], g["theta"], g["vega"],
@@ -813,11 +809,11 @@ def run_single_cycle(test_mode: bool = False) -> bool:
                 # Stage 2: Executed / Opened Confirmation
                 rem_free = round(free_capital - contract["collateral_usd"], 2)
                 send_telegram(
-                    f"🟢 <b>[STAGE 2: NAKED {contract['opt_type']} SOLD / OPENED — ID #{trade_id}]</b>\n"
+                    f"🟢 <b>[STAGE 2: CASH-SECURED PUT SOLD / OPENED — ID #{trade_id}]</b>\n"
                     f"<b>Contract:</b> <code>{esc(contract['contract_symbol'])}</code> (Exp: {esc(contract['expiry_date'])}, {contract['dte']} DTE)\n"
                     f"<b>Credit Collected:</b> <b>${credit:.2f}</b> (${credit*100:,.2f} cash credited)\n"
                     f"<b>Active Guardrails:</b> Target Buyback <b>${target_buyback:.2f}</b> | Stop-Loss <b>${stop_loss_price:.2f}</b>\n"
-                    f"<b>Collateral Locked:</b> ${contract['collateral_usd']:,.2f} | <b>Free Buying Power:</b> ${rem_free:,.2f}"
+                    f"<b>Cash Collateral Locked:</b> ${contract['collateral_usd']:,.2f} | <b>Free Buying Power:</b> ${rem_free:,.2f}"
                 )
                 break
         except Exception as e:
@@ -825,8 +821,8 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 
     if test_mode:
         send_telegram(
-            f"🧪 <b>[NAKED PUT/CALL TEST SCAN COMPLETE]</b>\n"
-            f"Scanned {', '.join(NAKED_WATCHLIST)} (VIX: {vix_val:.2f}) — no setup met the news + technical safety filter right now."
+            f"🧪 <b>[CASH-SECURED PUT TEST SCAN COMPLETE]</b>\n"
+            f"Scanned {', '.join(CSP_WATCHLIST)} (VIX: {vix_val:.2f}) — no setup met the news + support safety filter right now."
         )
         return False
 
@@ -837,7 +833,7 @@ def run_burst_loop(burst_minutes: int = 15):
     check_num = 0
     while True:
         check_num += 1
-        print(f"=== Naked Options Burst Check #{check_num} ===", flush=True)
+        print(f"=== Cash-Secured Put Burst Check #{check_num} ===", flush=True)
         try:
             keep_going = run_single_cycle(test_mode=False)
         except Exception as e:
@@ -855,7 +851,7 @@ def run_burst_loop(burst_minutes: int = 15):
         time.sleep(sleep_secs)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="US Naked Put & Call News-Driven Options Agent ($5,000 Cap)")
+    parser = argparse.ArgumentParser(description="US Cash-Secured Put News-Driven Options Agent ($5,000 Cap)")
     parser.add_argument("--test", action="store_true", help="Run a single test scan and send Telegram report")
     parser.add_argument("--burst-minutes", type=int, default=15, help="Burst duration in minutes")
     args = parser.parse_args()
