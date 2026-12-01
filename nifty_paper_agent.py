@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
-from google.genai.errors import ServerError, APIError
+from google.genai.errors import ServerError, ClientError, APIError
 
 # ==========================================
 # 1. CONFIGURATION & RISK GUARDRAILS
@@ -38,10 +38,11 @@ MAX_TRADES_PER_DAY = 2          # Hard daily trade cap
 POST_SL_COOLDOWN_MINS = 30      # Cooldown after any losing stop-loss exit
 DB_PATH = "paper_trades.db"
 
-# Models tried in order when experiencing 503/429 spikes
+# Models tried in order when experiencing 503/429 spikes or 404 unavailability
 FALLBACK_MODELS = [
     "gemini-3.8-flash",
-    "gemini-3.8-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -521,15 +522,18 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
                     ),
                 )
                 return TradeSignal.model_validate_json(response.text)
-            except (ServerError, APIError) as e:
+            except (ServerError, ClientError, APIError) as e:
                 last_error = e
                 status_code = getattr(e, "code", None)
+                if status_code == 404:
+                    print(f"[{model_name}] Model not available (404). Switching to next fallback model...")
+                    break  # Skip remaining retries for this model and move to the next model
                 if status_code in (429, 500, 502, 503, 504):
                     wait_secs = 2 ** attempt  # 2s, 4s, 8s
                     print(f"[{model_name}] Transient API {status_code} on attempt {attempt}/3. Retrying in {wait_secs}s...")
                     time.sleep(wait_secs)
                     continue
-                raise  # Re-raise non-transient errors (e.g., 400/401/403)
+                raise  # Re-raise authentication/permission errors (400/401/403)
 
     # Graceful fallback so the 5-minute GitHub Action finishes cleanly instead of failing
     print(f"All Gemini models unavailable after retries ({last_error}). Defaulting to HOLD for this cycle.")
@@ -538,7 +542,7 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes) -> TradeSignal
         strategy="NONE",
         confidence=0,
         market_regime="VOLATILE",
-        reasoning="Skipped entry due to temporary Gemini API 503 high-demand spike.",
+        reasoning="Skipped entry due to temporary Gemini API overload.",
     )
 
 # ==========================================
