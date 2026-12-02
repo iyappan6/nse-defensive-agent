@@ -741,4 +741,514 @@ def generate_chart_image(
     fib_levels: dict = None, lookback: int = 60
 ) -> bytes:
     plot_df = df.tail(lookback).copy()
-    rsi_70 = pd.Series(
+    rsi_70 = pd.Series(70.0, index=plot_df.index)
+    rsi_30 = pd.Series(30.0, index=plot_df.index)
+    adx_25 = pd.Series(25.0, index=plot_df.index)
+
+    st_bull = plot_df["SUPERTREND"].where(plot_df["ST_DIR"] == 1, np.nan)
+    st_bear = plot_df["SUPERTREND"].where(plot_df["ST_DIR"] == -1, np.nan)
+    hist_colors = ["#0f9d58" if val >= 0 else "#db4437" for val in plot_df["MACD_HIST"]]
+
+    apds = [
+        mpf.make_addplot(plot_df["EMA_9"], panel=0, color="#1a73e8", width=1.2),
+        mpf.make_addplot(plot_df["EMA_21"], panel=0, color="#f9ab00", width=1.2),
+        mpf.make_addplot(plot_df["BB_UPPER"], panel=0, color="#78909c", linestyle=":", width=0.9),
+        mpf.make_addplot(plot_df["BB_LOWER"], panel=0, color="#78909c", linestyle=":", width=0.9),
+        mpf.make_addplot(st_bull, panel=0, color="#00c853", width=1.5),
+        mpf.make_addplot(st_bear, panel=0, color="#ff1744", width=1.5),
+        mpf.make_addplot(plot_df["RSI_14"], panel=1, color="#8e24aa", width=1.2, ylabel="RSI (14)", ylim=(10, 90)),
+        mpf.make_addplot(rsi_70, panel=1, color="#d93025", linestyle="--", width=0.7),
+        mpf.make_addplot(rsi_30, panel=1, color="#1e8e3e", linestyle="--", width=0.7),
+        mpf.make_addplot(plot_df["MACD_HIST"], type="bar", panel=2, color=hist_colors, alpha=0.5, ylabel="MACD"),
+        mpf.make_addplot(plot_df["MACD"], panel=2, color="#1a73e8", width=1.1),
+        mpf.make_addplot(plot_df["MACD_SIGNAL"], panel=2, color="#ff6d00", width=1.1),
+        mpf.make_addplot(plot_df["ADX_14"], panel=3, color="#212121", width=1.3, ylabel="ADX (14)"),
+        mpf.make_addplot(plot_df["PLUS_DI"], panel=3, color="#0f9d58", width=0.9),
+        mpf.make_addplot(plot_df["MINUS_DI"], panel=3, color="#db4437", width=0.9),
+        mpf.make_addplot(adx_25, panel=3, color="#616161", linestyle="--", width=0.7),
+    ]
+
+    visible_min, visible_max = plot_df["Low"].min(), plot_df["High"].max()
+    margin = (visible_max - visible_min) * 0.6
+
+    hlines_levels, hlines_colors, hlines_styles, level_annotations = [], [], [], []
+
+    def try_add_level(price_val: float, color: str, style: str, label_text: str):
+        if (visible_min - margin) <= price_val <= (visible_max + margin):
+            hlines_levels.append(price_val)
+            hlines_colors.append(color)
+            hlines_styles.append(style)
+            level_annotations.append((price_val, color, label_text))
+
+    try_add_level(pdh, "#0f9d58", "--", f"PDH {pdh}")
+    try_add_level(pdl, "#db4437", "--", f"PDL {pdl}")
+    if orb_ready:
+        try_add_level(orb_high, "#00838f", "-.", f"ORB-H {orb_high}")
+        try_add_level(orb_low, "#6a1b9a", "-.", f"ORB-L {orb_low}")
+    if fib_levels:
+        try_add_level(fib_levels["fib_500"], "#8d6e63", ":", f"Fib 50% {fib_levels['fib_500']}")
+        try_add_level(fib_levels["fib_618"], "#5d4037", ":", f"Fib 61.8% {fib_levels['fib_618']}")
+
+    title_orb = f" | ORB: {orb_low}-{orb_high}" if orb_ready else " | ORB: Forming"
+    plot_kwargs = dict(
+        type="candle",
+        style="yahoo",
+        title=f"NIFTY 50 (5m Multi-Leg | Lot {LOT_SIZE}) | PDH: {pdh} | PDL: {pdl}{title_orb}",
+        ylabel="Spot Price",
+        addplot=apds,
+        panel_ratios=(4, 1.2, 1.2, 1.2),
+        figratio=(12, 8),
+        figscale=1.05,
+        datetime_format="%H:%M",
+        xrotation=20,
+        returnfig=True,
+    )
+    if hlines_levels:
+        plot_kwargs["hlines"] = dict(
+            hlines=hlines_levels,
+            colors=hlines_colors,
+            linestyle=hlines_styles,
+            linewidths=1.2,
+        )
+
+    fig, axes = mpf.plot(plot_df, **plot_kwargs)
+    ax_price = axes[0]
+    for price_val, color, label_text in level_annotations:
+        ax_price.text(
+            0.5,
+            price_val,
+            f" {label_text} ",
+            color="white",
+            fontsize=7.5,
+            fontweight="bold",
+            va="center",
+            ha="left",
+            bbox=dict(boxstyle="round,pad=0.18", facecolor=color, alpha=0.85, edgecolor="none"),
+        )
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read()
+
+
+# ==========================================
+# 6. ADAPTIVE DIRECTIONAL + MULTI-LEG AI AGENT
+# ==========================================
+def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes, adaptation: dict = None) -> TradeSignal:
+    adaptation = adaptation or {}
+    win_rate_context = json.dumps(adaptation.get("strat_win_rates", {}))
+
+    prompt = f"""
+    You are an active yet disciplined Nifty 50 derivatives strategist.
+    Inspect BOTH the attached 4-panel 5-minute chart image AND the live market & volatility metrics below.
+    Historical Strategy Win Rates: {win_rate_context}
+
+    Select a DEFINED-RISK strategy whenever a clean regime setup exists:
+    - REGIME A (TRENDING_UP / TRENDING_DOWN, ADX >= 15):
+      * BULL_CALL_SPREAD (strike_preference="MULTI_LEG") when 5m spot > EMA_9 >= EMA_21 or 15m trend is BULLISH / turning up with RSI < 74.
+      * BEAR_PUT_SPREAD (strike_preference="MULTI_LEG") when 5m spot < EMA_9 <= EMA_21 or 15m trend is BEARISH / turning down with RSI > 26.
+      * BUY_CE or BUY_PE (strike_preference="ATM" or "ITM") for sharp breakout/pullback/reversal momentum.
+    - REGIME B (RANGING_CHOP, ADX < 24):
+      * IRON_CONDOR (strike_preference="MULTI_LEG", setup_trigger="LOW_ADX_RANGE_DECAY") when ADX < 24, VIX >= 10.5, and RSI is roughly between 36 and 64.
+      * IRON_BUTTERFLY (strike_preference="MULTI_LEG", setup_trigger="LOW_ADX_RANGE_DECAY") when ADX < 20, VIX >= 11.0, and price is pinning near ATM / EMA 21.
+    - REGIME C (SQUEEZE_VOLATILE):
+      * LONG_STRANGLE (strike_preference="MULTI_LEG", setup_trigger="VOLATILITY_COMPRESSION_STRANGLE") when bollinger_bands.state in ("TIGHT_SQUEEZE", "SQUEEZE_RELEASE_BREAKOUT") and VIX is between 10.0 and 18.0.
+    - Emit HOLD (setup_trigger="NONE") ONLY if VIX < 9.5 or past 14:50 IST.
+
+    Live Market, Volatility & Multi-Panel Technical Metrics:
+    {json.dumps(snapshot, indent=2)}
+    """
+
+    if not client:
+        spot = snapshot["spot_price"]
+        e9, e21 = snapshot["ema_9_5m"], snapshot["ema_21_5m"]
+        adx = snapshot["adx_trend_strength"]["adx_14"]
+        if spot > e9 and e9 >= e21 and adx >= 15:
+            return TradeSignal(
+                action="BULL_CALL_SPREAD",
+                setup_trigger="MTF_TREND_PULLBACK",
+                strike_preference="MULTI_LEG",
+                confidence=70,
+                market_regime="TRENDING_UP",
+                chart_pattern_read="5m bullish EMA stack with trend strength.",
+                reasoning="Bullish EMA alignment supports a defined-risk Bull Call Spread.",
+            )
+        if spot < e9 and e9 <= e21 and adx >= 15:
+            return TradeSignal(
+                action="BEAR_PUT_SPREAD",
+                setup_trigger="MTF_TREND_PULLBACK",
+                strike_preference="MULTI_LEG",
+                confidence=70,
+                market_regime="TRENDING_DOWN",
+                chart_pattern_read="5m bearish EMA stack with trend strength.",
+                reasoning="Bearish EMA alignment supports a defined-risk Bear Put Spread.",
+            )
+        return TradeSignal(
+            action="IRON_CONDOR",
+            setup_trigger="LOW_ADX_RANGE_DECAY",
+            strike_preference="MULTI_LEG",
+            confidence=68,
+            market_regime="RANGING_CHOP",
+            chart_pattern_read="Contained range with moderate ADX.",
+            reasoning="Rangebound conditions fit a defined-risk Iron Condor.",
+        )
+
+    contents = [
+        prompt,
+        types.Part.from_bytes(data=chart_png_bytes, mime_type="image/png"),
+    ]
+
+    last_error = None
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(1, 4):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=TradeSignal,
+                        temperature=0.15,
+                    ),
+                )
+                return TradeSignal.model_validate_json(response.text)
+            except (ServerError, ClientError, APIError) as e:
+                last_error = e
+                if getattr(e, "code", None) == 404:
+                    break
+                if getattr(e, "code", None) in (429, 500, 502, 503, 504):
+                    time.sleep(2 ** attempt)
+                    continue
+                raise
+            except Exception as e:
+                last_error = e
+                time.sleep(2 ** attempt)
+                continue
+
+    print(f"All Gemini models unavailable after retries ({last_error}). Defaulting to HOLD.", flush=True)
+    return TradeSignal(
+        action="HOLD",
+        setup_trigger="NONE",
+        strike_preference="MULTI_LEG",
+        confidence=0,
+        market_regime="SQUEEZE_VOLATILE",
+        chart_pattern_read="Unavailable due to temporary API/network drop.",
+        reasoning="Skipped entry due to temporary Gemini API/network drop.",
+    )
+
+
+# ==========================================
+# 7. MANAGE EXISTING OPEN POSITION (WIN-AND-WIN TRAILING)
+# ==========================================
+def evaluate_open_trade(trade: dict, snapshot: dict):
+    legs = json.loads(trade["legs_json"]) if trade.get("legs_json") else [
+        {"side": "BUY", "strike": trade["strike"], "opt_type": trade["opt_type"]}
+    ]
+    is_credit = bool(trade.get("is_credit", 0))
+
+    current_val = price_multi_leg_structure(
+        spot=snapshot["spot_price"],
+        vix=snapshot["india_vix"],
+        legs=legs,
+        is_credit=is_credit,
+    )
+
+    entry_price = float(trade["entry_price"])
+    qty = int(trade["qty"] or LOT_SIZE)
+    now_ist = datetime.now(IST)
+    exit_reason = None
+
+    if is_credit:
+        best_low = min(float(trade["peak_price"]), current_val)
+        stop_loss = float(trade["stop_loss"])
+        target_price = float(trade["target_price"])
+
+        decay_captured_pct = (entry_price - best_low) / max(entry_price, 0.01)
+        if decay_captured_pct >= 0.25:
+            locked_gain = decay_captured_pct * TRAIL_LOCK_RATIO
+            ratcheted_sl = round(entry_price * (1.0 - locked_gain), 2)
+            if ratcheted_sl < stop_loss:
+                stop_loss = ratcheted_sl
+        if best_low != float(trade["peak_price"]) or stop_loss != float(trade["stop_loss"]):
+            update_trailing_levels(trade["id"], best_low, stop_loss)
+
+        if current_val <= target_price:
+            exit_reason = "CREDIT TARGET DECAY HIT 🎯"
+        elif current_val >= stop_loss:
+            exit_reason = "WIN-AND-WIN PROFIT LOCK 🔒" if stop_loss < entry_price else "CREDIT STOP LOSS HIT 🛑"
+        elif now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 20):
+            exit_reason = "INTRADAY EOD SQUARE-OFF ⏰"
+
+        pnl = (entry_price - current_val) * qty
+        pnl_pct = ((entry_price - current_val) / max(entry_price, 0.01)) * 100.0
+    else:
+        peak_price = max(float(trade["peak_price"]), current_val)
+        stop_loss = float(trade["stop_loss"])
+        target_price = float(trade["target_price"])
+
+        peak_gain_pct = (peak_price - entry_price) / max(entry_price, 0.01)
+        if peak_gain_pct >= TRAIL_TRIGGER_PCT:
+            ratcheted_sl = round(entry_price + ((peak_price - entry_price) * TRAIL_LOCK_RATIO), 2)
+            if ratcheted_sl > stop_loss:
+                stop_loss = ratcheted_sl
+        if peak_price != float(trade["peak_price"]) or stop_loss != float(trade["stop_loss"]):
+            update_trailing_levels(trade["id"], peak_price, stop_loss)
+
+        if current_val >= target_price:
+            exit_reason = "TARGET PROFIT HIT 🎯"
+        elif current_val <= stop_loss:
+            exit_reason = "WIN-AND-WIN PROFIT LOCK 🔒" if stop_loss > entry_price else "STOP LOSS HIT 🛑"
+        elif now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 20):
+            exit_reason = "INTRADAY EOD SQUARE-OFF ⏰"
+
+        pnl = (current_val - entry_price) * qty
+        pnl_pct = ((current_val - entry_price) / max(entry_price, 0.01)) * 100.0
+
+    if exit_reason:
+        log_close_trade(trade["id"], current_val, pnl, exit_reason)
+        new_balance = get_virtual_balance()
+
+        status_icon = "✅" if pnl >= 0 else "❌"
+        entry_label = "Credit Received" if is_credit else "Net Debit Paid"
+        exit_label = "Buyback Cost" if is_credit else "Exit Value"
+        sell_msg = (
+            f"{status_icon} <b>[MULTI-LEG ORDER - CLOSED]</b>\n"
+            f"<b>Structure:</b> {trade['symbol']} ({trade.get('strategy', 'N/A')})\n"
+            f"<b>Reason:</b> {exit_reason}\n"
+            f"<b>{entry_label}:</b> ₹{entry_price:.2f} | <b>{exit_label}:</b> ₹{current_val:.2f} ({pnl_pct:+.2f}%)\n"
+            f"<b>Qty:</b> {qty} | <b>Realized P&amp;L:</b> ₹{pnl:,.2f}\n"
+            f"<b>Nifty Spot:</b> {snapshot['spot_price']}\n"
+            f"<b>Updated Virtual Balance:</b> ₹{new_balance:,.2f}"
+        )
+        print(sell_msg, flush=True)
+        send_telegram(sell_msg)
+    else:
+        hold_pos_msg = (
+            f"📊 Holding {trade['symbol']} [{trade.get('strategy')}] | Entry: ₹{entry_price:.2f} | "
+            f"Current: ₹{current_val:.2f} | SL: ₹{stop_loss:.2f} | "
+            f"Target: ₹{target_price:.2f} | Unrealized P&amp;L: ₹{pnl:,.2f}"
+        )
+        print(hold_pos_msg, flush=True)
+        if SEND_HOLD_ALERTS:
+            send_telegram(hold_pos_msg)
+
+
+# ==========================================
+# 8. SINGLE CYCLE & 60s/5m BURST LOOP
+# ==========================================
+def format_legs_summary(legs: list[dict], spot: float, vix: float) -> str:
+    parts = []
+    for leg in legs:
+        prem = black_scholes_option_price(spot, leg["strike"], vix, leg["opt_type"])
+        parts.append(f"{leg['side']} {int(leg['strike'])}{leg['opt_type']} @ ₹{prem:.1f}")
+    return " | ".join(parts)
+
+
+def run_single_cycle(test_mode: bool = False) -> bool:
+    init_db()
+    now_ist = datetime.now(IST)
+    print(f"\n[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] DB: {DB_PATH} | Lot: {LOT_SIZE}", flush=True)
+
+    snapshot, nifty_df = fetch_market_data()
+    open_trade = get_open_trade()
+
+    if open_trade and not test_mode:
+        evaluate_open_trade(open_trade, snapshot)
+        return True
+
+    if not test_mode:
+        if now_ist.weekday() >= 5:
+            print("Weekend detected (NSE closed). Exiting burst early.", flush=True)
+            return False
+        if now_ist.time() < dt_time(9, 15) or now_ist.time() >= dt_time(15, 25):
+            print("Outside NSE active trading window (09:15–15:25 IST). Exiting burst early.", flush=True)
+            return False
+        if now_ist.time() < dt_time(9, 30):
+            print("Waiting for 09:30 AM IST opening range completion.", flush=True)
+            return True
+        if now_ist.time() >= dt_time(15, 5):
+            print("Past 03:05 PM IST cutoff (no open position to square off). Exiting burst early.", flush=True)
+            return False
+
+        can_trade, guard_msg = check_daily_guardrails()
+        if not can_trade:
+            print(f"Trade blocked by risk guardrail: {guard_msg}", flush=True)
+            return False
+
+    balance = get_virtual_balance()
+    adaptation = compute_dynamic_adaptation(snapshot)
+    chart_bytes = generate_chart_image(
+        nifty_df,
+        pdh=snapshot["pdh"],
+        pdl=snapshot["pdl"],
+        orb_high=snapshot["orb_high"],
+        orb_low=snapshot["orb_low"],
+        orb_ready=snapshot["orb_ready"],
+        fib_levels=snapshot["intraday_fibonacci"],
+        lookback=60,
+    )
+    signal = analyze_chart_with_ai(snapshot, chart_png_bytes=chart_bytes, adaptation=adaptation)
+    req_conf = get_required_confidence(signal.action, adaptation)
+
+    print(
+        f"Spot: {snapshot['spot_price']} | Regime: {signal.market_regime} | "
+        f"ADX: {snapshot['adx_trend_strength']['adx_14']} | BB: {snapshot['bollinger_bands']['state']} | "
+        f"Action: {signal.action} [{signal.setup_trigger}] ({signal.confidence}% vs req {req_conf}%)",
+        flush=True,
+    )
+
+    if test_mode:
+        legs_preview = ""
+        if signal.action != "HOLD":
+            _, legs_list, _, _ = build_strategy_legs(snapshot["spot_price"], signal.action, signal.strike_preference)
+            legs_preview = f"\n<b>Proposed Legs:</b> {format_legs_summary(legs_list, snapshot['spot_price'], snapshot['india_vix'])}"
+
+        test_msg = (
+            f"🧪 <b>[MULTI-LEG TEST SCAN]</b>\n"
+            f"<b>Strategy Pick:</b> {signal.action} ({signal.confidence}% | Req: {req_conf}%)\n"
+            f"<b>Regime:</b> {signal.market_regime} | <b>Trigger:</b> {signal.setup_trigger}\n"
+            f"<b>Nifty Spot:</b> {snapshot['spot_price']} | <b>Gap:</b> {snapshot['opening_gap_pts']:+.1f} pts | <b>VIX:</b> {snapshot['india_vix']}\n"
+            f"<b>15m Trend:</b> {snapshot['trend_15m']} | <b>ST:</b> {snapshot['supertrend_signal']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']}{legs_preview}\n"
+            f"<b>Chart Read:</b> {signal.chart_pattern_read}\n"
+            f"<b>AI Setup:</b> {signal.reasoning}"
+        )
+        print(f"Chart Read: {signal.chart_pattern_read}\nReasoning: {signal.reasoning}", flush=True)
+        send_telegram(test_msg, photo_bytes=chart_bytes)
+        return False
+
+    valid_actions = {
+        "BUY_CE", "BUY_PE", "IRON_CONDOR", "IRON_BUTTERFLY",
+        "LONG_STRANGLE", "BULL_CALL_SPREAD", "BEAR_PUT_SPREAD"
+    }
+
+    if signal.action in valid_actions and signal.confidence >= req_conf:
+        symbol, legs, is_credit, margin_per_lot = build_strategy_legs(
+            snapshot["spot_price"], signal.action, signal.strike_preference
+        )
+        qty = LOT_SIZE * NUM_LOTS
+        entry_price = price_multi_leg_structure(snapshot["spot_price"], snapshot["india_vix"], legs, is_credit)
+
+        capital_needed = (margin_per_lot * NUM_LOTS) if is_credit else (entry_price * qty)
+        if capital_needed > balance:
+            print(f"Insufficient virtual balance (₹{balance:,.2f}) for ₹{capital_needed:,.2f} capital/margin.", flush=True)
+            return False
+
+        if is_credit:
+            t_pct = adaptation["credit_target_pct"]
+            sl_pct = adaptation["credit_sl_pct"]
+            target_price = round(entry_price * (1.0 - t_pct), 2)
+            stop_loss = round(entry_price * (1.0 + sl_pct), 2)
+            entry_type_str = f"Net Credit: ₹{entry_price:.2f} | Margin Blocked: ₹{capital_needed:,.2f}"
+            targets_str = f"<b>Target Buyback (-{int(t_pct*100)}%):</b> ₹{target_price:.2f} | <b>SL (+{int(sl_pct*100)}%):</b> ₹{stop_loss:.2f}"
+        else:
+            t_pct = adaptation["debit_target_pct"]
+            sl_pct = adaptation["debit_sl_pct"]
+            target_price = round(entry_price * (1.0 + t_pct), 2)
+            stop_loss = round(entry_price * (1.0 - sl_pct), 2)
+            entry_type_str = f"Net Debit: ₹{entry_price:.2f} | Order Value: ₹{capital_needed:,.2f}"
+            targets_str = f"<b>Target (+{int(t_pct*100)}%):</b> ₹{target_price:.2f} | <b>SL (-{int(sl_pct*100)}%):</b> ₹{stop_loss:.2f}"
+
+        primary_strike = legs[0]["strike"]
+        primary_type = signal.action
+
+        log_open_trade(
+            symbol=symbol,
+            strike=primary_strike,
+            opt_type=primary_type,
+            qty=qty,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            target_price=target_price,
+            strategy=f"{signal.action}:{signal.setup_trigger}",
+            reasoning=f"{signal.chart_pattern_read} | {signal.reasoning}",
+            legs=legs,
+            is_credit=is_credit,
+        )
+
+        legs_detail = format_legs_summary(legs, snapshot["spot_price"], snapshot["india_vix"])
+        buy_msg = (
+            f"🟢 <b>[MULTI-LEG ORDER - {signal.action} PLACED]</b>\n"
+            f"<b>Structure:</b> {symbol} | <b>Trigger:</b> {signal.setup_trigger}\n"
+            f"<b>Legs:</b> {legs_detail}\n"
+            f"<b>{entry_type_str}</b> | <b>Qty:</b> {qty}\n"
+            f"{targets_str}\n"
+            f"<b>Spot:</b> {snapshot['spot_price']} | <b>VIX:</b> {snapshot['india_vix']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']}\n"
+            f"<b>Confidence:</b> {signal.confidence}% (Gate: {req_conf}%)\n"
+            f"<b>Chart Read:</b> {signal.chart_pattern_read}\n"
+            f"<b>AI Setup:</b> {signal.reasoning}"
+        )
+        print(buy_msg, flush=True)
+        send_telegram(buy_msg, photo_bytes=chart_bytes)
+        return True
+    else:
+        hold_msg = (
+            f"⏸ <b>[MULTI-LEG HOLD - {signal.market_regime}]</b>\n"
+            f"<b>Spot:</b> {snapshot['spot_price']} | <b>ST:</b> {snapshot['supertrend_signal']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']}\n"
+            f"<b>Chart Read:</b> {signal.chart_pattern_read}\n"
+            f"<b>Reason:</b> {signal.reasoning}"
+        )
+        print(f"HOLD ({signal.market_regime}): {signal.chart_pattern_read} -> {signal.reasoning}", flush=True)
+        if SEND_HOLD_ALERTS:
+            send_telegram(hold_msg)
+        return True
+
+
+def run_burst_loop(burst_minutes: int = 15):
+    deadline = time.monotonic() + (burst_minutes * 60) - 20
+    check_num = 0
+    print(
+        f"Starting {burst_minutes}-minute multi-leg burst loop "
+        f"(Open-trade poll: {OPEN_TRADE_POLL_SECS}s | Entry scan: {ENTRY_SCAN_BAR_SECS}s)...",
+        flush=True,
+    )
+
+    while True:
+        check_num += 1
+        print(f"=== Burst Check #{check_num} ===", flush=True)
+        try:
+            keep_going = run_single_cycle(test_mode=False)
+        except Exception as e:
+            print(f"[ERROR] Check #{check_num} failed ({e}); continuing burst...", flush=True)
+            keep_going = True
+
+        if not keep_going:
+            break
+
+        has_open_trade = get_open_trade() is not None
+        now_ist = datetime.now(IST)
+
+        if has_open_trade:
+            sleep_secs = OPEN_TRADE_POLL_SECS
+            mode_label = "OPEN MULTI-LEG MONITOR (60s)"
+        else:
+            elapsed_in_bar = (now_ist.minute % 5) * 60 + now_ist.second
+            sleep_secs = max(ENTRY_SCAN_BAR_SECS - elapsed_in_bar + 3, 15)
+            mode_label = "NEXT 5M CANDLE"
+
+        if time.monotonic() + sleep_secs > deadline:
+            print(f"Approaching {burst_minutes}-minute burst end; exiting loop to commit multileg_trades.db.", flush=True)
+            break
+
+        print(f"[{mode_label}] Sleeping {sleep_secs}s...", flush=True)
+        time.sleep(sleep_secs)
+
+    print("Burst loop complete. Ready to commit multileg_trades.db.", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Nifty 50 Multi-Leg & Regime Paper Trading Agent")
+    parser.add_argument("--test", action="store_true", help="Force a single test scan and send Telegram chart now")
+    parser.add_argument(
+        "--burst-minutes",
+        type=int,
+        default=15,
+        help="Duration of internal polling burst in minutes (default: 15, use 5 for single check)",
+    )
+    args = parser.parse_args()
+
+    if args.test:
+        run_single_cycle(test_mode=True)
+    else:
+        run_burst_loop(burst_minutes=args.burst_minutes)
