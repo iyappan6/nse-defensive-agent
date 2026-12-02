@@ -3,7 +3,6 @@ name: SPX 0-DTE Multi-Leg Paper Agent
 on:
   schedule:
     # Triggers every 25 minutes Mon-Fri from 14:00 to 21:35 UTC
-    # Each job loops 5 times (every 5 mins) for continuous coverage with zero pip startup delay
     - cron: '*/25 14-21 * * 1-5'
   workflow_dispatch:
     inputs:
@@ -31,6 +30,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -50,12 +51,15 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          set -u
           if [ "${{ github.event.inputs.test_mode }}" = "true" ]; then
             python spx_multileg_agent.py --test
           else
             for i in 1 2 3 4 5; do
               echo "=== Cycle $i/5 at $(date -u '+%H:%M:%S UTC') ==="
-              python spx_multileg_agent.py
+              if ! python spx_multileg_agent.py; then
+                echo "Warning: Cycle $i exited with non-zero status; continuing loop."
+              fi
               if [ "$i" -lt 5 ]; then
                 sleep 300
               fi
@@ -64,13 +68,16 @@ jobs:
 
       - name: Commit and push updated SQLite database
         run: |
+          set -e
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           if [ -f spx_trades.db ]; then
             git add spx_trades.db
-            git diff --staged --quiet || (
-              git commit -m "chore(spx): update spx_trades.db [skip ci]" &&
-              git pull --rebase origin "${{ github.ref_name }}" &&
-              git push
-            )
+            if ! git diff --staged --quiet; then
+              git commit -m "chore(spx): update spx_trades.db [skip ci]"
+              git pull --rebase origin "${{ github.ref_name }}"
+              git push origin "HEAD:${{ github.ref_name }}"
+            else
+              echo "No changes to spx_trades.db to commit."
+            fi
           fi
