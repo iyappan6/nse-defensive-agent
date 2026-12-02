@@ -37,6 +37,9 @@ CONTRACT_MULTIPLIER = 100
 NUM_CONTRACTS = 1
 RISK_FREE_RATE = 0.042
 
+# Minimum AI confidence level required to open a trade (0-100)
+MIN_AI_CONFIDENCE = 65
+
 # Focused 10-Stock High-Liquidity Watchlist (Prevents GitHub Actions Yahoo 429 rate-limits)
 WATCHLIST_STOCKS = [
     "AMD", "DELL", "NVDA", "TSLA", "PLTR", "AAPL", "META", "INTC", "SOFI", "F"
@@ -433,40 +436,42 @@ def plan_and_validate_single_leg(ticker: str, spot: float, action: str) -> dict:
     }
 
 # ==========================================
-# 6. SINGLE GEMINI CALL ON TOP CANDIDATE ONLY
+# 6. SINGLE GEMINI CALL -> CONFIDENCE LEVEL ONLY
 # ==========================================
-class AIChartCheck(BaseModel):
-    approved: bool = Field(description="True unless chart shows a binary halt/crash contradicting the trend")
-    ai_confidence: int = Field(ge=0, le=100, description="Confidence 0-100 in this single-leg setup")
+class AIConfidenceScore(BaseModel):
+    ai_confidence: int = Field(ge=0, le=100, description="Confidence score from 0 to 100 for this setup")
     thesis: str = Field(description="1-sentence single-leg trend thesis")
 
-def verify_top_candidate_with_ai(snap: dict, chart_bytes: bytes) -> AIChartCheck:
-    fallback_conf = int(min(95, max(50, round(snap["score"]))))
+def score_candidate_with_ai(snap: dict, chart_bytes: bytes) -> AIConfidenceScore:
+    fallback_conf = int(min(92, max(65, round(snap["score"]))))
     if not client:
-        return AIChartCheck(
-            approved=True,
+        return AIConfidenceScore(
             ai_confidence=fallback_conf,
             thesis=f"Technical {snap['regime']} confirmed (GEMINI_API_KEY unset).",
         )
 
     prompt = (
-        f"Verify this single-leg {snap['action']} setup on {snap['ticker']} "
-        f"(Spot ${snap['spot_price']}, {snap['day_change_pct']:+.1f}%, VWAP ${snap['vwap']}, ADX {snap['adx_14']}, RSI {snap['rsi_14']}). "
-        f"Provide ai_confidence (0-100) and approve unless the chart clearly contradicts {snap['action']}."
+        f"Score this single-leg {snap['action']} setup on {snap['ticker']} from 0 to 100 "
+        f"(Spot ${snap['spot_price']}, {snap['day_change_pct']:+.1f}%, VWAP ${snap['vwap']}, ADX {snap['adx_14']}, RSI {snap['rsi_14']}).\n"
+        "Calibration: 80-95 = strong clean trend; 65-79 = valid setup with minor pullback/noise; below 65 = broken trend or reversal.\n"
+        "Return ONLY ai_confidence (0-100) and a 1-sentence thesis."
     )
     for model_name in FALLBACK_MODELS:
         try:
             resp = client.models.generate_content(
                 model=model_name,
                 contents=[prompt, types.Part.from_bytes(data=chart_bytes, mime_type="image/png")],
-                config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=AIChartCheck, temperature=0.1),
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=AIConfidenceScore,
+                    temperature=0.1,
+                ),
             )
-            return AIChartCheck.model_validate_json(resp.text)
+            return AIConfidenceScore.model_validate_json(resp.text)
         except Exception as e:
-            print(f"[AI check {model_name}]: {e}", flush=True)
+            print(f"[AI score {model_name}]: {e}", flush=True)
 
-    return AIChartCheck(
-        approved=True,
+    return AIConfidenceScore(
         ai_confidence=fallback_conf,
         thesis=f"Technical {snap['regime']} confirmed (AI fallback).",
     )
@@ -583,15 +588,17 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         try:
             plan = plan_and_validate_single_leg(ticker, snap["spot_price"], snap["action"])
             chart_bytes = render_chart(df, snap)
-            ai_res = verify_top_candidate_with_ai(snap, chart_bytes)
-            if not ai_res.approved:
-                errors.append(f"• {ticker}: AI rejected ({ai_res.ai_confidence}% — {ai_res.thesis})")
+            ai_res = score_candidate_with_ai(snap, chart_bytes)
+
+            if ai_res.ai_confidence < MIN_AI_CONFIDENCE:
+                errors.append(f"• {ticker}: AI Confidence {ai_res.ai_confidence}% < {MIN_AI_CONFIDENCE}% ({ai_res.thesis})")
+                print(f"[{ticker}] Skipped: AI Confidence {ai_res.ai_confidence}% < {MIN_AI_CONFIDENCE}%", flush=True)
                 continue
 
             price_lbl = "Credit" if plan["side"] == "SELL" else "Debit"
             pre_msg = (
                 f"⏳ <b>[STAGE 1: SINGLE-LEG PLAN — {esc(ticker)} ({snap['day_change_pct']:+.1f}%)]</b>\n"
-                f"<b>Trend:</b> {esc(snap['regime'])} | <b>AI Conf:</b> <b>{ai_res.ai_confidence}%</b> | <b>Contract:</b> <b>{esc(plan['side'])} 1x {esc(plan['contract_symbol'])}</b> (${plan['strike']:.2f} {esc(plan['opt_type'])}, {plan['dte']} DTE)\n"
+                f"<b>Trend:</b> {esc(snap['regime'])} | <b>AI Confidence:</b> <b>{ai_res.ai_confidence}%</b> | <b>Contract:</b> <b>{esc(plan['side'])} 1x {esc(plan['contract_symbol'])}</b> (${plan['strike']:.2f} {esc(plan['opt_type'])}, {plan['dte']} DTE)\n"
                 f"<b>Entry Mid:</b> <b>${plan['entry_price']:.2f}</b> | <b>Target:</b> ${plan['target_price']:.2f} | <b>Stop:</b> ${plan['stop_loss']:.2f}\n"
                 f"<b>Capital:</b> ${plan['capital_required_usd']:,.2f} | <b>Greeks:</b> Δ {plan['delta']:+.3f}, Θ {plan['theta']:+.3f}/d\n"
                 f"<b>Thesis:</b> {esc(ai_res.thesis)}"
@@ -629,7 +636,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 
             send_telegram(
                 f"🟢 <b>[STAGE 2: SINGLE-LEG OPENED — ID #{trade_id}]</b>\n"
-                f"<b>Contract:</b> <code>{esc(plan['contract_symbol'])}</code> ({esc(plan['side'])} {esc(plan['opt_type'])}) | <b>AI Conf:</b> <b>{ai_res.ai_confidence}%</b>\n"
+                f"<b>Contract:</b> <code>{esc(plan['contract_symbol'])}</code> ({esc(plan['side'])} {esc(plan['opt_type'])}) | <b>AI Confidence:</b> <b>{ai_res.ai_confidence}%</b>\n"
                 f"<b>Fill ({price_lbl}):</b> <b>${plan['entry_price']:.2f}</b> | <b>Target:</b> ${plan['target_price']:.2f} | <b>Stop:</b> ${plan['stop_loss']:.2f}"
             )
             return True
@@ -670,4 +677,4 @@ if __name__ == "__main__":
     if args.test:
         run_single_cycle(test_mode=True)
     else:
-        run_burst_loop(burst_minutes=args.burst_minutes)
+        run_burst_loop(burst_minutes=args.burst_minutes)b
