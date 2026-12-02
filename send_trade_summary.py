@@ -2,6 +2,7 @@ import os
 import html
 import json
 import sqlite3
+from pathlib import Path
 import requests
 import numpy as np
 import pandas as pd
@@ -17,14 +18,19 @@ STARTING_CAPITAL = 5000.0
 CONTRACT_MULTIPLIER = 100
 RISK_FREE_RATE = 0.042
 
+BASE_DIR = Path(__file__).resolve().parent
+
 DATABASES = [
-    {"label": "Single-Leg", "path": "single_leg_trades.db"},
-    {"label": "Naked/Spread", "path": "naked_options_trades.db"},
-    {"label": "SPX Multi-Leg", "path": "spx_trades.db"},
+    {"label": "Multi-Leg", "path": str(BASE_DIR / "multileg_trades.db")},
+    {"label": "Paper Trades", "path": str(BASE_DIR / "paper_trades.db")},
+    {"label": "Single-Leg", "path": str(BASE_DIR / "single_leg_trades.db")},
+    {"label": "SPX Multi-Leg", "path": str(BASE_DIR / "spx_trades.db")},
 ]
+
 
 def esc(val) -> str:
     return html.escape(str(val), quote=False) if val is not None else ""
+
 
 def send_telegram(msg: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -44,9 +50,11 @@ def send_telegram(msg: str):
         )
         resp.raise_for_status()
 
+
 def get_table_columns(conn: sqlite3.Connection, table: str = "trades") -> set[str]:
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
     return {r[1] for r in rows}
+
 
 def pick_first(row: sqlite3.Row, candidates: list[str], default=None):
     keys = set(row.keys())
@@ -54,6 +62,7 @@ def pick_first(row: sqlite3.Row, candidates: list[str], default=None):
         if col in keys and row[col] is not None:
             return row[col]
     return default
+
 
 def resolve_row_price(row: pd.Series, fallback: float) -> float:
     bid = float(row["bid"]) if pd.notna(row.get("bid")) and float(row["bid"]) > 0 else 0.0
@@ -65,6 +74,7 @@ def resolve_row_price(row: pd.Series, fallback: float) -> float:
         return round(last, 2)
     return round(fallback, 2)
 
+
 def bs_theoretical_price(spot: float, strike: float, dte: int, vix_val: float, is_call: bool) -> float:
     T = max(dte, 0.25) / 365.0
     sigma = max(vix_val / 100.0, 0.11)
@@ -75,6 +85,7 @@ def bs_theoretical_price(spot: float, strike: float, dte: int, vix_val: float, i
     else:
         val = strike * np.exp(-RISK_FREE_RATE * T) * norm.cdf(-d2) - spot * norm.cdf(-d1)
     return round(max(float(val), 0.05), 2)
+
 
 def format_contract_label(row: sqlite3.Row) -> str:
     name = pick_first(row, ["structure_name", "contract_symbol", "symbol"])
@@ -88,6 +99,7 @@ def format_contract_label(row: sqlite3.Row) -> str:
     exp = pick_first(row, ["expiry_date", "expiration"], "")
     return f"{ticker} {exp} ${strike} {opt_type}".strip()
 
+
 def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict, spx_ctx: dict) -> tuple[float, float, float]:
     """Returns (live_mark, unrealized_pnl_usd, unrealized_pnl_pct) for any schema variant."""
     entry = float(pick_first(row, ["entry_price", "credit_received", "fill_price"], 0.0))
@@ -95,7 +107,7 @@ def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict,
     exp = str(pick_first(row, ["expiry_date", "expiration"], ""))
     ticker = str(pick_first(row, ["ticker"], "SPX" if db_label == "SPX Multi-Leg" else ""))
     opt_type = str(pick_first(row, ["opt_type", "option_type"], "CALL")).upper()
-    side = str(pick_first(row, ["side"], "SELL" if db_label == "Naked/Spread" else "BUY")).upper()
+    side = str(pick_first(row, ["side"], "SELL" if db_label in ("Multi-Leg", "Paper Trades") and pick_first(row, ["is_credit"], 0) else "BUY")).upper()
     is_credit = bool(pick_first(row, ["is_credit"], side == "SELL"))
     legs_raw = pick_first(row, ["legs_json"], None)
 
@@ -148,6 +160,7 @@ def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict,
 
     return live_mark, round(unreal_usd, 2), round(unreal_pct, 1)
 
+
 def build_and_send_summary():
     open_lines = []
     closed_rows = []
@@ -159,15 +172,19 @@ def build_and_send_summary():
     spx_ctx = {}
 
     for db in DATABASES:
-        if not os.path.exists(db["path"]):
+        db_path = db["path"]
+        if not os.path.exists(db_path):
+            print(f"[DB Skip] Missing: {db_path}")
             continue
 
-        conn = sqlite3.connect(db["path"])
+        conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
         cols = get_table_columns(conn, "trades")
         if not cols or "status" not in cols:
             conn.close()
             continue
+
+        pnl_col = "pnl_usd" if "pnl_usd" in cols else ("pnl" if "pnl" in cols else None)
 
         opens = conn.execute("SELECT * FROM trades WHERE status = 'OPEN' ORDER BY id DESC").fetchall()
         for r in opens:
@@ -192,21 +209,23 @@ def build_and_send_summary():
             )
 
         closed = conn.execute("SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY id DESC LIMIT 10").fetchall()
-        stats = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN pnl_usd > 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(pnl_usd), 0) FROM trades WHERE status = 'CLOSED'"
-        ).fetchone()
+        if pnl_col:
+            stats = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(CASE WHEN {pnl_col} > 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM({pnl_col}), 0) FROM trades WHERE status = 'CLOSED'"
+            ).fetchone()
+            total_closed += int(stats[0])
+            total_wins += int(stats[1])
+            total_realized_pnl += float(stats[2])
+        else:
+            total_closed += len(closed)
         conn.close()
-
-        total_closed += int(stats[0])
-        total_wins += int(stats[1])
-        total_realized_pnl += float(stats[2])
 
         for r in closed:
             contract = format_contract_label(r)
-            pnl = float(pick_first(r, ["pnl_usd"], 0.0))
+            pnl = float(pick_first(r, ["pnl_usd", "pnl"], 0.0))
             entry = float(pick_first(r, ["entry_price", "credit_received", "fill_price"], 0.0))
             reason = str(pick_first(r, ["exit_reason"], "CLOSED"))
-            exit_ts = str(pick_first(r, ["exit_timestamp"], ""))
+            exit_ts = str(pick_first(r, ["exit_timestamp", "timestamp"], ""))
             pnl_pct = (pnl / (entry * 100.0) * 100.0) if entry > 0 else 0.0
             icon = "✅" if pnl >= 0 else "❌"
             closed_rows.append((
@@ -235,6 +254,7 @@ def build_and_send_summary():
 
     print(msg)
     send_telegram(msg)
+
 
 if __name__ == "__main__":
     build_and_send_summary()
