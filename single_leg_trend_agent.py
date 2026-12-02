@@ -677,4 +677,4 @@ if __name__ == "__main__":
     if args.test:
         run_single_cycle(test_mode=True)
     else:
-        run_burst_loop(burst_minutes=args.burst_minutes)b
+        run_burst_loop(burst_minutes=args.burst_minutes)
