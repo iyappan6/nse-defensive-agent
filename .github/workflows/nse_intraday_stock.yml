@@ -76,7 +76,7 @@ jobs:
             echo "No changes to intraday_stock_trades.db"
           fi
 
-      - name: Run portfolio summary after 09:55 UTC on weekdays
+      - name: Run send_trade_summary.py after 09:55 UTC on weekdays
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -85,7 +85,11 @@ jobs:
           now_hm=$(date -u +%H%M)
           dow=$(date -u +%u)
           if [ "$dow" -ge 1 ] && [ "$dow" -le 5 ] && [ "$now_hm" -ge "0955" ]; then
-            python portfolio_summary.py
+            if [ -f "send_trade_summary.py" ]; then
+              python send_trade_summary.py
+            else
+              echo "send_trade_summary.py not found in repo root; skipping summary."
+            fi
           else
-            echo "Skipping portfolio summary (UTC time: $now_hm, weekday: $dow; runs after 09:55 UTC Mon-Fri)."
+            echo "Skipping summary (UTC time: $now_hm, weekday: $dow; runs after 09:55 UTC Mon-Fri)."
           fi
