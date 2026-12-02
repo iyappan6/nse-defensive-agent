@@ -1,56 +1,93 @@
-name: NSE Defensive Stock & Macro Scan
+name: NSE Defensive & AI Trending Scan
 
 on:
   schedule:
-    # Runs Monday–Friday at 10:00 AM, 12:00 PM, and 3:30 PM IST (UTC = IST - 5h30m)
-    - cron: "30 4 * * 1-5"
-    - cron: "30 6 * * 1-5"
-    - cron: "0 10 * * 1-5"
+    # Starts at 9:00 AM IST (03:30 UTC), then runs at 10:00 AM, 12:00 PM, and 3:30 PM IST, Mon-Fri
+    - cron: '30 3 * * 1-5'
+    - cron: '30 4 * * 1-5'
+    - cron: '30 6 * * 1-5'
+    - cron: '0 10 * * 1-5'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Print report to logs without sending Telegram messages'
+        required: false
+        default: 'false'
+        type: boolean
 
 permissions:
   contents: write
-
-concurrency:
-  group: nse-defensive-scan
-  cancel-in-progress: false
+  actions: write
 
 jobs:
-  scan:
+  run-nse-mos-agent:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: nse-mos-agent-scan
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
 
-      - name: Set up Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
+          python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Defensive Stock Agent & Process Telegram Commands
+      - name: Run NSE Defensive & AI Trending Scan
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python mos_agent.py
-
-      - name: Auto-commit watchlist.txt changes from Telegram commands
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add watchlist.txt
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update watchlist.txt via Telegram bot command [skip ci]"
-            git pull --rebase origin "${{ github.ref_name }}"
-            git push origin "${{ github.ref_name }}"
+          if [ "${{ github.event.inputs.dry_run }}" == "true" ]; then
+            python -u mos_agent.py --dry-run
           else
-            echo "No changes to watchlist.txt."
+            python -u mos_agent.py
           fi
+
+      - name: Commit and push watchlist.txt updates safely
+        if: always() && github.event.inputs.dry_run != 'true'
+        run: |
+          if [ ! -f "watchlist.txt" ]; then
+            echo "watchlist.txt not found; skipping commit."
+            exit 0
+          fi
+
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+
+          git add watchlist.txt
+          if git diff --staged --quiet; then
+            echo "No changes in watchlist.txt to commit."
+            exit 0
+          fi
+
+          git commit -m "chore: update watchlist.txt from Telegram commands [skip ci]"
+
+          for i in 1 2 3 4; do
+            if git push origin HEAD:"${{ github.ref_name }}"; then
+              echo "Successfully pushed watchlist.txt."
+              exit 0
+            fi
+            echo "Push conflict on watchlist.txt (attempt $i/4). Rebasing and retrying..."
+            git pull --rebase --autostash origin "${{ github.ref_name }}" || {
+              git rebase --abort || true
+              git fetch origin "${{ github.ref_name }}"
+              git reset --soft "origin/${{ github.ref_name }}"
+              git add watchlist.txt
+              git commit -m "chore: update watchlist.txt from Telegram commands [skip ci]"
+            }
+            sleep $((i * 2))
+          done
+
+          echo "Failed to push watchlist.txt after 4 attempts."
+          exit 1
