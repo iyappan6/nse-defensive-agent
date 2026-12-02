@@ -2,8 +2,8 @@ name: SPX 0-DTE Multi-Leg Paper Agent
 
 on:
   schedule:
-    # Triggers every 25 minutes Mon-Fri from 14:00 to 21:35 UTC
-    - cron: '*/25 14-21 * * 1-5'
+    # Triggers every 15 minutes Mon-Fri from 14:00 to 21:45 UTC during US market hours
+    - cron: '*/15 14-21 * * 1-5'
   workflow_dispatch:
     inputs:
       test_mode:
@@ -20,12 +20,12 @@ permissions:
 
 concurrency:
   group: spx-multileg-agent
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   run-spx-multileg:
     runs-on: ubuntu-latest
-    timeout-minutes: 28
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -46,7 +46,7 @@ jobs:
           pip install --upgrade -r requirements.txt
           python -c "import six, mplfinance, yfinance, pandas, numpy, requests; print('Dependencies verified')"
 
-      - name: Run SPX Multi-Leg Agent (Continuous 5-Min Loop)
+      - name: Run SPX Multi-Leg Agent (3x 5-Min Cycles)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -55,12 +55,12 @@ jobs:
           if [ "${{ github.event.inputs.test_mode }}" = "true" ]; then
             python spx_multileg_agent.py --test
           else
-            for i in 1 2 3 4 5; do
-              echo "=== Cycle $i/5 at $(date -u '+%H:%M:%S UTC') ==="
+            for i in 1 2 3; do
+              echo "=== Cycle $i/3 at $(date -u '+%H:%M:%S UTC') ==="
               if ! python spx_multileg_agent.py; then
                 echo "Warning: Cycle $i exited with non-zero status; continuing loop."
               fi
-              if [ "$i" -lt 5 ]; then
+              if [ "$i" -lt 3 ]; then
                 sleep 300
               fi
             done
