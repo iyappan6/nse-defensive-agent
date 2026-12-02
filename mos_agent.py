@@ -15,12 +15,9 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-MAX_PORTFOLIO_STOCKS = 10
-MAX_NEW_BUYS_PER_CYCLE = 3
 DAILY_TRANCHE_SHARES = "4–5 shares/day"
+NEAR_52W_LOW_PCT = 3.0  # Highlights stocks at or within +3.0% of their 52-week low
 
-# Sector-specific valuation profiles so Banks are judged on P/B + ROE,
-# IT on P/E + FCF, Pharma on P/E + OCF, Auto on Cyclical P/E + OPM, etc.
 SECTOR_VALUATION_PROFILES = {
     "BANK_NBFC": {
         "label": "Private Banking / NBFC",
@@ -28,8 +25,8 @@ SECTOR_VALUATION_PROFILES = {
         "sector_benchmark": "2.2x P/B | 18.1x P/E",
         "fair_pe_cap": 18.0,
         "ai_guidance": (
-            "Evaluate primarily on Price-to-Book (P/B), ROE (>=14%), Net NPA (<0.8%), NIM stability, and CASA deposit growth. "
-            "Do NOT penalize banks for high Debt-to-Equity."
+            "Evaluate on Price-to-Book (P/B), ROE (>=13%), Net NPA (<0.8%), and loan/deposit growth. "
+            "Do NOT penalize banks for Debt-to-Equity."
         ),
     },
     "IT": {
@@ -38,7 +35,7 @@ SECTOR_VALUATION_PROFILES = {
         "sector_benchmark": "19.5x P/E",
         "fair_pe_cap": 22.0,
         "ai_guidance": (
-            "Evaluate on P/E (16x–22x consider zone), ROCE (>25%), Free Cash Flow conversion, deal TCV pipeline, and dividend/buyback payout. "
+            "Evaluate on P/E (16x–22x consider zone), ROCE (>22%), Free Cash Flow conversion, and deal/product growth. "
             "Do NOT rely on P/B for asset-light IT."
         ),
     },
@@ -48,7 +45,7 @@ SECTOR_VALUATION_PROFILES = {
         "sector_benchmark": "40.3x P/E",
         "fair_pe_cap": 28.0,
         "ai_guidance": (
-            "Evaluate on P/E relative to specialty/chronic growth (22x–28x consider zone), Operating Cash Flow, R&D efficiency, and regulatory quality."
+            "Evaluate on P/E relative to specialty/chronic growth (22x–28x consider zone), Operating Cash Flow, and R&D pipeline."
         ),
     },
     "AUTO": {
@@ -57,7 +54,7 @@ SECTOR_VALUATION_PROFILES = {
         "sector_benchmark": "29.5x P/E",
         "fair_pe_cap": 23.0,
         "ai_guidance": (
-            "Evaluate on cyclical P/E (18x–23x consider zone), Operating Profit Margin, EV/export volume mix, and balance-sheet strength."
+            "Evaluate on cyclical P/E (18x–23x consider zone), Operating Profit Margin, EV/export volume mix, and clean balance sheet."
         ),
     },
     "CONSUMER": {
@@ -66,16 +63,16 @@ SECTOR_VALUATION_PROFILES = {
         "sector_benchmark": "32x–58x P/E",
         "fair_pe_cap": 34.0,
         "ai_guidance": (
-            "Evaluate on brand moat, ROCE (>20%), volume/same-store growth, and P/E discount vs historical range (28x–34x consider zone)."
+            "Evaluate on brand moat, ROCE (>18%), volume growth, and P/E discount vs historical range."
         ),
     },
     "INDUSTRIAL_INFRA": {
-        "label": "Industrials, Ports & Capital Goods",
+        "label": "Industrials, Chemicals & Capital Goods",
         "primary_metric": "P/E + D/E + OCF",
         "sector_benchmark": "30x–49x P/E",
         "fair_pe_cap": 25.0,
         "ai_guidance": (
-            "Evaluate on Order Book visibility, Operating Cash Flow, Debt-to-Equity (<=1.0x), and P/E (20x–25x consider zone)."
+            "Evaluate on order book/revenue growth, Operating Cash Flow, Debt-to-Equity (<=1.0x), and P/E."
         ),
     },
     "INVIT": {
@@ -84,7 +81,7 @@ SECTOR_VALUATION_PROFILES = {
         "sector_benchmark": "1.15x P/B | 9%+ Yield",
         "fair_pe_cap": 15.0,
         "ai_guidance": (
-            "Evaluate on Distribution Yield (>=9%), P/B (<=1.15x), credit rating, and long-term contracted cash flows."
+            "Evaluate on Distribution Yield (>=8%), P/B (<=1.2x), and contracted cash flows."
         ),
     },
 }
@@ -114,13 +111,13 @@ PSU_BLOCKLIST_TICKERS = {
     "SBIN", "BANKBARODA", "PNB", "CANBK", "UNIONBANK", "INDIANB", "MAHABANK", "IOB", "UCOBANK",
     "NTPC", "POWERGRID", "ONGC", "COALINDIA", "IOC", "BPCL", "HPCL", "GAIL", "BEL", "HAL",
     "BHEL", "SAIL", "NMDC", "NALCO", "IRFC", "RVNL", "IRCTC", "RAILTEL", "MAZDOCK", "COCHINSHIP",
-    "GRSE", "BDL", "HUDCO", "PFC", "RECLTD", "NHPC", "SJVN", "NLCINDIA", "NBCC", "CONCOR", "MTNL", "BSNL"
+    "GRSE", "BDL", "HUDCO", "PFC", "RECLTD", "NHPC", "SJVN", "NLCINDIA", "NBCC", "CONCOR", "MTNL", "BSNL", "RITES"
 }
 
 PSU_KEYWORDS = (
     " psu ", " state bank", " sbi ", " irfc", " nhpc", " ntpc", " power grid",
     " bharat electronics", " bel ", " hal ", " coal india", " ongc", " iocl",
-    " bpcl", " hpcl", " sail", " nmdc", " railtel", " rvnl", " mazdock", " cochin shipyard"
+    " bpcl", " hpcl", " sail", " nmdc", " railtel", " rvnl", " mazdock", " cochin shipyard", " rites "
 )
 
 
@@ -150,7 +147,6 @@ def normalize_band(low_val: float, high_val: float, floor_val: float = 0.01) -> 
 
 
 def normalize_action(raw_action: str) -> str:
-    """Enforces strictly one of three clear decisions: BUY, HOLD, or NOT NOW."""
     txt = str(raw_action or "").upper().strip()
     if "BUY" in txt and "NOT" not in txt and "AVOID" not in txt:
         return "BUY"
@@ -186,10 +182,6 @@ def compute_dual_buy_triggers(
     high_52w: float | None = None,
     is_commodity_or_fx: bool = False,
 ) -> tuple[float, float]:
-    """
-    Returns (daily_buy_price, bulk_buy_price) with strict ordering:
-    0 < bulk_buy_price < daily_buy_price.
-    """
     base_daily = max(0.01, min(curr * 0.99 if curr > 0 else anchor_rate, anchor_rate))
     if low_52w is not None and is_valid_num(low_52w) and float(low_52w) > 0:
         low_f = float(low_52w)
@@ -417,7 +409,7 @@ def get_macro_snapshot(
             f"{icon} <b>{safe_label}:</b> {prefix}{curr:,.2f}{inr_eq_str} ({chg_pct:+.2f}%){rsi_str}\n"
             f"   Decision: <b>{dec['action']}</b> | Confidence: <b>{dec['confidence']}%</b>\n"
             f"   Daily Accumulate ({DAILY_TRANCHE_SHARES}): <b>{prefix}{dec['daily_buy_price']:,.2f}</b> | "
-            f"Bulk-Buy Deep Value: <b>{prefix}{dec['bulk_buy_price']:,.2f}</b>\n"
+            f"Bulk-Buy Deep Value: <b>{prefix}{dec['bulk_buy_price']:,.2f}</b> (52W Low: {prefix}{low_52w:,.2f})\n"
             f"   <i>{html.escape(dec['reason'])}</i>"
         )
         return text, dec["is_buy"]
@@ -559,7 +551,7 @@ def get_corporate_actions(stock: yf.Ticker, info: dict, rss_entries: list) -> li
 
 
 # ==========================================
-# 5. SECTOR-AWARE EQUITY VALUATION & DUAL TRIGGERS
+# 5. SECTOR-AWARE EQUITY VALUATION & 52W LOW DETECTOR
 # ==========================================
 def compute_sector_aware_metrics(
     price: float,
@@ -596,7 +588,6 @@ def compute_sector_aware_metrics(
             fail_reasons.append(f"Yield {div_yield:.1f}% < 7.5%")
 
     elif sec_key == "BANK_NBFC":
-        # Banks & NBFCs are evaluated primarily on ROE-scaled P/B and asset quality
         if roe_pct is not None and roe_pct >= 16.5:
             pb_mult = 2.30
         elif roe_pct is not None and roe_pct >= 14.5:
@@ -616,7 +607,6 @@ def compute_sector_aware_metrics(
             fail_reasons.append(f"P/E {pe_val}x > 26x")
 
     elif sec_key == "IT":
-        # IT services: asset-light FCF & ROCE compounders valued on P/E (16x–22x)
         has_pos_eps = eps is not None and eps > 0
         if not has_pos_eps:
             ceiling = 1.2 * bvps
@@ -634,7 +624,6 @@ def compute_sector_aware_metrics(
                 fail_reasons.append(f"ROE {roe_pct:.1f}% < 18%")
 
     else:
-        # PHARMA, AUTO, CONSUMER, INDUSTRIAL_INFRA
         max_de = 1.5 if any(k in industry_blob for k in WORKING_CAPITAL_HEAVY_KEYWORDS) else 1.0
         has_pos_eps = eps is not None and eps > 0
 
@@ -698,12 +687,19 @@ def compute_sector_aware_metrics(
     mos_pct = round((1.0 - (price / effective_ceiling)) * 100.0, 1) if effective_ceiling > 0 else 0.0
     gap_pct = ((price - daily_buy_px) / daily_buy_px) * 100.0 if daily_buy_px > 0 else 0.0
 
+    # 52-week low proximity check
+    pct_above_52w_low = None
+    is_near_52w_low = False
+    if low_52w is not None and low_52w > 0:
+        pct_above_52w_low = round(((price - low_52w) / low_52w) * 100.0, 2)
+        is_near_52w_low = pct_above_52w_low <= NEAR_52W_LOW_PCT
+
     if rsi is not None and rsi >= 72:
         action = "NOT NOW"
         confidence = min(90, int(74 + (rsi - 72)))
-    elif price <= bulk_buy_px and defensive_pass:
+    elif (price <= bulk_buy_px or is_near_52w_low) and defensive_pass:
         action = "BUY"
-        confidence = 87
+        confidence = 89 if is_near_52w_low else 87
     elif price <= daily_buy_px and defensive_pass:
         action = "BUY"
         discount_pts = max(0.0, -gap_pct) * 1.5
@@ -727,6 +723,8 @@ def compute_sector_aware_metrics(
         "consider_low": low_bound,
         "consider_high": high_bound,
         "gap_pct": round(gap_pct, 1),
+        "pct_above_52w_low": pct_above_52w_low,
+        "is_near_52w_low": is_near_52w_low,
         "mos": mos_pct,
         "req_mos": req_mos,
         "action": action,
@@ -858,6 +856,8 @@ def analyze_stock(ticker: str) -> dict | None:
             "consider_low": sector_eval["consider_low"],
             "consider_high": sector_eval["consider_high"],
             "gap_pct": sector_eval["gap_pct"],
+            "pct_above_52w_low": sector_eval["pct_above_52w_low"],
+            "is_near_52w_low": sector_eval["is_near_52w_low"],
             "action": sector_eval["action"],
             "confidence": sector_eval["confidence"],
             "mos": sector_eval["mos"],
@@ -892,6 +892,15 @@ def format_stock_block(item: dict) -> str:
     metric_str = f"P/B: {item['pb']}x" if item["is_financial"] else f"D/E: {item['de']}"
     pe_str = f"{item['pe']}x" if item["pe"] != "N/A" else "N/A"
     roe_str = f"{item['roe']}%" if item["roe"] != "N/A" else "N/A"
+    low_52w_str = f"₹{item['low_52w']}" if item["low_52w"] != "N/A" else "N/A"
+    high_52w_str = f"₹{item['high_52w']}" if item["high_52w"] != "N/A" else "N/A"
+
+    low_alert_badge = ""
+    if item["pct_above_52w_low"] is not None:
+        if item["is_near_52w_low"]:
+            low_alert_badge = f" 🚨 <b>AT/NEAR 52W LOW (+{item['pct_above_52w_low']:.1f}%)</b>"
+        else:
+            low_alert_badge = f" (+{item['pct_above_52w_low']:.1f}% above 52W Low)"
 
     safe_ticker = html.escape(str(item["ticker"]))
     safe_sec = html.escape(str(item["sector_label"]))
@@ -899,8 +908,9 @@ def format_stock_block(item: dict) -> str:
     safe_tech = html.escape(str(item["tech_signal"]))
 
     block = [
-        f"{icon} <b>{safe_ticker}</b> [{safe_sec}] — Decision: <b>{item['action']}</b> | Confidence: <b>{item['confidence']}%</b>",
-        f"   CMP: <b>₹{item['price']}</b> | Daily ({DAILY_TRANCHE_SHARES}): <b>₹{item['daily_buy_price']:.2f}</b> | Bulk-Buy: <b>₹{item['bulk_buy_price']:.2f}</b>",
+        f"{icon} <b>{safe_ticker}</b> [{safe_sec}] — Decision: <b>{item['action']}</b> | Confidence: <b>{item['confidence']}%</b>{low_alert_badge}",
+        f"   CMP: <b>₹{item['price']}</b> | 52W Low: <b>{low_52w_str}</b> (High: {high_52w_str})",
+        f"   Daily ({DAILY_TRANCHE_SHARES}): <b>₹{item['daily_buy_price']:.2f}</b> | Bulk-Buy: <b>₹{item['bulk_buy_price']:.2f}</b>",
         f"   Quality: <b>{safe_defensive}</b> | ROE: {roe_str} | P/E: <b>{pe_str}</b> | {metric_str} | Div: {item['div_yield']}%",
         f"   Tech: <b>{safe_tech}</b> (RSI: {item['rsi']} | 200-DMA: {item['sma200']})",
     ]
@@ -913,12 +923,12 @@ def format_stock_block(item: dict) -> str:
 
 
 # ==========================================
-# 6. AI SECTOR-AWARE DISCOVERY & ADVISOR
+# 6. 52-WEEK LOW QUALITY & GROWTH SCANNER + AI ADVISOR
 # ==========================================
-def fetch_live_nse_market_headlines() -> list[str]:
+def fetch_live_52w_low_headlines() -> list[str]:
     feeds = [
-        "https://news.google.com/rss/search?q=" + urllib.parse.quote("NSE stocks in news today brokerage buy India") + "&hl=en-IN&gl=IN&ceid=IN:en",
-        "https://news.google.com/rss/search?q=" + urllib.parse.quote("undervalued high ROE low PE stocks NSE India") + "&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=" + urllib.parse.quote("NSE stocks hitting 52 week low fundamental strong India") + "&hl=en-IN&gl=IN&ceid=IN:en",
+        "https://news.google.com/rss/search?q=" + urllib.parse.quote("stocks near 52 week low high ROE growth NSE India") + "&hl=en-IN&gl=IN&ceid=IN:en",
     ]
     headlines = []
     seen = set()
@@ -934,32 +944,43 @@ def fetch_live_nse_market_headlines() -> list[str]:
                     seen.add(title)
                     headlines.append(title)
         except Exception as e:
-            print(f"RSS feed error: {e}")
+            print(f"52W low RSS feed error: {e}")
     return headlines[:25]
 
 
-def discover_trending_private_stocks_with_ai(watchlist: list[str], max_picks: int = 6) -> list[dict]:
+def discover_52w_low_growth_stocks(watchlist: list[str], max_picks: int = 8) -> list[dict]:
+    """
+    Discovers fundamentally strong, growth-oriented private-sector NSE stocks trading
+    at or near their 52-week lows (strictly excluding PSUs and already-watched stocks).
+    """
     existing_codes = {w.replace(".NS", "").upper() for w in watchlist}
-    headlines = fetch_live_nse_market_headlines()
+    headlines = fetch_live_52w_low_headlines()
 
+    # Curated private-sector quality/growth stocks frequently testing 52W support zones
     fallback_candidates = [
-        {"ticker": "INFY", "why_consider": "High ROCE, ~4% dividend yield, and strong enterprise AI/cloud FCF valued on P/E."},
-        {"ticker": "KARURVYSYA", "why_consider": "Strong ROE and low Net NPA evaluated on P/B and book-value compounding."},
-        {"ticker": "MUTHOOTFIN", "why_consider": "Gold-loan leader at low P/E backed by appreciating gold collateral."},
-        {"ticker": "ICICIBANK", "why_consider": "Premier private bank evaluated on ROE-scaled P/B and low credit cost."},
-        {"ticker": "BAJAJ-AUTO", "why_consider": "Debt-free cash generator evaluated on cyclical P/E, OPM, and EV/export mix."},
-        {"ticker": "SUNPHARMA", "why_consider": "Specialty pharma cash moat evaluated on P/E and operating cash flow."},
+        {"ticker": "CSBBANK", "why_consider": "Private bank near 52W low (~1.03x P/B, ~8x P/E, ~13.5% ROE) with strong gold-loan & SME growth."},
+        {"ticker": "NEWGEN", "why_consider": "High-ROCE (~25%) enterprise workflow software compounder trading near 52W low (~17x P/E) with zero debt."},
+        {"ticker": "INDIAMART", "why_consider": "Asset-light B2B marketplace (~28% ROCE, ~18.7x P/E, zero debt) near 52W low with strong cash generation."},
+        {"ticker": "CREDITACC", "why_consider": "Leading private microfinance lender near 52W low positioned for rural credit cycle recovery."},
+        {"ticker": "AIAENG", "why_consider": "Net-cash industrial compounder (~21% ROCE) near 52W low with global mining replacement moat."},
+        {"ticker": "ROUTE", "why_consider": "CPaaS digital communications exporter (~17% ROCE, ~8x P/E, 2.5% yield) near 52W low."},
+        {"ticker": "ICRA", "why_consider": "Debt-free credit rating compounder (~23% ROCE, 30% quarterly sales growth) near 52W low."},
+        {"ticker": "INFY", "why_consider": "High-ROCE IT leader with ~4% dividend yield and strong enterprise AI/cloud FCF."},
     ]
 
     if not GEMINI_API_KEY:
         return [c for c in fallback_candidates if c["ticker"] not in existing_codes][:max_picks]
 
     prompt = f"""
-You are a senior Indian equity research analyst specializing in private-sector NSE stocks (STRICTLY NO PSU / government-owned companies).
-Inspect the live Indian market headlines below and pick {max_picks} high-conviction **private-sector NSE stock symbols** (exact NSE ticker without .NS) across diverse sectors (Banks, IT, Pharma, Auto, Consumer) that are trending or near pullback value.
-Exclude all PSU stocks and exclude these already-watched tickers: {sorted(existing_codes)}.
+You are an Indian equity analyst hunting for **fundamentally strong, growth-potential private-sector NSE stocks trading at or near their 52-week low** (STRICTLY NO PSU / government-owned stocks).
+Inspect the live 52-week-low headlines below and return {max_picks} exact NSE stock symbols (without .NS) that have:
+1) Solid fundamentals (ROE >= 13%, manageable debt, positive cash flow)
+2) Real multi-year growth potential (not failing value traps)
+3) Trading at or near their 52-week low.
 
-Live Headlines:
+Exclude all PSU stocks and exclude these watchlist symbols: {sorted(existing_codes)}.
+
+Headlines:
 {json.dumps(headlines, indent=2)}
 
 Return ONLY a JSON array of objects with keys: "ticker" and "why_consider".
@@ -978,7 +999,7 @@ Return ONLY a JSON array of objects with keys: "ticker" and "why_consider".
             seen.add(sym)
             picks.append({
                 "ticker": sym,
-                "why_consider": str(item.get("why_consider", "Strong private-sector fundamentals & cash flow.")).strip(),
+                "why_consider": str(item.get("why_consider", "Fundamentally strong growth stock near 52W low.")).strip(),
             })
             if len(picks) >= max_picks:
                 break
@@ -1013,12 +1034,12 @@ You are a sector-specialized Indian equity analyst evaluating a private-sector N
 Sector: {metrics['sector_label']} | Primary Metric: {metrics['primary_metric']} | Sector Benchmark: {metrics['sector_benchmark']}
 Sector Valuation Rule: {metrics['ai_sector_guidance']}
 
-Do NOT blindly defend an expensive stock, and do NOT judge a Bank by IT P/E or IT by Book Value.
+Evaluate whether this stock is a genuine **high-potential growth compounder at a 52-week low bargain** or a value trap.
 Return:
 1) "consider_rate": Realistic INR consider rate suited to {metrics['sector_label']} ({metrics['primary_metric']}), bounded below 52W High.
 2) "action": STRICTLY one of three exact words: "BUY", "HOLD", or "NOT NOW".
 3) "confidence": Integer 0 to 100.
-4) "why_consider": 1–2 crisp sentences on why this stock fits its sector and creates long-term wealth.
+4) "why_consider": 1–2 crisp sentences on why this stock has strong growth potential and why its 52-week low / pullback offers value.
 5) "cash_flow_lever": 1 sentence on cash flow (OCF/FCF) and how the business can improve cash generation/margins.
 6) "ceo_view": 1 sentence on CEO / promoter leadership strength.
 
@@ -1068,11 +1089,14 @@ Return ONLY valid JSON with keys: "consider_rate", "action", "confidence", "why_
     return fallback
 
 
-def build_ai_stock_advisor_section(watchlist: list[str]) -> tuple[list[str], list[dict]]:
-    candidates = discover_trending_private_stocks_with_ai(watchlist, max_picks=6)
-    lines = ["<b>🤖 AI SECTOR-AWARE STOCK DECISIONS (BUY / HOLD / NOT NOW)</b>"]
-    buy_now_picks = []
-    evaluated = 0
+def build_52w_low_growth_section(watchlist: list[str]) -> tuple[list[str], list[dict]]:
+    """
+    Scans candidate growth stocks and highlights ONLY fundamentally strong stocks
+    that are at/near their 52-week low or in a confirmed BUY zone.
+    """
+    candidates = discover_52w_low_growth_stocks(watchlist, max_picks=8)
+    lines = ["<b>🚨 52-WEEK LOW QUALITY &amp; GROWTH STOCK HIGHLIGHTS (Private NSE Only)</b>"]
+    highlighted_picks = []
 
     for cand in candidates:
         sym = f"{cand['ticker']}.NS"
@@ -1080,38 +1104,47 @@ def build_ai_stock_advisor_section(watchlist: list[str]) -> tuple[list[str], lis
         if not metrics:
             continue
 
+        # Only highlight stocks that pass quality checks AND are near 52W low or in BUY zone
+        if not metrics["defensive_pass"]:
+            continue
+        if not (metrics["is_near_52w_low"] or metrics["action"] == "BUY"):
+            continue
+
         ai = ai_deep_analyze_stock(metrics, cand["why_consider"])
-        evaluated += 1
         daily_px = ai["daily_buy_price"]
         bulk_px = ai["bulk_buy_price"]
-        gap_pct = round(((metrics["price"] - daily_px) / daily_px) * 100.0, 1) if daily_px > 0 else 0.0
-        icon = "🟢" if ai["action"] == "BUY" else ("🟡" if ai["action"] == "HOLD" else "🔴")
+        low_52w_str = f"₹{metrics['low_52w']}" if metrics["low_52w"] != "N/A" else "N/A"
+        dist_52w = (
+            f"+{metrics['pct_above_52w_low']:.1f}% from 52W Low"
+            if metrics["pct_above_52w_low"] is not None else ""
+        )
         sec_metric_val = f"P/B: {metrics['pb']}x" if metrics["is_financial"] else f"P/E: {metrics['pe']}x"
 
-        if ai["action"] == "BUY":
-            buy_now_picks.append({
-                "ticker": metrics["ticker"],
-                "price": metrics["price"],
-                "daily_buy_price": daily_px,
-                "bulk_buy_price": bulk_px,
-                "confidence": ai["confidence"],
-            })
+        highlighted_picks.append({
+            "ticker": metrics["ticker"],
+            "price": metrics["price"],
+            "low_52w": metrics["low_52w"],
+            "daily_buy_price": daily_px,
+            "bulk_buy_price": bulk_px,
+            "confidence": ai["confidence"],
+        })
 
         lines.append(
-            f"{icon} <b>{html.escape(metrics['ticker'])}</b> [{html.escape(metrics['sector_label'])}] — "
+            f"🚨🟢 <b>{html.escape(metrics['ticker'])}</b> [{html.escape(metrics['sector_label'])}] — "
             f"Decision: <b>{ai['action']}</b> | Confidence: <b>{ai['confidence']}%</b>\n"
-            f"   CMP: <b>₹{metrics['price']:.2f}</b> | Daily ({DAILY_TRANCHE_SHARES}): <b>₹{daily_px:.2f}</b> | "
-            f"Bulk-Buy: <b>₹{bulk_px:.2f}</b> ({gap_pct:+.1f}%) | {sec_metric_val} | ROE: {metrics['roe']}%\n"
-            f"   <i>Why Consider: {html.escape(ai['why_consider'])}</i>\n"
+            f"   CMP: <b>₹{metrics['price']:.2f}</b> | 52W Low: <b>{low_52w_str}</b> ({dist_52w})\n"
+            f"   Daily ({DAILY_TRANCHE_SHARES}): <b>₹{daily_px:.2f}</b> | Bulk-Buy: <b>₹{bulk_px:.2f}</b> | "
+            f"{sec_metric_val} | ROE: {metrics['roe']}%\n"
+            f"   <i>Growth &amp; Value Thesis: {html.escape(ai['why_consider'])}</i>\n"
             f"   <i>Cash Flow &amp; Ops: {html.escape(ai['cash_flow_lever'])}</i>\n"
             f"   <i>CEO / Leadership: {html.escape(ai['ceo_view'])}</i>"
         )
         time.sleep(0.35)
 
-    if evaluated == 0:
-        lines.append("<i>Unable to fetch live candidates in this cycle.</i>")
+    if not highlighted_picks:
+        lines.append("<i>No new non-watchlist growth stocks are currently hitting their 52-week low with full quality pass.</i>")
 
-    return lines, buy_now_picks
+    return lines, highlighted_picks
 
 
 # ==========================================
@@ -1184,14 +1217,14 @@ def process_telegram_commands() -> bool:
             arg = parts[1].upper().replace(".NS", "") if len(parts) > 1 else ""
 
             if cmd == "/check" and arg:
-                send_telegram_message(f"🔍 Running sector-aware analysis on <b>{html.escape(arg)}</b>...")
+                send_telegram_message(f"🔍 Running sector-aware & 52W low analysis on <b>{html.escape(arg)}</b>...")
                 result = analyze_stock(f"{arg}.NS")
                 if result:
-                    ai = ai_deep_analyze_stock(result, f"Manual /check valuation & wealth inquiry for {arg}")
+                    ai = ai_deep_analyze_stock(result, f"Manual /check valuation & 52W low inquiry for {arg}")
                     card = (
                         format_stock_block(result)
                         + f"   🤖 <b>AI Decision: {ai['action']} ({ai['confidence']}% Conf) | Daily: ₹{ai['daily_buy_price']:.2f} | Bulk: ₹{ai['bulk_buy_price']:.2f}</b>\n"
-                        + f"   💡 <b>Why Consider:</b> {html.escape(ai['why_consider'])}\n"
+                        + f"   💡 <b>Growth &amp; Value Thesis:</b> {html.escape(ai['why_consider'])}\n"
                         + f"   💧 <b>Cash Flow:</b> {html.escape(ai['cash_flow_lever'])}\n"
                         + f"   👔 <b>CEO/Mgmt:</b> {html.escape(ai['ceo_view'])}"
                     )
@@ -1203,14 +1236,14 @@ def process_telegram_commands() -> bool:
                 macro_blocks, _ = build_macro_report()
                 send_telegram_message("\n".join(macro_blocks))
 
-            elif cmd == "/aitrend":
-                send_telegram_message("🤖 Scanning private NSE sectors & computing BUY / HOLD / NOT NOW decisions...")
-                trend_lines, _ = build_ai_stock_advisor_section(watchlist)
-                send_telegram_message("\n".join(trend_lines))
+            elif cmd in ("/52wlow", "/aitrend"):
+                send_telegram_message("🚨 Scanning quality & growth private NSE stocks at 52-week lows...")
+                low_lines, _ = build_52w_low_growth_section(watchlist)
+                send_telegram_message("\n".join(low_lines))
 
             elif cmd == "/list":
                 symbols = [t.replace(".NS", "") for t in watchlist]
-                send_telegram_message(f"📋 <b>Active Watchlist ({len(symbols)}/{MAX_PORTFOLIO_STOCKS} target cap):</b>\n<code>{', '.join(symbols)}</code>")
+                send_telegram_message(f"📋 <b>Active Watchlist ({len(symbols)}):</b>\n<code>{', '.join(symbols)}</code>")
 
             elif cmd == "/add" and arg:
                 ns_symbol = f"{arg}.NS"
@@ -1241,15 +1274,15 @@ def process_telegram_commands() -> bool:
 
             elif cmd == "/scan":
                 force_scan = True
-                send_telegram_message("🚀 Running full Watchlist + Sector-Aware AI scan now...")
+                send_telegram_message("🚀 Running full Watchlist + 52W Low Growth scan now...")
 
             elif cmd in ("/start", "/help"):
                 help_text = (
-                    "<b>🤖 NSE Sector-Aware Wealth Advisor Commands</b>\n"
-                    "• <code>/check SYMBOL</code> — Sector metric, Daily/Bulk triggers, Cash Flow &amp; CEO view\n"
-                    "• <code>/aitrend</code> — Discover private NSE stocks with BUY/HOLD/NOT NOW decisions\n"
+                    "<b>🤖 NSE 52W-Low &amp; Sector Wealth Advisor Commands</b>\n"
+                    "• <code>/52wlow</code> — Highlight quality growth stocks hitting 52-week lows\n"
+                    "• <code>/check SYMBOL</code> — 52W Low, Daily/Bulk triggers, Cash Flow &amp; CEO view\n"
                     "• <code>/macro</code> — Live Gold, Silver &amp; USD/INR BUY/HOLD/NOT NOW signals\n"
-                    "• <code>/scan</code> — Run full Watchlist + AI Advisor scan immediately\n"
+                    "• <code>/scan</code> — Run full Watchlist + 52W Low scan immediately\n"
                     "• <code>/list</code> — View all symbols in watchlist.txt\n"
                     "• <code>/add SYMBOL</code> — Add NSE ticker to watchlist\n"
                     "• <code>/remove SYMBOL</code> — Remove NSE ticker from watchlist"
@@ -1267,7 +1300,7 @@ def process_telegram_commands() -> bool:
 # 8. MAIN ENTRY POINT
 # ==========================================
 def main():
-    parser = argparse.ArgumentParser(description="NSE Sector-Aware Defensive & AI Stock Advisor Agent")
+    parser = argparse.ArgumentParser(description="NSE 52W-Low & Sector Wealth Advisor Agent")
     parser.add_argument("--commands-only", action="store_true", help="Only poll and reply to Telegram commands")
     parser.add_argument("--dry-run", action="store_true", help="Print output locally without sending Telegram messages")
     args = parser.parse_args()
@@ -1285,72 +1318,59 @@ def main():
         time.sleep(0.3)
 
     macro_blocks, macro_buy_triggers = build_macro_report()
-    ai_advisor_lines, ai_buy_picks = build_ai_stock_advisor_section(watchlist)
+    low_52w_lines, growth_52w_picks = build_52w_low_growth_section(watchlist)
 
+    watchlist_52w_lows = [r for r in results if r["is_near_52w_low"]]
     watchlist_buys = [r for r in results if r["action"] == "BUY"]
     watchlist_holds = [r for r in results if r["action"] == "HOLD"]
     corp_action_stocks = [r for r in results if r["corp_actions"]]
 
-    combined_buys = []
-    seen_buy_tickers = set()
-    for r in sorted(watchlist_buys, key=lambda x: x["confidence"], reverse=True):
-        if r["ticker"] not in seen_buy_tickers:
-            seen_buy_tickers.add(r["ticker"])
-            combined_buys.append((r["ticker"], r["price"], r["daily_buy_price"], r["bulk_buy_price"], r["confidence"], "Watchlist"))
-    for p in sorted(ai_buy_picks, key=lambda x: x["confidence"], reverse=True):
-        if p["ticker"] not in seen_buy_tickers:
-            seen_buy_tickers.add(p["ticker"])
-            combined_buys.append((p["ticker"], p["price"], p["daily_buy_price"], p["bulk_buy_price"], p["confidence"], "AI Discovery"))
-
-    top_buys_today = combined_buys[:MAX_NEW_BUYS_PER_CYCLE]
-
-    if not watchlist_buys and not corp_action_stocks and not macro_buy_triggers and not ai_buy_picks and not force_scan and not args.dry_run:
+    if (
+        not watchlist_52w_lows
+        and not watchlist_buys
+        and not corp_action_stocks
+        and not macro_buy_triggers
+        and not growth_52w_picks
+        and not force_scan
+        and not args.dry_run
+    ):
         print(
-            f"No BUY signals or Corporate Actions found ({len(results)}/{len(watchlist)} scanned). "
-            "Suppressing Telegram alert."
+            f"No Watchlist 52W Lows, BUY signals, Corporate Actions, or 52W-Low Growth picks found "
+            f"({len(results)}/{len(watchlist)} scanned). Suppressing Telegram alert."
         )
         return
 
-    allocation_lines = [
-        "📌 <b>PORTFOLIO SIZING &amp; BUY CAPACITY ADVICE</b>",
-        f"• <b>Target Core Portfolio Size:</b> {MAX_PORTFOLIO_STOCKS} private-sector stocks max (8%–10% per stock; keep 20%–25% in Cash/Gold BeES).",
-        f"• <b>Actionable BUY Count Right Now:</b> <b>{len(combined_buys)} stock(s) in BUY zone</b> (Recommended to deploy in top <b>{len(top_buys_today)}</b> below):",
-    ]
-    if top_buys_today:
-        for sym, cmp_px, daily_px, bulk_px, conf, src in top_buys_today:
-            allocation_lines.append(
-                f"  🟢 <b>{html.escape(sym)}</b> ({src}) — <b>BUY</b> | Confidence: <b>{conf}%</b> | "
-                f"CMP: ₹{cmp_px:.2f} (Daily: ₹{daily_px:.2f} | Bulk: ₹{bulk_px:.2f})"
-            )
-    else:
-        allocation_lines.append("  🔴 <b>0 Stocks in BUY zone right now</b> — Hold cash/Gold BeES and wait for pullbacks.")
-
+    # Prioritize watchlist stocks near 52W low first, then BUY, then HOLD/Corp Actions
     actionable_watchlist = [
-        r for r in results if r["action"] in ("BUY", "HOLD") or r["corp_actions"]
+        r for r in results
+        if r["is_near_52w_low"] or r["action"] in ("BUY", "HOLD") or r["corp_actions"]
     ]
-    actionable_watchlist.sort(key=lambda x: (x["action"] == "BUY", x["confidence"]), reverse=True)
+    actionable_watchlist.sort(
+        key=lambda x: (x["is_near_52w_low"], x["action"] == "BUY", x["confidence"]),
+        reverse=True,
+    )
 
     msg1_lines = [
-        "<b>🛡️ NSE Sector-Aware Wealth &amp; Macro Report — Part 1/2</b>",
-        f"🔔 <b>Summary:</b> {len(watchlist_buys)} Watchlist BUY | {len(watchlist_holds)} HOLD | "
-        f"{len(ai_buy_picks)} AI BUY | Macro BUY: {', '.join(macro_buy_triggers) if macro_buy_triggers else 'None'}\n",
-        "\n".join(allocation_lines) + "\n",
+        "<b>🛡️ NSE 52W-Low &amp; Wealth Decision Report — Part 1/2</b>",
+        f"🔔 <b>Summary:</b> {len(watchlist_52w_lows)} Watchlist 52W-Low (🚨) | {len(watchlist_buys)} BUY | "
+        f"{len(watchlist_holds)} HOLD | {len(growth_52w_picks)} New 52W-Low Growth | "
+        f"Macro BUY: {', '.join(macro_buy_triggers) if macro_buy_triggers else 'None'}\n",
         "\n".join(macro_blocks) + "\n",
-        "<b>2️⃣ 📋 WATCHLIST DECISIONS (BUY / HOLD / NOT NOW)</b>\n",
+        "<b>2️⃣ 📋 WATCHLIST DECISIONS &amp; 52-WEEK LOW ALERTS</b>\n",
     ]
 
     if actionable_watchlist:
         for item in actionable_watchlist:
             msg1_lines.append(format_stock_block(item))
     else:
-        msg1_lines.append("<i>All watchlist stocks are currently marked NOT NOW (above Daily Accumulate price).</i>\n")
+        msg1_lines.append("<i>No watchlist stocks are currently near their 52-week low or in BUY/HOLD zones.</i>\n")
 
     send_telegram_message("\n".join(msg1_lines), dry_run=args.dry_run)
 
     time.sleep(0.5)
     msg2_lines = [
-        "<b>🤖 AI Sector-Aware Stock Decisions &amp; Wealth Analysis — Part 2/2</b>\n",
-        "\n".join(ai_advisor_lines),
+        "<b>🚨 Quality &amp; Growth Stocks at 52-Week Low — Part 2/2</b>\n",
+        "\n".join(low_52w_lines),
     ]
     send_telegram_message("\n".join(msg2_lines), dry_run=args.dry_run)
 
