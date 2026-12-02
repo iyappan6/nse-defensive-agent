@@ -274,33 +274,9 @@ def fetch_live_position_mark(db_label: str, currency: str, row: sqlite3.Row, cha
 
         live_mark = round(max(-net_long if is_credit else net_long, 0.05), 2)
     else:
-        ch = None
-        if exp and not ticker.startswith("^"):
-            cache_key = (ticker, exp)
-            if cache_key not in chain_cache:
-                try:
-                    chain_cache[cache_key] = yf.Ticker(ticker).option_chain(exp)
-                except Exception:
-                    chain_cache[cache_key] = None
-            ch = chain_cache[cache_key]
-
         strike = float(pick_first(row, ["strike"], 0.0) or 0.0)
-        sym = str(pick_first(row, ["contract_symbol", "symbol"], "") or "")
-        live_mark = None
-
-        if ch is not None:
-            df = ch.calls if is_call else ch.puts
-            if df is not None and not df.empty:
-                match = df[df["contractSymbol"] == sym] if sym else pd.DataFrame()
-                opt_row = match.iloc[0] if not match.empty else df.loc[(df["strike"] - strike).abs().idxmin()]
-                live_mark = resolve_row_price(opt_row, entry if entry > 0 else 1.0)
-
-        if live_mark is None and strike > 0:
-            spot, vix = get_spot_and_vix(ticker, currency, spx_ctx)
-            live_mark = bs_theoretical_price(spot, strike, dte, vix, is_call)
-
-        if live_mark is None:
-            live_mark = round(max(entry, 0.05), 2)
+        spot, vix = get_spot_and_vix(ticker, currency, spx_ctx)
+        live_mark = bs_theoretical_price(spot, strike, dte, vix, is_call) if strike > 0 else round(max(entry, 0.05), 2)
 
     if is_credit:
         unreal_val = (entry - live_mark) * contracts * multiplier
@@ -314,7 +290,7 @@ def fetch_live_position_mark(db_label: str, currency: str, row: sqlite3.Row, cha
 
 def render_market_block(market: str, currency: str, open_lines: list[str], closed_rows: list[tuple[str, str]], stats: dict) -> str:
     cs = curr_sym(currency)
-    start_cap = STARTING_CAPITAL_INR if currency == "INR" else STARTING_CAPITAL
+    start_cap = STARTING_CAPITAL_INR if currency == "INR" else STARTING_CAPITAL_USD
     closed_cnt = stats["closed"]
     wins_cnt = stats["wins"]
     win_rate = round((wins_cnt / closed_cnt) * 100.0, 1) if closed_cnt > 0 else 0.0
