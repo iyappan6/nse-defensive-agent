@@ -15,21 +15,28 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 EST = ZoneInfo("America/New_York")
 STARTING_CAPITAL = 5000.0
+STARTING_CAPITAL_INR = 100000.0
 CONTRACT_MULTIPLIER = 100
+INR_LOT_SIZE = 65
 RISK_FREE_RATE = 0.042
 
 BASE_DIR = Path(__file__).resolve().parent
 
 DATABASES = [
-    {"label": "Multi-Leg", "path": str(BASE_DIR / "multileg_trades.db")},
-    {"label": "Paper Trades", "path": str(BASE_DIR / "paper_trades.db")},
-    {"label": "Single-Leg", "path": str(BASE_DIR / "single_leg_trades.db")},
-    {"label": "SPX Multi-Leg", "path": str(BASE_DIR / "spx_trades.db")},
+    {"label": "Multi-Leg", "table": "trades", "currency": "USD", "path": str(BASE_DIR / "multileg_trades.db")},
+    {"label": "Paper Trades", "table": "trades", "currency": "USD", "path": str(BASE_DIR / "paper_trades.db")},
+    {"label": "Single-Leg", "table": "trades", "currency": "USD", "path": str(BASE_DIR / "single_leg_trades.db")},
+    {"label": "SPX Multi-Leg", "table": "trades", "currency": "USD", "path": str(BASE_DIR / "spx_trades.db")},
+    {"label": "Intraday Stocks", "table": "stock_trades", "currency": "INR", "path": str(BASE_DIR / "intraday_stock_trades.db")},
 ]
 
 
 def esc(val) -> str:
     return html.escape(str(val), quote=False) if val is not None else ""
+
+
+def curr_sym(currency: str) -> str:
+    return "₹" if currency == "INR" else "$"
 
 
 def send_telegram(msg: str):
@@ -89,9 +96,19 @@ def bs_theoretical_price(spot: float, strike: float, dte: int, vix_val: float, i
     return round(max(float(val), 0.05), 2)
 
 
+def get_latest_close(symbol: str, market_cache: dict) -> float | None:
+    if symbol not in market_cache:
+        hist = yf.Ticker(symbol).history(period="2d", interval="5m")
+        closes = hist["Close"].dropna() if (hist is not None and not hist.empty and "Close" in hist) else pd.Series(dtype=float)
+        market_cache[symbol] = float(closes.iloc[-1]) if not closes.empty else None
+    return market_cache[symbol]
+
+
 def infer_ticker(db_label: str, row: sqlite3.Row) -> str:
-    raw = str(pick_first(row, ["ticker"], "") or "").strip().upper()
-    if raw:
+    raw = str(pick_first(row, ["ticker", "symbol"], "") or "").strip().upper()
+    if db_label == "Intraday Stocks":
+        return raw if raw else "RELIANCE.NS"
+    if raw and not raw.startswith(("NIFTY_", "BULL_CALL_", "BEAR_PUT_", "STRANGLE_", "IC_", "IBF_")):
         return raw
     if db_label == "SPX Multi-Leg":
         return "^SPX"
@@ -110,10 +127,9 @@ def infer_ticker(db_label: str, row: sqlite3.Row) -> str:
 def get_spot_and_vix(underlying: str, spx_ctx: dict) -> tuple[float, float]:
     key = f"spot_{underlying}"
     if key not in spx_ctx:
-        hist = yf.Ticker(underlying).history(period="2d", interval="5m")
-        closes = hist["Close"].dropna() if (hist is not None and not hist.empty and "Close" in hist) else pd.Series(dtype=float)
+        live = get_latest_close(underlying, spx_ctx)
         default_spot = 25850.0 if underlying == "^NSEI" else (6000.0 if underlying in ("^SPX", "^GSPC") else 200.0)
-        spx_ctx[key] = float(closes.iloc[-1]) if not closes.empty else default_spot
+        spx_ctx[key] = float(live) if live is not None else default_spot
     if "vix" not in spx_ctx:
         vix_sym = "^INDIAVIX" if underlying == "^NSEI" else "^VIX"
         vhist = yf.Ticker(vix_sym).history(period="2d", interval="15m")
@@ -134,7 +150,15 @@ def parse_dte(exp: str) -> int:
     return 2
 
 
-def format_contract_label(row: sqlite3.Row) -> str:
+def format_contract_label(db_label: str, row: sqlite3.Row) -> str:
+    if db_label == "Intraday Stocks":
+        sym = str(pick_first(row, ["symbol"], "STOCK"))
+        side = str(pick_first(row, ["side"], "BUY"))
+        qty = int(pick_first(row, ["qty"], 1) or 1)
+        pat = str(pick_first(row, ["chart_pattern"], "") or "")
+        pat_tag = f" [{pat}]" if pat and pat != "NONE" else ""
+        return f"{side} {qty}x {sym}{pat_tag}"
+
     name = pick_first(row, ["structure_name", "contract_symbol", "symbol"])
     if name:
         side = pick_first(row, ["side"], "")
@@ -147,9 +171,25 @@ def format_contract_label(row: sqlite3.Row) -> str:
     return f"{ticker} {exp} ${strike} {opt_type}".strip()
 
 
-def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict, spx_ctx: dict) -> tuple[float, float, float]:
-    """Returns (live_mark, unrealized_pnl_usd, unrealized_pnl_pct) with chain + BS fallback."""
+def fetch_live_position_mark(db_label: str, currency: str, row: sqlite3.Row, chain_cache: dict, spx_ctx: dict) -> tuple[float, float, float]:
+    """Returns (live_mark, unrealized_pnl, unrealized_pnl_pct) in the ledger's currency."""
     entry = float(pick_first(row, ["entry_price", "credit_received", "fill_price"], 0.0) or 0.0)
+
+    if db_label == "Intraday Stocks":
+        sym = infer_ticker(db_label, row)
+        qty = int(pick_first(row, ["qty"], 1) or 1)
+        side = str(pick_first(row, ["side"], "BUY") or "BUY").upper()
+        spot = get_latest_close(sym, spx_ctx)
+        live_mark = round(float(spot), 2) if spot is not None else round(max(entry, 0.05), 2)
+        if side == "SHORT":
+            unreal = (entry - live_mark) * qty
+            unreal_pct = ((entry - live_mark) / entry) * 100.0 if entry > 0 else 0.0
+        else:
+            unreal = (live_mark - entry) * qty
+            unreal_pct = ((live_mark - entry) / entry) * 100.0 if entry > 0 else 0.0
+        return live_mark, round(unreal, 2), round(unreal_pct, 1)
+
+    multiplier = INR_LOT_SIZE if currency == "INR" else CONTRACT_MULTIPLIER
     contracts = int(pick_first(row, ["contracts", "qty"], 1) or 1)
     exp = str(pick_first(row, ["expiry_date", "expiration"], "") or "").strip()
     ticker = infer_ticker(db_label, row)
@@ -227,96 +267,109 @@ def fetch_live_position_mark(db_label: str, row: sqlite3.Row, chain_cache: dict,
             live_mark = round(max(entry, 0.05), 2)
 
     if is_credit:
-        unreal_usd = (entry - live_mark) * contracts * CONTRACT_MULTIPLIER
+        unreal_val = (entry - live_mark) * contracts * multiplier
         unreal_pct = ((entry - live_mark) / entry) * 100.0 if entry > 0 else 0.0
     else:
-        unreal_usd = (live_mark - entry) * contracts * CONTRACT_MULTIPLIER
+        unreal_val = (live_mark - entry) * contracts * multiplier
         unreal_pct = ((live_mark - entry) / entry) * 100.0 if entry > 0 else 0.0
 
-    return live_mark, round(unreal_usd, 2), round(unreal_pct, 1)
+    return live_mark, round(unreal_val, 2), round(unreal_pct, 1)
 
 
 def build_and_send_summary():
     open_lines = []
     closed_rows = []
-    total_realized_pnl = 0.0
-    total_unrealized_pnl = 0.0
-    total_wins = 0
-    total_closed = 0
+    totals = {
+        "USD": {"realized": 0.0, "unrealized": 0.0, "wins": 0, "closed": 0},
+        "INR": {"realized": 0.0, "unrealized": 0.0, "wins": 0, "closed": 0},
+    }
     chain_cache = {}
     spx_ctx = {}
 
     for db in DATABASES:
         db_path = db["path"]
+        table_name = db["table"]
+        currency = db["currency"]
+        cs = curr_sym(currency)
+
         if not os.path.exists(db_path):
             print(f"[DB Skip] Missing: {db_path}")
             continue
 
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
-        cols = get_table_columns(conn, "trades")
+        cols = get_table_columns(conn, table_name)
         if not cols or "status" not in cols:
             conn.close()
             continue
 
         pnl_col = "pnl_usd" if "pnl_usd" in cols else ("pnl" if "pnl" in cols else None)
 
-        opens = conn.execute("SELECT * FROM trades WHERE status = 'OPEN' ORDER BY id DESC").fetchall()
+        opens = conn.execute(f"SELECT * FROM {table_name} WHERE status = 'OPEN' ORDER BY id DESC").fetchall()
         for r in opens:
-            contract = format_contract_label(r)
+            contract = format_contract_label(db["label"], r)
             entry = float(pick_first(r, ["entry_price", "credit_received", "fill_price"], 0.0) or 0.0)
             target = float(pick_first(r, ["target_price", "target_buyback"], 0.0) or 0.0)
             stop_loss = float(pick_first(r, ["stop_loss", "stop_loss_price"], 0.0) or 0.0)
-            exp = str(pick_first(r, ["expiry_date", "expiration"], "N/A") or "N/A")
+            exp = str(pick_first(r, ["expiry_date", "expiration"], "INTRADAY" if db["label"] == "Intraday Stocks" else "N/A") or "N/A")
 
-            live_mark, unreal_usd, unreal_pct = fetch_live_position_mark(db["label"], r, chain_cache, spx_ctx)
-            total_unrealized_pnl += unreal_usd
-            pnl_icon = "🟢" if unreal_usd >= 0 else "🔴"
-            mark_str = f"Live: <b>${live_mark:.2f}</b> | Unrealized: {pnl_icon} <b>${unreal_usd:+,.2f} ({unreal_pct:+.1f}%)</b>"
+            live_mark, unreal_val, unreal_pct = fetch_live_position_mark(db["label"], currency, r, chain_cache, spx_ctx)
+            totals[currency]["unrealized"] += unreal_val
+            pnl_icon = "🟢" if unreal_val >= 0 else "🔴"
+            mark_str = f"Live: <b>{cs}{live_mark:.2f}</b> | Unrealized: {pnl_icon} <b>{cs}{unreal_val:+,.2f} ({unreal_pct:+.1f}%)</b>"
 
             open_lines.append(
                 f"• <b>[{esc(db['label'])}]</b> {esc(contract)}\n"
-                f"  Entry: ${entry:.2f} | {mark_str}\n"
-                f"  Target: ${target:.2f} | Stop: ${stop_loss:.2f} | Exp: <code>{esc(exp)}</code>"
+                f"  Entry: {cs}{entry:.2f} | {mark_str}\n"
+                f"  Target: {cs}{target:.2f} | Stop: {cs}{stop_loss:.2f} | Exp: <code>{esc(exp)}</code>"
             )
 
-        closed = conn.execute("SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY id DESC LIMIT 10").fetchall()
+        closed = conn.execute(f"SELECT * FROM {table_name} WHERE status = 'CLOSED' ORDER BY id DESC LIMIT 10").fetchall()
         if pnl_col:
             stats = conn.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(CASE WHEN {pnl_col} > 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM({pnl_col}), 0) FROM trades WHERE status = 'CLOSED'"
+                f"SELECT COUNT(*), COALESCE(SUM(CASE WHEN {pnl_col} > 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM({pnl_col}), 0) FROM {table_name} WHERE status = 'CLOSED'"
             ).fetchone()
-            total_closed += int(stats[0])
-            total_wins += int(stats[1])
-            total_realized_pnl += float(stats[2])
+            totals[currency]["closed"] += int(stats[0])
+            totals[currency]["wins"] += int(stats[1])
+            totals[currency]["realized"] += float(stats[2])
         else:
-            total_closed += len(closed)
+            totals[currency]["closed"] += len(closed)
         conn.close()
 
         for r in closed:
-            contract = format_contract_label(r)
+            contract = format_contract_label(db["label"], r)
             pnl = float(pick_first(r, ["pnl_usd", "pnl"], 0.0) or 0.0)
             entry = float(pick_first(r, ["entry_price", "credit_received", "fill_price"], 0.0) or 0.0)
+            mult = float(pick_first(r, ["qty"], 1.0) or 1.0) if db["label"] == "Intraday Stocks" else float(CONTRACT_MULTIPLIER)
             reason = str(pick_first(r, ["exit_reason"], "CLOSED") or "CLOSED")
             exit_ts = str(pick_first(r, ["exit_timestamp", "timestamp"], "") or "")
-            pnl_pct = (pnl / (entry * 100.0) * 100.0) if entry > 0 else 0.0
+            pnl_pct = (pnl / (entry * mult) * 100.0) if (entry > 0 and mult > 0) else 0.0
             icon = "✅" if pnl >= 0 else "❌"
             closed_rows.append((
                 exit_ts,
                 f"{icon} <b>[{esc(db['label'])}]</b> {esc(contract)} — "
-                f"<b>${pnl:+,.2f} ({pnl_pct:+.1f}%)</b> [{esc(reason)}]"
+                f"<b>{cs}{pnl:+,.2f} ({pnl_pct:+.1f}%)</b> [{esc(reason)}]"
             ))
 
     closed_rows.sort(key=lambda x: x[0], reverse=True)
-    win_rate = round((total_wins / total_closed) * 100.0, 1) if total_closed > 0 else 0.0
-    net_equity = round(STARTING_CAPITAL + total_realized_pnl + total_unrealized_pnl, 2)
+
+    usd_closed = totals["USD"]["closed"]
+    usd_wr = round((totals["USD"]["wins"] / usd_closed) * 100.0, 1) if usd_closed > 0 else 0.0
+    usd_equity = round(STARTING_CAPITAL + totals["USD"]["realized"] + totals["USD"]["unrealized"], 2)
+
+    inr_closed = totals["INR"]["closed"]
+    inr_wr = round((totals["INR"]["wins"] / inr_closed) * 100.0, 1) if inr_closed > 0 else 0.0
+    inr_equity = round(STARTING_CAPITAL_INR + totals["INR"]["realized"] + totals["INR"]["unrealized"], 2)
+
     now_str = datetime.now(EST).strftime("%Y-%m-%d %H:%M EST")
 
     msg = (
-        f"📊 <b>[LIVE OPTIONS PORTFOLIO — BOUGHT &amp; SOLD]</b>\n"
+        f"📊 <b>[LIVE PORTFOLIO — OPTIONS &amp; INTRADAY STOCKS]</b>\n"
         f"<b>As of:</b> {now_str}\n"
-        f"<b>Net Equity ($5k Start):</b> <b>${net_equity:,.2f}</b>\n"
-        f"<b>Unrealized P&amp;L:</b> <b>${total_unrealized_pnl:+,.2f}</b> | "
-        f"<b>Realized P&amp;L:</b> <b>${total_realized_pnl:+,.2f}</b> ({win_rate}% Win Rate, {total_wins}/{total_closed})\n\n"
+        f"<b>USD Equity ($5k Start):</b> <b>${usd_equity:,.2f}</b> | Unrealized: <b>${totals['USD']['unrealized']:+,.2f}</b> | "
+        f"Realized: <b>${totals['USD']['realized']:+,.2f}</b> ({usd_wr}% WR, {totals['USD']['wins']}/{usd_closed})\n"
+        f"<b>INR Equity (₹100k Start):</b> <b>₹{inr_equity:,.2f}</b> | Unrealized: <b>₹{totals['INR']['unrealized']:+,.2f}</b> | "
+        f"Realized: <b>₹{totals['INR']['realized']:+,.2f}</b> ({inr_wr}% WR, {totals['INR']['wins']}/{inr_closed})\n\n"
         f"🟢 <b>OPEN / BOUGHT POSITIONS ({len(open_lines)}):</b>\n"
         + ("\n".join(open_lines) if open_lines else "• No open positions currently held.")
         + "\n\n"
