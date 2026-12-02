@@ -2,9 +2,9 @@ name: SPX 0-DTE Multi-Leg Paper Agent
 
 on:
   schedule:
-    # Every 5 minutes Mon-Fri from 14:00 to 21:55 UTC
-    # Covers 9:00 AM - 4:55 PM ET across EST (UTC-5) and EDT (UTC-4)
-    - cron: '*/5 14-21 * * 1-5'
+    # Triggers every 25 minutes Mon-Fri from 14:00 to 21:35 UTC
+    # Each job loops 5 times (every 5 mins) for continuous coverage with zero pip startup delay
+    - cron: '*/25 14-21 * * 1-5'
   workflow_dispatch:
     inputs:
       test_mode:
@@ -26,7 +26,7 @@ concurrency:
 jobs:
   run-spx-multileg:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 28
 
     steps:
       - name: Checkout repository
@@ -43,9 +43,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --upgrade -r requirements.txt
-          python -c "import six, mplfinance, yfinance, pandas, numpy, requests; print('Dependencies verified: six, mplfinance, yfinance, pandas, numpy, requests')"
+          python -c "import six, mplfinance, yfinance, pandas, numpy, requests; print('Dependencies verified')"
 
-      - name: Run SPX Multi-Leg Agent
+      - name: Run SPX Multi-Leg Agent (Continuous 5-Min Loop)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -53,7 +53,13 @@ jobs:
           if [ "${{ github.event.inputs.test_mode }}" = "true" ]; then
             python spx_multileg_agent.py --test
           else
-            python spx_multileg_agent.py
+            for i in 1 2 3 4 5; do
+              echo "=== Cycle $i/5 at $(date -u '+%H:%M:%S UTC') ==="
+              python spx_multileg_agent.py
+              if [ "$i" -lt 5 ]; then
+                sleep 300
+              fi
+            done
           fi
 
       - name: Commit and push updated SQLite database
