@@ -1,0 +1,91 @@
+name: NSE Intraday Stock Agent
+
+on:
+  schedule:
+    # Every 5 minutes during NSE market hours (09:15-15:25 IST = 03:45-09:55 UTC, Mon-Fri)
+    - cron: "45,50,55 3 * * 1-5"
+    - cron: "*/5 4-9 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: burst (5m check) or test (single scan)"
+        required: false
+        default: "burst"
+        type: choice
+        options:
+          - burst
+          - test
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nse-intraday-stock-agent
+  cancel-in-progress: false
+
+jobs:
+  trade-nse-stocks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check
+        run: python -m py_compile nse_intraday_stock_agent.py
+
+      - name: Run NSE intraday stock agent
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_HOLD_ALERTS: "false"
+        run: |
+          if [ "${{ inputs.mode }}" = "test" ]; then
+            python nse_intraday_stock_agent.py --test
+          else
+            python nse_intraday_stock_agent.py --burst-minutes 5
+          fi
+
+      - name: Commit updated intraday_stock_trades.db
+        run: |
+          set -e
+          mkdir -p "$(dirname intraday_stock_trades.db)"
+          if [ ! -f "intraday_stock_trades.db" ]; then
+            echo "intraday_stock_trades.db not found; skipping commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "${{ github.ref_name }}" || true
+          git add intraday_stock_trades.db
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update intraday_stock_trades.db [skip ci]"
+            git push
+          else
+            echo "No changes to intraday_stock_trades.db"
+          fi
+
+      - name: Run portfolio summary after 09:55 UTC on weekdays
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -e
+          now_hm=$(date -u +%H%M)
+          dow=$(date -u +%u)
+          if [ "$dow" -ge 1 ] && [ "$dow" -le 5 ] && [ "$now_hm" -ge "0955" ]; then
+            python portfolio_summary.py
+          else
+            echo "Skipping portfolio summary (UTC time: $now_hm, weekday: $dow; runs after 09:55 UTC Mon-Fri)."
+          fi
