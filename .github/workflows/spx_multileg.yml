@@ -48,16 +48,25 @@ jobs:
           pip install --upgrade -r requirements.txt
           python -c "import six, mplfinance, yfinance, pandas, numpy, requests; print('Dependencies verified')"
 
-      - name: Run SPX Multi-Leg Scanner 15m Burst
+      - name: Run SPX Multi-Leg Scanner (3x 5-Min Cycles)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          set -u
           if [ "${{ github.event.inputs.test_mode }}" == "true" ]; then
             python -u spx_multileg_agent.py --test
           else
-            python -u spx_multileg_agent.py --burst-minutes 15
+            for i in 1 2 3; do
+              echo "=== Cycle $i/3 at $(date -u '+%H:%M:%S UTC') ==="
+              if ! python -u spx_multileg_agent.py; then
+                echo "Warning: Cycle $i exited with non-zero status; continuing loop."
+              fi
+              if [ "$i" -lt 3 ]; then
+                sleep 300
+              fi
+            done
           fi
 
       - name: Commit and push spx_trades.db safely
