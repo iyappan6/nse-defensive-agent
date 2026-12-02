@@ -1,680 +1,662 @@
-import io
-import os
-import html
-import json
-import time
-import socket
-import sqlite3
+from __future__ import annotations
+
 import argparse
-import requests
+from dataclasses import dataclass
+from datetime import datetime, time, timezone
+import math
+import os
+from pathlib import Path
+import sqlite3
+import time as pytime
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
-import mplfinance as mpf
-import matplotlib.pyplot as plt
-from scipy.stats import norm
-from datetime import datetime, time as dt_time
-from zoneinfo import ZoneInfo
-from pydantic import BaseModel, Field
-from google import genai
-from google.genai import types
 
-socket.setdefaulttimeout(15)
+# --- Paths & Session Configuration ---
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "single_leg_trades.db"
 
-# ==========================================
-# 1. CONFIGURATION ($5,000 VIRTUAL CAPITAL)
-# ==========================================
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+# Default US/Eastern session; switch to ZoneInfo("Asia/Kolkata") if running Nifty
+SESSION_TZ = ZoneInfo("America/New_York")
+EOD_NO_NEW_ENTRY_TIME = time(15, 30)
+EOD_FORCE_CLOSE_TIME = time(15, 50)
+MARKET_CLOSE_TIME = time(16, 0)
 
-EST = ZoneInfo("America/New_York")
-STARTING_CAPITAL = 5000.0
-MAX_LONG_PREMIUM_USD = 1250.0      # Max $1,250 (25% of $5k) per single-leg BUY_CALL / BUY_PUT
-MAX_CSP_COLLATERAL_USD = 4000.0    # Max $4,000 (80% of $5k) per single-leg SHORT_PUT (stocks <= $40)
-MAX_CSP_STOCK_PRICE = 40.0
-CONTRACT_MULTIPLIER = 100
-NUM_CONTRACTS = 1
-RISK_FREE_RATE = 0.042
+# --- Market, Chart & Risk Constants ---
+UNDERLYING_TICKER = "^GSPC"
+MIN_SIGNAL_CONFIDENCE = 74.0
+MIN_ADX_TREND = 20.0
+RISK_FREE_RATE = 0.045
+IMPLIED_VOL_DEFAULT = 0.16
 
-# Minimum AI confidence level required to open a trade (0-100)
-MIN_AI_CONFIDENCE = 65
+BASE_STOP_LOSS_PCT = -20.0
+PROFIT_TARGET_PCT = 50.0
 
-# Focused 10-Stock High-Liquidity Watchlist (Prevents GitHub Actions Yahoo 429 rate-limits)
-WATCHLIST_STOCKS = [
-    "AMD", "DELL", "NVDA", "TSLA", "PLTR", "AAPL", "META", "INTC", "SOFI", "F"
-]
+BREAKEVEN_TRIGGER_PCT = 15.0
+LOCK_PROFIT_TRIGGER_PCT = 25.0
+LOCK_PROFIT_FLOOR_PCT = 10.0
+TRAIL_STEP_PCT = 10.0
 
-MIN_DTE = 2
-MAX_DTE = 16
-TARGET_LONG_DELTA = 0.32
-TARGET_SHORT_DELTA = 0.22
-MAX_DELTA_DEVIATION = 0.16
+STALL_EXIT_MINUTES = 15.0
+STALL_MIN_PNL_PCT = 5.0
 
-# Asymmetric Risk Management (Wins +35% vs -20% Stop + +12% Breakeven Lock)
-LONG_TARGET_PCT = 0.35
-LONG_SL_PCT = 0.20
-BREAKEVEN_LOCK_PCT = 0.12
-TRAIL_TRIGGER_PCT = 0.20
-TRAIL_STEP_PCT = 0.06
-
-SHORT_TARGET_DECAY_PCT = 0.50
-SHORT_SL_MULT = 2.00
-
+MAX_CONSECUTIVE_LOSSES_PER_DAY = 2
+SAME_DIRECTION_COOLDOWN_MINUTES = 30.0
 MAX_TRADES_PER_DAY = 3
-POST_SL_COOLDOWN_MINS = 15
-DB_PATH = "single_leg_trades.db"
 
-OPEN_TRADE_POLL_SECS = 60
-ENTRY_SCAN_BAR_SECS = 300
 
-FALLBACK_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-]
+@dataclass
+class TradeSignal:
+    symbol: str
+    side: str          # "CALL" or "PUT"
+    entry_price: float
+    qty: int = 1
+    confidence: float = 0.0
 
-client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-# ==========================================
-# 2. TELEGRAM & YFINANCE HELPERS
-# ==========================================
-def esc(text) -> str:
-    return html.escape(str(text), quote=False) if text is not None else ""
+def _session_now(now_dt: datetime | None = None) -> datetime:
+    base = now_dt or datetime.now(timezone.utc)
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=SESSION_TZ)
+    return base.astimezone(SESSION_TZ)
 
-def flatten_yf_df(df: pd.DataFrame) -> pd.DataFrame:
-    if df is not None and not df.empty and isinstance(df.columns, pd.MultiIndex):
-        df = df.copy()
-        df.columns = df.columns.get_level_values(0)
-    return df
 
-def send_telegram(msg: str, photo_bytes: bytes = None):
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram secrets missing; printing locally:\n" + msg, flush=True)
-        return
+def _parse_iso_dt(raw_ts: str | None) -> datetime | None:
+    if not raw_ts:
+        return None
+    dt = datetime.fromisoformat(str(raw_ts))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=SESSION_TZ)
+    return dt.astimezone(SESSION_TZ)
 
-    base_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-    if photo_bytes:
-        try:
-            resp = requests.post(
-                f"{base_url}/sendPhoto",
-                data={"chat_id": TELEGRAM_CHAT_ID, "caption": msg[:1020], "parse_mode": "HTML"},
-                files={"photo": ("single_leg_chart.png", photo_bytes, "image/png")},
-                timeout=15,
-            )
-            resp.raise_for_status()
-            if len(msg) > 1020:
-                send_telegram(msg, photo_bytes=None)
-            return
-        except Exception as e:
-            print(f"sendPhoto fallback ({e})", flush=True)
 
-    for chunk in [msg[i:i + 3900] for i in range(0, len(msg), 3900)]:
-        try:
-            requests.post(
-                f"{base_url}/sendMessage",
-                json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True},
-                timeout=12,
-            ).raise_for_status()
-        except Exception as e:
-            print(f"sendMessage failed: {e}", flush=True)
+def normalize_side(side: str) -> str:
+    s = (side or "").strip().upper()
+    if s in {"CALL", "CE", "C"}:
+        return "CALL"
+    if s in {"PUT", "PE", "P"}:
+        return "PUT"
+    return s
 
-# ==========================================
-# 3. SQLITE VIRTUAL LEDGER ($5,000 ACCOUNT)
-# ==========================================
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def black_scholes_option_price(
+    spot: float,
+    strike: float,
+    dte_minutes: float,
+    side: str,
+    iv: float = IMPLIED_VOL_DEFAULT,
+    rate: float = RISK_FREE_RATE,
+) -> float:
+    t = max(dte_minutes, 1.0) / (252.0 * 390.0)
+    vol_sqrt_t = iv * math.sqrt(t)
+    d1 = (math.log(max(spot, 1e-6) / max(strike, 1e-6)) + (rate + 0.5 * iv * iv) * t) / vol_sqrt_t
+    d2 = d1 - vol_sqrt_t
+
+    if normalize_side(side) == "CALL":
+        price = spot * _norm_cdf(d1) - strike * math.exp(-rate * t) * _norm_cdf(d2)
+    else:
+        price = strike * math.exp(-rate * t) * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+    return round(max(price, 0.05), 2)
+
+
+def _extract_strike_from_symbol(symbol: str, fallback_spot: float) -> float:
+    digits = "".join(ch for ch in symbol if ch.isdigit())
+    return float(digits) if digits else round(fallback_spot / 5.0) * 5
+
+
+def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS trades (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT,
-            exit_timestamp TEXT,
-            ticker TEXT,
-            contract_symbol TEXT,
-            trend_regime TEXT,
-            action TEXT,
-            side TEXT,
-            opt_type TEXT,
-            strike REAL,
-            expiry_date TEXT,
-            dte INTEGER,
-            contracts INTEGER,
-            entry_price REAL,
-            peak_price REAL,
-            stop_loss REAL,
-            target_price REAL,
-            capital_required_usd REAL,
-            breakeven_price REAL,
-            iv_pct REAL,
-            delta REAL,
-            theta REAL,
-            preexit_alerted INTEGER DEFAULT 0,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            qty INTEGER NOT NULL DEFAULT 1,
+            entry_price REAL NOT NULL,
             exit_price REAL,
-            pnl_usd REAL,
-            status TEXT,
+            pnl REAL,
+            pnl_pct REAL,
+            status TEXT NOT NULL DEFAULT 'OPEN',
             exit_reason TEXT,
-            ai_confidence INTEGER,
-            ai_reasoning TEXT
+            lock_stage INTEGER NOT NULL DEFAULT 0,
+            active_stop_pct REAL NOT NULL DEFAULT -20.0,
+            opened_at TEXT NOT NULL,
+            closed_at TEXT
         )
-    """)
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
-    if "ai_confidence" not in cols:
-        conn.execute("ALTER TABLE trades ADD COLUMN ai_confidence INTEGER")
+        """
+    )
     conn.commit()
-    conn.close()
 
-def get_virtual_balance() -> float:
-    conn = sqlite3.connect(DB_PATH)
-    realized = conn.execute("SELECT COALESCE(SUM(pnl_usd), 0) FROM trades WHERE status = 'CLOSED'").fetchone()[0]
-    conn.close()
-    return round(STARTING_CAPITAL + realized, 2)
-
-def get_locked_capital() -> float:
-    conn = sqlite3.connect(DB_PATH)
-    locked = conn.execute("SELECT COALESCE(SUM(capital_required_usd), 0) FROM trades WHERE status = 'OPEN'").fetchone()[0]
-    conn.close()
-    return round(float(locked), 2)
-
-def get_win_stats() -> tuple[int, int, float]:
-    conn = sqlite3.connect(DB_PATH)
-    total, wins = conn.execute(
-        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN pnl_usd > 0 THEN 1 ELSE 0 END), 0) FROM trades WHERE status = 'CLOSED'"
-    ).fetchone()
-    conn.close()
-    return int(wins), int(total), (round((wins / total) * 100.0, 1) if total > 0 else 0.0)
-
-def get_open_trades() -> list[dict]:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    rows = [dict(r) for r in conn.execute("SELECT * FROM trades WHERE status = 'OPEN' ORDER BY id ASC").fetchall()]
-    conn.close()
-    return rows
-
-def can_trade_ticker(ticker: str) -> tuple[bool, str]:
-    today_prefix = datetime.now(EST).strftime("%Y-%m-%d")
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    c = conn.cursor()
-
-    if c.execute("SELECT COUNT(*) FROM trades WHERE timestamp LIKE ?", (f"{today_prefix}%",)).fetchone()[0] >= MAX_TRADES_PER_DAY:
-        conn.close()
-        return False, f"Daily cap ({MAX_TRADES_PER_DAY}) reached"
-
-    if c.execute("SELECT COUNT(*) FROM trades WHERE status = 'OPEN' AND ticker = ?", (ticker,)).fetchone()[0] > 0:
-        conn.close()
-        return False, f"Already open on {ticker}"
-
-    last = c.execute(
-        "SELECT exit_timestamp, pnl_usd FROM trades WHERE status = 'CLOSED' AND timestamp LIKE ? ORDER BY id DESC LIMIT 1",
-        (f"{today_prefix}%",),
-    ).fetchone()
-    conn.close()
-
-    if last and last["exit_timestamp"] and (last["pnl_usd"] or 0) < 0:
-        last_dt = datetime.strptime(last["exit_timestamp"].replace(" EST", "").replace(" EDT", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=EST)
-        elapsed = (datetime.now(EST) - last_dt).total_seconds() / 60.0
-        if elapsed < POST_SL_COOLDOWN_MINS:
-            return False, f"Cooldown ({int(POST_SL_COOLDOWN_MINS - elapsed)}m left)"
-
-    return True, "OK"
-
-# ==========================================
-# 4. TECHNICAL TREND ENGINE (RATE-LIMIT SAFE)
-# ==========================================
-def compute_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    high, low, close = df["High"], df["Low"], df["Close"]
-    up, down = high.diff(), -low.diff()
-    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
-    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
-    tr = pd.concat([high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1 / period, adjust=False).mean()
-    plus_di = 100 * pd.Series(plus_dm, index=df.index).ewm(alpha=1 / period, adjust=False).mean() / atr
-    minus_di = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=1 / period, adjust=False).mean() / atr
-    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0)
-    return dx.ewm(alpha=1 / period, adjust=False).mean()
-
-def evaluate_ticker_trend(ticker: str) -> tuple[dict, pd.DataFrame]:
-    tk = yf.Ticker(ticker)
-    df = tk.history(period="5d", interval="5m")
-    if df is None or df.empty:
-        raise ValueError(f"Yahoo returned empty 5m history for {ticker}")
-
-    df = flatten_yf_df(df)
-    df.index = df.index.tz_localize("UTC").tz_convert(EST) if df.index.tz is None else df.index.tz_convert(EST)
-    df["trade_date"] = df.index.date
-    dates = sorted(df["trade_date"].unique())
-    pdc = float(df[df["trade_date"] == dates[-2]]["Close"].iloc[-1]) if len(dates) >= 2 else float(df["Close"].iloc[0])
-
-    tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
-    vol = df["Volume"].replace(0, 1.0)
-    df["VWAP"] = (tp * vol).groupby(df["trade_date"]).cumsum() / vol.groupby(df["trade_date"]).cumsum()
-    df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
-    df["EMA_21"] = df["Close"].ewm(span=21, adjust=False).mean()
-
-    delta = df["Close"].diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-    df["RSI_14"] = 100 - (100 / (1 + (gain / loss)))
-    df["ADX_14"] = compute_adx(df, period=14)
-
-    df = df.dropna(subset=["EMA_9", "EMA_21", "RSI_14", "ADX_14"])
-    latest = df.iloc[-1]
-    spot = round(float(latest["Close"]), 2)
-    vwap = round(float(latest["VWAP"]), 2)
-    e9, e21 = float(latest["EMA_9"]), float(latest["EMA_21"])
-    adx = round(float(latest["ADX_14"]), 1)
-    rsi = round(float(latest["RSI_14"]), 1)
-    chg_pct = round(((spot - pdc) / pdc) * 100.0, 2)
-
-    if spot > vwap and e9 > e21 and rsi <= 78:
-        regime = "UPTREND"
-        action = "BUY_CALL"
-        score = abs(chg_pct) * 4.0 + adx + 15.0
-    elif spot < vwap and e9 < e21 and rsi >= 22:
-        regime = "DOWNTREND"
-        action = "BUY_PUT"
-        score = abs(chg_pct) * 4.0 + adx + 15.0
-    elif spot <= MAX_CSP_STOCK_PRICE and rsi <= 52:
-        regime = "CSP_SUPPORT"
-        action = "SHORT_PUT"
-        score = 25.0 + (52.0 - rsi)
-    else:
-        regime = "CHOP_NO_TREND"
-        action = "HOLD"
-        score = 0.0
-
-    snap = {
-        "ticker": ticker,
-        "spot_price": spot,
-        "day_change_pct": chg_pct,
-        "vwap": vwap,
-        "ema_9": round(e9, 2),
-        "ema_21": round(e21, 2),
-        "rsi_14": rsi,
-        "adx_14": adx,
-        "regime": regime,
-        "action": action,
-        "score": round(score, 1),
+    existing_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()
     }
-    return snap, df
-
-def render_chart(df: pd.DataFrame, snap: dict) -> bytes:
-    plot_df = df.tail(60).copy()
-    apds = [
-        mpf.make_addplot(plot_df["EMA_9"], panel=0, color="#1a73e8", width=1.2),
-        mpf.make_addplot(plot_df["EMA_21"], panel=0, color="#f9ab00", width=1.2),
-        mpf.make_addplot(plot_df["VWAP"], panel=0, color="#e91e63", linestyle="--", width=1.2),
-        mpf.make_addplot(plot_df["RSI_14"], panel=1, color="#8e24aa", width=1.2, ylabel="RSI", ylim=(10, 90)),
-        mpf.make_addplot(plot_df["ADX_14"], panel=2, color="#212121", width=1.2, ylabel="ADX"),
-    ]
-    fig, _ = mpf.plot(
-        plot_df, type="candle", style="yahoo",
-        title=f"{snap['ticker']} ({snap['day_change_pct']:+.1f}%) | Spot: ${snap['spot_price']} | {snap['action']}",
-        ylabel="Price ($)", addplot=apds, panel_ratios=(4, 1.2, 1.2),
-        figratio=(11, 7), datetime_format="%H:%M", xrotation=20, returnfig=True,
-    )
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=105, bbox_inches="tight")
-    plt.close(fig)
-    buf.seek(0)
-    return buf.read()
-
-# ==========================================
-# 5. SINGLE-LEG CONTRACT PLANNER & VALIDATOR
-# ==========================================
-def bs_delta_theta(spot: float, strike: float, dte: int, iv_pct: float, opt_type: str, is_short: bool) -> tuple[float, float]:
-    T = max(dte, 0.5) / 365.0
-    sigma = max(iv_pct / 100.0, 0.18)
-    d1 = (np.log(spot / strike) + (RISK_FREE_RATE + 0.5 * sigma ** 2) * T) / (sigma * np.sqrt(T))
-    d2 = d1 - sigma * np.sqrt(T)
-    pdf_d1 = norm.pdf(d1)
-    if opt_type == "CALL":
-        delta = norm.cdf(d1)
-        theta = (-(spot * pdf_d1 * sigma) / (2 * np.sqrt(T)) - RISK_FREE_RATE * strike * np.exp(-RISK_FREE_RATE * T) * norm.cdf(d2)) / 365.0
-    else:
-        delta = norm.cdf(d1) - 1.0
-        theta = (-(spot * pdf_d1 * sigma) / (2 * np.sqrt(T)) + RISK_FREE_RATE * strike * np.exp(-RISK_FREE_RATE * T) * norm.cdf(-d2)) / 365.0
-    mult = -1.0 if is_short else 1.0
-    return round(float(mult * delta), 3), round(float(mult * theta), 3)
-
-def resolve_mark_price(row: pd.Series) -> tuple[float, float, float]:
-    bid = float(row["bid"]) if pd.notna(row.get("bid")) and float(row["bid"]) > 0 else 0.0
-    ask = float(row["ask"]) if pd.notna(row.get("ask")) and float(row["ask"]) > 0 else 0.0
-    last = float(row["lastPrice"]) if pd.notna(row.get("lastPrice")) and float(row["lastPrice"]) > 0 else 0.0
-    if bid > 0.03 and ask > bid:
-        return round(bid, 2), round(ask, 2), round((bid + ask) / 2.0, 2)
-    if last > 0.05:
-        return round(last * 0.96, 2), round(last * 1.04, 2), round(last, 2)
-    raise ValueError("No valid option quote")
-
-def plan_and_validate_single_leg(ticker: str, spot: float, action: str) -> dict:
-    tk = yf.Ticker(ticker)
-    exps = list(tk.options or ())
-    if not exps:
-        raise ValueError(f"Yahoo returned empty options chain for {ticker}")
-
-    today = datetime.now(EST).date()
-    valid_exps = [(e, (datetime.strptime(e, "%Y-%m-%d").date() - today).days) for e in exps]
-    valid_exps = [(e, d) for e, d in valid_exps if MIN_DTE <= d <= MAX_DTE]
-    if not valid_exps:
-        raise ValueError(f"No expiry in {MIN_DTE}-{MAX_DTE} DTE")
-
-    chosen_exp, chosen_dte = min(valid_exps, key=lambda x: abs(x[1] - 5))
-    is_short = action == "SHORT_PUT"
-    opt_type = "CALL" if action == "BUY_CALL" else "PUT"
-    side = "SELL" if is_short else "BUY"
-
-    if is_short and spot > MAX_CSP_STOCK_PRICE:
-        raise ValueError(f"{ticker} (${spot}) > ${MAX_CSP_STOCK_PRICE} CSP limit")
-
-    chain = tk.option_chain(chosen_exp)
-    df = chain.calls.copy() if opt_type == "CALL" else chain.puts.copy()
-    df["est_price"] = np.where(
-        (df["bid"].fillna(0) > 0.03) & (df["ask"].fillna(0) > df["bid"].fillna(0)),
-        (df["bid"] + df["ask"]) / 2.0,
-        df["lastPrice"].fillna(0),
-    )
-    candidates = df[df["est_price"] > 0.10].copy()
-    if is_short:
-        candidates = candidates[candidates["strike"] < spot * 0.99]
-    else:
-        candidates = candidates[candidates["est_price"] * CONTRACT_MULTIPLIER <= MAX_LONG_PREMIUM_USD]
-
-    if candidates.empty:
-        raise ValueError(f"No single-leg {opt_type} <= ${MAX_LONG_PREMIUM_USD:.0f}")
-
-    target_delta = TARGET_SHORT_DELTA if is_short else TARGET_LONG_DELTA
-    best_row, best_diff = None, 999.0
-    for _, r in candidates.iterrows():
-        iv_raw = r.get("impliedVolatility")
-        iv = float(iv_raw) * 100.0 if (pd.notna(iv_raw) and float(iv_raw) > 0.05) else 38.0
-        d, _ = bs_delta_theta(spot, float(r["strike"]), chosen_dte, iv, opt_type, is_short=is_short)
-        diff = abs(abs(d) - target_delta)
-        if diff <= MAX_DELTA_DEVIATION and diff < best_diff:
-            best_diff, best_row = diff, r
-
-    if best_row is None:
-        raise ValueError(f"No {opt_type} near {target_delta:.2f} Delta")
-
-    bid, ask, mid = resolve_mark_price(best_row)
-    iv_raw = best_row.get("impliedVolatility")
-    iv_pct = round(float(iv_raw) * 100.0, 1) if (pd.notna(iv_raw) and float(iv_raw) > 0.05) else 38.0
-    strike = float(best_row["strike"])
-    delta, theta = bs_delta_theta(spot, strike, chosen_dte, iv_pct, opt_type, is_short=is_short)
-
-    if is_short:
-        cap_req = round(strike * CONTRACT_MULTIPLIER * NUM_CONTRACTS, 2)
-        if cap_req > MAX_CSP_COLLATERAL_USD:
-            raise ValueError(f"Collateral ${cap_req:,.2f} > ${MAX_CSP_COLLATERAL_USD:,.2f}")
-        breakeven = round(strike - mid, 2)
-        target_price = round(max(mid * (1.0 - SHORT_TARGET_DECAY_PCT), 0.03), 2)
-        stop_loss = round(mid * SHORT_SL_MULT, 2)
-    else:
-        cap_req = round(mid * CONTRACT_MULTIPLIER * NUM_CONTRACTS, 2)
-        if cap_req > MAX_LONG_PREMIUM_USD:
-            raise ValueError(f"Cost ${cap_req:,.2f} > ${MAX_LONG_PREMIUM_USD:,.2f}")
-        breakeven = round(strike + mid, 2) if opt_type == "CALL" else round(strike - mid, 2)
-        target_price = round(mid * (1.0 + LONG_TARGET_PCT), 2)
-        stop_loss = round(mid * (1.0 - LONG_SL_PCT), 2)
-
-    return {
-        "contract_symbol": str(best_row["contractSymbol"]),
-        "side": side,
-        "opt_type": opt_type,
-        "strike": strike,
-        "expiry_date": chosen_exp,
-        "dte": chosen_dte,
-        "bid": bid,
-        "ask": ask,
-        "entry_price": mid,
-        "target_price": target_price,
-        "stop_loss": stop_loss,
-        "capital_required_usd": cap_req,
-        "breakeven_price": breakeven,
-        "iv_pct": iv_pct,
-        "delta": delta,
-        "theta": theta,
+    migrations = {
+        "lock_stage": "ALTER TABLE trades ADD COLUMN lock_stage INTEGER NOT NULL DEFAULT 0",
+        "active_stop_pct": f"ALTER TABLE trades ADD COLUMN active_stop_pct REAL NOT NULL DEFAULT {BASE_STOP_LOSS_PCT}",
+        "opened_at": "ALTER TABLE trades ADD COLUMN opened_at TEXT",
+        "closed_at": "ALTER TABLE trades ADD COLUMN closed_at TEXT",
     }
+    for col, ddl in migrations.items():
+        if col not in existing_cols:
+            conn.execute(ddl)
+    conn.commit()
+    return conn
 
-# ==========================================
-# 6. SINGLE GEMINI CALL -> CONFIDENCE LEVEL ONLY
-# ==========================================
-class AIConfidenceScore(BaseModel):
-    ai_confidence: int = Field(ge=0, le=100, description="Confidence score from 0 to 100 for this setup")
-    thesis: str = Field(description="1-sentence single-leg trend thesis")
 
-def score_candidate_with_ai(snap: dict, chart_bytes: bytes) -> AIConfidenceScore:
-    fallback_conf = int(min(92, max(65, round(snap["score"]))))
-    if not client:
-        return AIConfidenceScore(
-            ai_confidence=fallback_conf,
-            thesis=f"Technical {snap['regime']} confirmed (GEMINI_API_KEY unset).",
-        )
-
-    prompt = (
-        f"Score this single-leg {snap['action']} setup on {snap['ticker']} from 0 to 100 "
-        f"(Spot ${snap['spot_price']}, {snap['day_change_pct']:+.1f}%, VWAP ${snap['vwap']}, ADX {snap['adx_14']}, RSI {snap['rsi_14']}).\n"
-        "Calibration: 80-95 = strong clean trend; 65-79 = valid setup with minor pullback/noise; below 65 = broken trend or reversal.\n"
-        "Return ONLY ai_confidence (0-100) and a 1-sentence thesis."
+def get_open_trade(conn: sqlite3.Connection) -> dict | None:
+    row = conn.execute(
+        """
+        SELECT *
+        FROM trades
+        WHERE status = 'OPEN'
+        ORDER BY id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    if row is None:
+        return None
+    trade = dict(row)
+    trade["side"] = normalize_side(trade.get("side", ""))
+    trade["lock_stage"] = int(trade.get("lock_stage") or 0)
+    trade["active_stop_pct"] = (
+        float(trade["active_stop_pct"])
+        if trade.get("active_stop_pct") is not None
+        else BASE_STOP_LOSS_PCT
     )
-    for model_name in FALLBACK_MODELS:
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=[prompt, types.Part.from_bytes(data=chart_bytes, mime_type="image/png")],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=AIConfidenceScore,
-                    temperature=0.1,
-                ),
-            )
-            return AIConfidenceScore.model_validate_json(resp.text)
-        except Exception as e:
-            print(f"[AI score {model_name}]: {e}", flush=True)
+    return trade
 
-    return AIConfidenceScore(
-        ai_confidence=fallback_conf,
-        thesis=f"Technical {snap['regime']} confirmed (AI fallback).",
+
+def count_trades_opened_today(conn: sqlite3.Connection, now: datetime) -> int:
+    today_date = now.date()
+    rows = conn.execute("SELECT opened_at FROM trades WHERE opened_at IS NOT NULL").fetchall()
+    return sum(
+        1
+        for r in rows
+        if (dt := _parse_iso_dt(r["opened_at"])) is not None and dt.date() == today_date
     )
 
-# ==========================================
-# 7. POSITION MONITOR & MAIN EXECUTION
-# ==========================================
-def evaluate_open_trades():
-    for tr in get_open_trades():
-        try:
-            chain = yf.Ticker(tr["ticker"]).option_chain(tr["expiry_date"])
-            df = chain.calls if tr["opt_type"] == "CALL" else chain.puts
-            m = df[df["contractSymbol"] == tr["contract_symbol"]]
-            row = m.iloc[0] if not m.empty else df.loc[(df["strike"] - tr["strike"]).abs().idxmin()]
-            _, _, curr = resolve_mark_price(row)
-        except Exception:
+
+def should_force_close_eod(now: datetime) -> tuple[bool, str | None]:
+    if now.time() >= EOD_FORCE_CLOSE_TIME:
+        return True, f"EOD_FORCE_CLOSE ({now.strftime('%H:%M %Z')})"
+    return False, None
+
+
+def is_past_eod_entry_cutoff(now: datetime) -> tuple[bool, str | None]:
+    if now.time() >= EOD_NO_NEW_ENTRY_TIME:
+        return True, f"EOD_ENTRY_CUTOFF ({now.strftime('%H:%M %Z')})"
+    return False, None
+
+
+def can_enter_single_leg(
+    conn: sqlite3.Connection,
+    candidate_side: str,
+    now: datetime,
+) -> tuple[bool, str]:
+    today_date = now.date()
+    side = normalize_side(candidate_side)
+
+    if count_trades_opened_today(conn, now) >= MAX_TRADES_PER_DAY:
+        return False, f"DAILY_MAX_TRADES_REACHED ({MAX_TRADES_PER_DAY})"
+
+    rows = conn.execute(
+        """
+        SELECT side, pnl, closed_at
+        FROM trades
+        WHERE status = 'CLOSED'
+          AND closed_at IS NOT NULL
+        ORDER BY closed_at ASC, id ASC
+        """
+    ).fetchall()
+
+    consecutive_losses = 0
+    last_loss_by_side: dict[str, datetime] = {}
+
+    for r in rows:
+        closed_dt = _parse_iso_dt(r["closed_at"])
+        if closed_dt is None or closed_dt.date() != today_date:
             continue
 
-        entry = tr["entry_price"]
-        is_short = tr["side"] == "SELL"
-        sl = tr["stop_loss"]
-        target = tr["target_price"]
-        exit_reason = None
-
-        if is_short:
-            best_low = min(tr["peak_price"], curr)
-            if curr < tr["peak_price"]:
-                if (entry - best_low) / entry >= 0.25 and sl > entry:
-                    sl = entry
-                conn = sqlite3.connect(DB_PATH)
-                conn.execute("UPDATE trades SET peak_price = ?, stop_loss = ? WHERE id = ?", (best_low, sl, tr["id"]))
-                conn.commit()
-                conn.close()
-            pnl_usd = (entry - curr) * tr["contracts"] * CONTRACT_MULTIPLIER
-            pnl_pct = ((entry - curr) / entry) * 100.0
-            if curr <= target:
-                exit_reason = "50% DECAY TARGET HIT 🎯"
-            elif curr >= sl:
-                exit_reason = "BREAKEVEN EXIT 🛡️" if sl == entry else "STOP LOSS HIT 🛑"
+        norm_side = normalize_side(r["side"])
+        if float(r["pnl"] or 0.0) < 0:
+            consecutive_losses += 1
+            last_loss_by_side[norm_side] = closed_dt
         else:
-            peak = max(tr["peak_price"], curr)
-            if curr > tr["peak_price"]:
-                gain = (peak - entry) / entry
-                if gain >= TRAIL_TRIGGER_PCT:
-                    new_sl = round(peak * (1.0 - TRAIL_STEP_PCT), 2)
-                    if new_sl > sl:
-                        sl = new_sl
-                elif gain >= BREAKEVEN_LOCK_PCT and sl < entry:
-                    sl = entry
-                conn = sqlite3.connect(DB_PATH)
-                conn.execute("UPDATE trades SET peak_price = ?, stop_loss = ? WHERE id = ?", (peak, sl, tr["id"]))
-                conn.commit()
-                conn.close()
-            pnl_usd = (curr - entry) * tr["contracts"] * CONTRACT_MULTIPLIER
-            pnl_pct = ((curr - entry) / entry) * 100.0
-            if curr >= target:
-                exit_reason = "+35% TREND TARGET HIT 🎯"
-            elif curr <= sl:
-                exit_reason = "TRAILING LOCK 🔒" if sl > entry else ("BREAKEVEN EXIT 🛡️" if sl == entry else "STOP LOSS HIT (-20%) 🛑")
+            consecutive_losses = 0
 
-        if exit_reason:
-            now_str = datetime.now(EST).strftime("%Y-%m-%d %H:%M:%S EST")
-            conn = sqlite3.connect(DB_PATH)
-            conn.execute(
-                "UPDATE trades SET exit_timestamp = ?, exit_price = ?, pnl_usd = ?, status = 'CLOSED', exit_reason = ? WHERE id = ?",
-                (now_str, curr, round(pnl_usd, 2), exit_reason, tr["id"]),
+    if consecutive_losses >= MAX_CONSECUTIVE_LOSSES_PER_DAY:
+        return False, f"DAILY_STOP_2_CONSECUTIVE_LOSSES ({consecutive_losses})"
+
+    last_side_loss_dt = last_loss_by_side.get(side)
+    if last_side_loss_dt is not None:
+        elapsed_mins = (now - last_side_loss_dt).total_seconds() / 60.0
+        if elapsed_mins < SAME_DIRECTION_COOLDOWN_MINUTES:
+            remaining = SAME_DIRECTION_COOLDOWN_MINUTES - elapsed_mins
+            return False, f"SAME_DIRECTION_COOLDOWN ({side}, {remaining:.1f}m left)"
+
+    return True, "ALLOWED"
+
+
+def update_profit_lock(
+    trade: dict,
+    current_pnl_pct: float,
+    base_stop_pct: float = BASE_STOP_LOSS_PCT,
+) -> tuple[float, str | None]:
+    current_stage = int(trade.get("lock_stage") or 0)
+    active_stop_pct = float(
+        trade["active_stop_pct"]
+        if trade.get("active_stop_pct") is not None
+        else base_stop_pct
+    )
+    unlocked_event = None
+
+    if current_pnl_pct >= LOCK_PROFIT_TRIGGER_PCT:
+        extra_steps = int((current_pnl_pct - LOCK_PROFIT_TRIGGER_PCT) // TRAIL_STEP_PCT)
+        target_stage = 2 + extra_steps
+        target_floor_pct = LOCK_PROFIT_FLOOR_PCT + (extra_steps * TRAIL_STEP_PCT)
+
+        if target_stage > current_stage:
+            current_stage = target_stage
+            active_stop_pct = max(active_stop_pct, target_floor_pct)
+            unlocked_event = f"TRAIL_STAGE_{current_stage}_LOCK_+{target_floor_pct:.0f}%"
+
+    elif current_pnl_pct >= BREAKEVEN_TRIGGER_PCT and current_stage < 1:
+        current_stage = 1
+        active_stop_pct = max(active_stop_pct, 0.0)
+        unlocked_event = "BE_15_AT_0%"
+
+    trade["lock_stage"] = current_stage
+    trade["active_stop_pct"] = active_stop_pct
+    return active_stop_pct, unlocked_event
+
+
+def should_exit_on_stall(
+    trade: dict,
+    current_pnl_pct: float,
+    now: datetime,
+) -> tuple[bool, str | None]:
+    opened_dt = _parse_iso_dt(trade.get("opened_at"))
+    if opened_dt is None:
+        return False, None
+
+    elapsed_minutes = (now - opened_dt).total_seconds() / 60.0
+    lock_stage = int(trade.get("lock_stage") or 0)
+
+    if (
+        elapsed_minutes >= STALL_EXIT_MINUTES
+        and lock_stage == 0
+        and current_pnl_pct < STALL_MIN_PNL_PCT
+    ):
+        return True, f"TIME_STOP_STALL_{int(STALL_EXIT_MINUTES)}M ({current_pnl_pct:+.1f}%)"
+
+    return False, None
+
+
+def persist_lock_state(
+    conn: sqlite3.Connection,
+    trade_id: int,
+    lock_stage: int,
+    active_stop_pct: float,
+) -> None:
+    conn.execute(
+        """
+        UPDATE trades
+        SET lock_stage = ?, active_stop_pct = ?
+        WHERE id = ?
+        """,
+        (lock_stage, active_stop_pct, trade_id),
+    )
+    conn.commit()
+
+
+def open_single_leg_trade(
+    conn: sqlite3.Connection,
+    signal: TradeSignal,
+    now: datetime,
+) -> int:
+    side = normalize_side(signal.side)
+    cur = conn.execute(
+        """
+        INSERT INTO trades (
+            symbol, side, qty, entry_price, status,
+            lock_stage, active_stop_pct, opened_at
+        )
+        VALUES (?, ?, ?, ?, 'OPEN', 0, ?, ?)
+        """,
+        (
+            signal.symbol,
+            side,
+            int(signal.qty),
+            float(signal.entry_price),
+            float(BASE_STOP_LOSS_PCT),
+            now.isoformat(),
+        ),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def close_single_leg_trade(
+    conn: sqlite3.Connection,
+    trade: dict,
+    exit_price: float,
+    pnl_pct: float,
+    exit_reason: str,
+    now: datetime,
+) -> None:
+    entry_price = float(trade["entry_price"])
+    qty = int(trade.get("qty") or 1)
+    realized_pnl = (float(exit_price) - entry_price) * qty
+
+    conn.execute(
+        """
+        UPDATE trades
+        SET exit_price = ?,
+            pnl = ?,
+            pnl_pct = ?,
+            status = 'CLOSED',
+            exit_reason = ?,
+            lock_stage = ?,
+            active_stop_pct = ?,
+            closed_at = ?
+        WHERE id = ?
+        """,
+        (
+            float(exit_price),
+            float(realized_pnl),
+            float(pnl_pct),
+            exit_reason,
+            int(trade.get("lock_stage") or 0),
+            float(trade.get("active_stop_pct") or BASE_STOP_LOSS_PCT),
+            now.isoformat(),
+            int(trade["id"]),
+        ),
+    )
+    conn.commit()
+
+
+def compute_chart_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    close = out["Close"]
+    high = out["High"]
+    low = out["Low"]
+    vol = out["Volume"].replace(0, np.nan).fillna(1.0)
+
+    out["ema9"] = close.ewm(span=9, adjust=False).mean()
+    out["ema21"] = close.ewm(span=21, adjust=False).mean()
+
+    typical_price = (high + low + close) / 3.0
+    out["vwap"] = (typical_price * vol).cumsum() / vol.cumsum()
+
+    delta = close.diff()
+    gain = delta.clip(lower=0.0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    out["rsi"] = 100.0 - (100.0 / (1.0 + rs))
+
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+
+    plus_di = 100.0 * pd.Series(plus_dm, index=out.index).ewm(alpha=1 / 14, adjust=False).mean() / atr
+    minus_di = 100.0 * pd.Series(minus_dm, index=out.index).ewm(alpha=1 / 14, adjust=False).mean() / atr
+    dx = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0.0)
+    out["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
+    return out
+
+
+def detect_moving_signal(df: pd.DataFrame, now: datetime) -> TradeSignal | None:
+    if len(df) < 25:
+        return None
+
+    ind = compute_chart_indicators(df)
+    last = ind.iloc[-1]
+    prev = ind.iloc[-2]
+    recent = ind.iloc[-7:-1]
+
+    spot = float(last["Close"])
+    ema9 = float(last["ema9"])
+    ema21 = float(last["ema21"])
+    vwap = float(last["vwap"])
+    rsi = float(last["rsi"])
+    adx = float(last["adx"])
+
+    if adx < MIN_ADX_TREND:
+        print(f"[CHART REGIME] Choppy/range-bound (ADX={adx:.1f} < {MIN_ADX_TREND}); skipping.")
+        return None
+
+    recent_high = float(recent["High"].max())
+    recent_low = float(recent["Low"].min())
+
+    call_score = 0.0
+    put_score = 0.0
+
+    if ema9 > ema21 and ema9 > float(prev["ema9"]):
+        call_score += 28.0
+    if ema9 < ema21 and ema9 < float(prev["ema9"]):
+        put_score += 28.0
+
+    if spot > vwap and float(prev["Close"]) >= float(prev["vwap"]):
+        call_score += 22.0
+    if spot < vwap and float(prev["Close"]) <= float(prev["vwap"]):
+        put_score += 22.0
+
+    if spot > recent_high:
+        call_score += 25.0
+    if spot < recent_low:
+        put_score += 25.0
+
+    if 55.0 <= rsi <= 72.0:
+        call_score += 15.0
+    if 28.0 <= rsi <= 45.0:
+        put_score += 15.0
+
+    if adx >= 25.0:
+        call_score += 10.0
+        put_score += 10.0
+
+    atm_strike = round(spot / 5.0) * 5
+    close_dt = now.replace(
+        hour=MARKET_CLOSE_TIME.hour,
+        minute=MARKET_CLOSE_TIME.minute,
+        second=0,
+        microsecond=0,
+    )
+    dte_mins = max((close_dt - now).total_seconds() / 60.0, 5.0)
+
+    if call_score >= MIN_SIGNAL_CONFIDENCE and call_score > put_score:
+        premium = black_scholes_option_price(spot, atm_strike, dte_mins, "CALL")
+        return TradeSignal(
+            symbol=f"SPX_{atm_strike}C",
+            side="CALL",
+            entry_price=premium,
+            qty=1,
+            confidence=call_score,
+        )
+
+    if put_score >= MIN_SIGNAL_CONFIDENCE and put_score > call_score:
+        premium = black_scholes_option_price(spot, atm_strike, dte_mins, "PUT")
+        return TradeSignal(
+            symbol=f"SPX_{atm_strike}P",
+            side="PUT",
+            entry_price=premium,
+            qty=1,
+            confidence=put_score,
+        )
+
+    return None
+
+
+def fetch_mark_and_signal(
+    open_trade: dict | None,
+    now: datetime,
+    test_mode: bool = False,
+) -> tuple[float | None, TradeSignal | None]:
+    _ = test_mode
+    df = yf.download(
+        UNDERLYING_TICKER,
+        period="2d",
+        interval="5m",
+        progress=False,
+        auto_adjust=False,
+    )
+    if df is None or df.empty:
+        print("[WARN] Empty 5m candle data returned from yfinance.")
+        return None, None
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    spot = float(df["Close"].iloc[-1])
+    close_dt = now.replace(
+        hour=MARKET_CLOSE_TIME.hour,
+        minute=MARKET_CLOSE_TIME.minute,
+        second=0,
+        microsecond=0,
+    )
+    dte_mins = max((close_dt - now).total_seconds() / 60.0, 1.0)
+
+    if open_trade is not None:
+        strike = _extract_strike_from_symbol(str(open_trade["symbol"]), spot)
+        mark_price = black_scholes_option_price(
+            spot=spot,
+            strike=strike,
+            dte_minutes=dte_mins,
+            side=open_trade["side"],
+        )
+        return mark_price, None
+
+    return None, detect_moving_signal(df, now)
+
+
+def compute_pnl_pct(trade: dict, current_mark_price: float) -> float:
+    entry_price = float(trade["entry_price"])
+    if entry_price <= 0:
+        return 0.0
+    return ((float(current_mark_price) - entry_price) / entry_price) * 100.0
+
+
+def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mode: bool = False) -> None:
+    now = _session_now(now_dt)
+    open_trade = get_open_trade(conn)
+    mark_price, signal = fetch_mark_and_signal(open_trade=open_trade, now=now, test_mode=test_mode)
+
+    # 1. Manage open single leg first: EOD -> Profit Lock -> Target/Stop -> 15m Stall
+    if open_trade is not None and mark_price is not None:
+        pnl_pct = compute_pnl_pct(open_trade, mark_price)
+
+        eod_close, eod_reason = should_force_close_eod(now)
+        if eod_close and eod_reason:
+            close_single_leg_trade(conn, open_trade, mark_price, pnl_pct, eod_reason, now)
+            print(f"[CLOSE] id={open_trade['id']} reason={eod_reason} pnl={pnl_pct:+.1f}%")
+            open_trade = None
+        else:
+            active_stop_pct, unlocked_event = update_profit_lock(
+                open_trade,
+                current_pnl_pct=pnl_pct,
+                base_stop_pct=BASE_STOP_LOSS_PCT,
             )
-            conn.commit()
-            conn.close()
-            bal = get_virtual_balance()
-            wins, total, rate = get_win_stats()
-            icon = "✅" if pnl_usd >= 0 else "❌"
-            send_telegram(
-                f"{icon} <b>[SINGLE-LEG CLOSED — ID #{tr['id']}]</b>\n"
-                f"<b>Contract:</b> <code>{esc(tr['contract_symbol'])}</code> ({esc(tr['action'])})\n"
-                f"<b>Reason:</b> <b>{esc(exit_reason)}</b> | <b>P&amp;L:</b> <b>${pnl_usd:+,.2f} ({pnl_pct:+.1f}%)</b>\n"
-                f"<b>Win Rate:</b> <b>{rate}%</b> ({wins}/{total}) | <b>Balance:</b> <b>${bal:,.2f}</b>"
-            )
+            if unlocked_event:
+                persist_lock_state(
+                    conn,
+                    trade_id=int(open_trade["id"]),
+                    lock_stage=int(open_trade["lock_stage"]),
+                    active_stop_pct=active_stop_pct,
+                )
+                print(f"[LOCK] id={open_trade['id']} {unlocked_event} stop={active_stop_pct:+.1f}%")
 
-def run_single_cycle(test_mode: bool = False) -> bool:
-    init_db()
-    t0 = time.monotonic()
-    now_est = datetime.now(EST)
-    print(f"\n[{now_est.strftime('%Y-%m-%d %H:%M:%S EST')}] Running Rate-Limit-Safe Single-Leg Agent (test_mode={test_mode})...", flush=True)
+            stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
 
-    evaluate_open_trades()
+            if pnl_pct >= PROFIT_TARGET_PCT:
+                close_single_leg_trade(conn, open_trade, mark_price, pnl_pct, "TARGET_HIT", now)
+                print(f"[CLOSE] id={open_trade['id']} reason=TARGET_HIT pnl={pnl_pct:+.1f}%")
+                open_trade = None
+            elif pnl_pct <= active_stop_pct:
+                exit_reason = (
+                    "PROFIT_LOCK_EXIT"
+                    if active_stop_pct > 0
+                    else "BREAKEVEN_EXIT"
+                    if active_stop_pct == 0
+                    else "STOP_LOSS_EXIT"
+                )
+                close_single_leg_trade(conn, open_trade, mark_price, pnl_pct, exit_reason, now)
+                print(f"[CLOSE] id={open_trade['id']} reason={exit_reason} pnl={pnl_pct:+.1f}%")
+                open_trade = None
+            elif stall_exit and stall_reason:
+                close_single_leg_trade(conn, open_trade, mark_price, pnl_pct, stall_reason, now)
+                print(f"[CLOSE] id={open_trade['id']} reason={stall_reason} pnl={pnl_pct:+.1f}%")
+                open_trade = None
+
+    # 2. Do not open a second single leg while one remains open
+    if open_trade is not None:
+        return
+
+    # 3. Check EOD entry cutoff, signal presence, and daily/same-side loss guards
+    past_cutoff, cutoff_reason = is_past_eod_entry_cutoff(now)
+    if past_cutoff:
+        print(f"[SKIP ENTRY] {cutoff_reason}")
+        return
+
+    if signal is None:
+        return
+
+    allowed, guard_reason = can_enter_single_leg(conn, candidate_side=signal.side, now=now)
+    if not allowed:
+        print(f"[SKIP ENTRY] {normalize_side(signal.side)} blocked: {guard_reason}")
+        return
 
     if not test_mode:
-        if now_est.weekday() >= 5 or now_est.time() < dt_time(9, 40) or now_est.time() >= dt_time(15, 50):
-            return False
-
-    ranked = []
-    errors = []
-    for sym in WATCHLIST_STOCKS:
-        if not test_mode:
-            ok, reason = can_trade_ticker(sym)
-            if not ok:
-                errors.append(f"• {sym}: {reason}")
-                continue
-        try:
-            snap, df = evaluate_ticker_trend(sym)
-            if snap["action"] != "HOLD":
-                ranked.append((snap["score"], snap, df))
-            else:
-                errors.append(f"• {sym} (${snap['spot_price']}, {snap['day_change_pct']:+.1f}%): Chop/No Trend")
-            time.sleep(0.8)  # Jitter prevents GitHub Actions Yahoo 429 blocks
-        except Exception as e:
-            errors.append(f"• {sym}: Fetch error ({e})")
-
-    ranked.sort(key=lambda x: x[0], reverse=True)
-
-    for score, snap, df in ranked:
-        ticker = snap["ticker"]
-        try:
-            plan = plan_and_validate_single_leg(ticker, snap["spot_price"], snap["action"])
-            chart_bytes = render_chart(df, snap)
-            ai_res = score_candidate_with_ai(snap, chart_bytes)
-
-            if ai_res.ai_confidence < MIN_AI_CONFIDENCE:
-                errors.append(f"• {ticker}: AI Confidence {ai_res.ai_confidence}% < {MIN_AI_CONFIDENCE}% ({ai_res.thesis})")
-                print(f"[{ticker}] Skipped: AI Confidence {ai_res.ai_confidence}% < {MIN_AI_CONFIDENCE}%", flush=True)
-                continue
-
-            price_lbl = "Credit" if plan["side"] == "SELL" else "Debit"
-            pre_msg = (
-                f"⏳ <b>[STAGE 1: SINGLE-LEG PLAN — {esc(ticker)} ({snap['day_change_pct']:+.1f}%)]</b>\n"
-                f"<b>Trend:</b> {esc(snap['regime'])} | <b>AI Confidence:</b> <b>{ai_res.ai_confidence}%</b> | <b>Contract:</b> <b>{esc(plan['side'])} 1x {esc(plan['contract_symbol'])}</b> (${plan['strike']:.2f} {esc(plan['opt_type'])}, {plan['dte']} DTE)\n"
-                f"<b>Entry Mid:</b> <b>${plan['entry_price']:.2f}</b> | <b>Target:</b> ${plan['target_price']:.2f} | <b>Stop:</b> ${plan['stop_loss']:.2f}\n"
-                f"<b>Capital:</b> ${plan['capital_required_usd']:,.2f} | <b>Greeks:</b> Δ {plan['delta']:+.3f}, Θ {plan['theta']:+.3f}/d\n"
-                f"<b>Thesis:</b> {esc(ai_res.thesis)}"
-            )
-            print(pre_msg, flush=True)
-            send_telegram(pre_msg, photo_bytes=chart_bytes)
-
-            if test_mode:
-                return False
-
-            free_cash = round(get_virtual_balance() - get_locked_capital(), 2)
-            if plan["capital_required_usd"] > free_cash:
-                errors.append(f"• {ticker}: Needs ${plan['capital_required_usd']:,.2f} > free ${free_cash:,.2f}")
-                continue
-
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("""
-                INSERT INTO trades (
-                    timestamp, ticker, contract_symbol, trend_regime, action, side, opt_type,
-                    strike, expiry_date, dte, contracts, entry_price, peak_price, stop_loss,
-                    target_price, capital_required_usd, breakeven_price, iv_pct, delta, theta,
-                    status, ai_confidence, ai_reasoning
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
-            """, (
-                now_est.strftime("%Y-%m-%d %H:%M:%S EST"), ticker, plan["contract_symbol"],
-                snap["regime"], snap["action"], plan["side"], plan["opt_type"],
-                plan["strike"], plan["expiry_date"], plan["dte"], NUM_CONTRACTS, plan["entry_price"],
-                plan["entry_price"], plan["stop_loss"], plan["target_price"], plan["capital_required_usd"],
-                plan["breakeven_price"], plan["iv_pct"], plan["delta"], plan["theta"], ai_res.ai_confidence, ai_res.thesis
-            ))
-            trade_id = cur.lastrowid
-            conn.commit()
-            conn.close()
-
-            send_telegram(
-                f"🟢 <b>[STAGE 2: SINGLE-LEG OPENED — ID #{trade_id}]</b>\n"
-                f"<b>Contract:</b> <code>{esc(plan['contract_symbol'])}</code> ({esc(plan['side'])} {esc(plan['opt_type'])}) | <b>AI Confidence:</b> <b>{ai_res.ai_confidence}%</b>\n"
-                f"<b>Fill ({price_lbl}):</b> <b>${plan['entry_price']:.2f}</b> | <b>Target:</b> ${plan['target_price']:.2f} | <b>Stop:</b> ${plan['stop_loss']:.2f}"
-            )
-            return True
-        except Exception as e:
-            errors.append(f"• {ticker} ({snap['action']}): {e}")
-            print(f"[{ticker}] Plan skipped: {e}", flush=True)
-
-    elapsed = round(time.monotonic() - t0, 1)
-    if test_mode or (now_est.minute % 30) < 5:
-        wins, total, rate = get_win_stats()
-        send_telegram(
-            f"📡 <b>[SINGLE-LEG DIAGNOSTIC REPORT ({elapsed}s)]</b>\n"
-            f"<b>API Key Set:</b> {bool(GEMINI_API_KEY)} | <b>Win Rate:</b> <b>{rate}%</b> ({wins}/{total}) | <b>Free Cash:</b> ${get_virtual_balance() - get_locked_capital():,.2f}\n"
-            f"<b>Scan Details:</b>\n" + ("\n".join(errors[:8]) if errors else "• No setups found.")
+        trade_id = open_single_leg_trade(conn, signal=signal, now=now)
+        print(
+            f"[OPEN] id={trade_id} {signal.symbol} {normalize_side(signal.side)} "
+            f"@ {signal.entry_price} (conf={signal.confidence:.1f})"
         )
-    return True
 
-def run_burst_loop(burst_minutes: int = 15):
-    deadline = time.monotonic() + (burst_minutes * 60) - 20
-    while True:
-        try:
-            if not run_single_cycle(test_mode=False):
-                break
-        except Exception as e:
-            print(f"[ERROR] {e}", flush=True)
-        has_open = len(get_open_trades()) > 0
-        now_est = datetime.now(EST)
-        sleep_secs = OPEN_TRADE_POLL_SECS if has_open else max(ENTRY_SCAN_BAR_SECS - ((now_est.minute % 5) * 60 + now_est.second) + 3, 15)
-        if time.monotonic() + sleep_secs > deadline:
-            break
-        time.sleep(sleep_secs)
+
+def run_burst_loop(burst_minutes: int = 20, interval_seconds: int = 300, test_mode: bool = False) -> None:
+    conn = init_db(DB_PATH)
+    try:
+        cycles = max(1, burst_minutes * 60 // max(1, interval_seconds))
+        for idx in range(cycles):
+            run_cycle(conn, test_mode=test_mode)
+            if idx < cycles - 1 and not test_mode:
+                pytime.sleep(interval_seconds)
+    finally:
+        conn.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Single-leg trend paper trading agent")
+    parser.add_argument("--burst-minutes", type=int, default=20)
+    parser.add_argument("--interval-seconds", type=int, default=300)
+    parser.add_argument("--test", action="store_true")
+    args = parser.parse_args()
+
+    if os.environ.get("DRY_RUN") == "true":
+        args.test = True
+
+    run_burst_loop(
+        burst_minutes=args.burst_minutes,
+        interval_seconds=args.interval_seconds,
+        test_mode=args.test,
+    )
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Diagnostic-First Single-Leg Stock Options Agent ($5,000 Cap)")
-    parser.add_argument("--test", action="store_true")
-    parser.add_argument("--burst-minutes", type=int, default=15)
-    args = parser.parse_args()
-    if args.test:
-        run_single_cycle(test_mode=True)
-    else:
-        run_burst_loop(burst_minutes=args.burst_minutes)
+    main()
