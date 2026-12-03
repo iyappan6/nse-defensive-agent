@@ -1509,6 +1509,140 @@ def _notify_option_close(
     )
 
 
+def _manage_open_trade(
+    conn: sqlite3.Connection,
+    open_trade: dict,
+    now: datetime,
+) -> bool:
+    """
+    Monitors ONLY the active OPEN trade while pausing all scanning for other stocks.
+    Returns True if the trade was closed this cycle (so scanning can resume), False if still OPEN.
+    """
+    und = str(open_trade.get("underlying") or open_trade.get("symbol") or "").upper()
+    contract_sym = str(open_trade["symbol"])
+
+    print(
+        f"[ACTIVE POSITION — SCAN PAUSED] Monitoring id={open_trade['id']} "
+        f"{contract_sym} ({und} {open_trade['side']}) until closed."
+    )
+
+    mark_premium = fetch_option_exit_mark(
+        underlying=und,
+        expiry=str(open_trade.get("expiry") or ""),
+        contract_symbol=contract_sym,
+        strike=float(open_trade.get("strike") or 0.0),
+        opt_side=str(open_trade["side"]),
+    )
+    if mark_premium is None:
+        print(f"[MARK WARN] id={open_trade['id']} {contract_sym}: option quote unavailable this cycle")
+        return False
+
+    pnl_pct = compute_pnl_pct(open_trade, mark_premium)
+    print(
+        f"[OPEN MARK] id={open_trade['id']} {contract_sym} "
+        f"entry=${float(open_trade['entry_price']):.2f} mark=${mark_premium:.2f} "
+        f"pnl={pnl_pct:+.1f}% stop={float(open_trade['active_stop_pct']):+.1f}%"
+    )
+
+    eod_close, eod_reason = should_force_close_eod(now)
+    active_stop_pct, unlocked_event = update_profit_lock(
+        open_trade,
+        current_pnl_pct=pnl_pct,
+        base_stop_pct=BASE_STOP_LOSS_PCT,
+    )
+    if unlocked_event:
+        persist_lock_state(
+            conn,
+            trade_id=int(open_trade["id"]),
+            lock_stage=int(open_trade["lock_stage"]),
+            active_stop_pct=active_stop_pct,
+        )
+        print(
+            f"[LOCK] id={open_trade['id']} {contract_sym} "
+            f"{unlocked_event} stop={active_stop_pct:+.1f}%"
+        )
+
+    stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
+
+    trap_exit = False
+    trap_reason = ""
+    raw_one = yf.download(und, period="5d", interval="5m", progress=False, auto_adjust=False)
+    df_open = pd.DataFrame()
+    if raw_one is not None and not raw_one.empty:
+        if isinstance(raw_one.columns, pd.MultiIndex):
+            raw_one.columns = raw_one.columns.get_level_values(0)
+        df_open = raw_one.dropna(subset=["Close"])
+
+    if len(df_open) >= 55:
+        ind_open = compute_chart_indicators(df_open)
+        last_b = ind_open.iloc[-1]
+        prev_b = ind_open.iloc[-2]
+        spot_now = float(last_b["Close"])
+        atr_b = max(float(last_b["atr"]), 0.1)
+        dist_b = abs(spot_now - float(last_b["ema9"])) / atr_b
+        is_trap_open, raw_trap_reason = detect_reversal_or_counter_trend_trap(
+            side=open_trade["side"],
+            spot=spot_now,
+            prev_close=float(prev_b["Close"]),
+            ema9=float(last_b["ema9"]),
+            prev_ema9=float(prev_b["ema9"]),
+            ema21=float(last_b["ema21"]),
+            ema50=float(last_b["ema50"]),
+            vwap=float(last_b["vwap"]),
+            rsi=float(last_b["rsi"]),
+            prev_rsi=float(prev_b["rsi"]),
+            adx=float(last_b["adx"]),
+            plus_di=float(last_b["plus_di"]),
+            minus_di=float(last_b["minus_di"]),
+            ema9_dist_atr=dist_b,
+            ind=ind_open,
+        )
+        trap_exit = is_trap_open and (pnl_pct > 0.0 or int(open_trade.get("lock_stage") or 0) > 0)
+        trap_reason = f"TRAP_OR_REVERSAL_EXIT ({raw_trap_reason})"
+
+    close_reason_to_use: str | None = None
+    if eod_close and eod_reason:
+        close_reason_to_use = eod_reason
+    elif pnl_pct >= PROFIT_TARGET_PCT:
+        close_reason_to_use = "TARGET_HIT"
+    elif trap_exit:
+        close_reason_to_use = trap_reason
+    elif pnl_pct <= active_stop_pct:
+        close_reason_to_use = (
+            "PROFIT_LOCK_EXIT"
+            if active_stop_pct > 0
+            else "BREAKEVEN_EXIT"
+            if active_stop_pct == 0
+            else "STOP_LOSS_EXIT"
+        )
+    elif stall_exit and stall_reason:
+        close_reason_to_use = stall_reason
+
+    if not close_reason_to_use:
+        return False
+
+    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
+        conn, open_trade, mark_premium, pnl_pct, close_reason_to_use, now
+    )
+    print(
+        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
+        f"reason={close_reason_to_use} pnl={pnl_pct:+.1f}%"
+    )
+    if rca_code:
+        print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
+    _notify_option_close(
+        conn,
+        open_trade,
+        mark_premium,
+        pnl_usd,
+        pnl_pct,
+        close_reason_to_use,
+        rca_code,
+        rca_summary,
+    )
+    return True
+
+
 def run_cycle(
     conn: sqlite3.Connection,
     symbols: list[str],
@@ -1517,137 +1651,20 @@ def run_cycle(
 ) -> None:
     now = _session_now(now_dt)
     open_trade = get_open_trade(conn)
-    uoa_map = scan_unusual_options_activity(universe=symbols, now=now, top_n_stocks=TOP_UNUSUAL_STOCKS)
 
+    # 1. If a trade is already OPEN, stop scanning other stocks and manage it until closed.
     if open_trade is not None:
-        und = str(open_trade.get("underlying") or open_trade.get("symbol") or "").upper()
-        contract_sym = str(open_trade["symbol"])
-
-        mark_premium = fetch_option_exit_mark(
-            underlying=und,
-            expiry=str(open_trade.get("expiry") or ""),
-            contract_symbol=contract_sym,
-            strike=float(open_trade.get("strike") or 0.0),
-            opt_side=str(open_trade["side"]),
-        )
-        if mark_premium is None:
-            print(f"[MARK WARN] id={open_trade['id']} {contract_sym}: option quote unavailable this cycle")
+        was_closed = _manage_open_trade(conn=conn, open_trade=open_trade, now=now)
+        if not was_closed:
             return
 
-        pnl_pct = compute_pnl_pct(open_trade, mark_premium)
-        print(
-            f"[OPEN MARK] id={open_trade['id']} {contract_sym} "
-            f"entry=${float(open_trade['entry_price']):.2f} mark=${mark_premium:.2f} "
-            f"pnl={pnl_pct:+.1f}% stop={float(open_trade['active_stop_pct']):+.1f}%"
-        )
-
-        # 1. Decoupled EOD force close & stop-loss / profit-lock / target checks
-        eod_close, eod_reason = should_force_close_eod(now)
-        active_stop_pct, unlocked_event = update_profit_lock(
-            open_trade,
-            current_pnl_pct=pnl_pct,
-            base_stop_pct=BASE_STOP_LOSS_PCT,
-        )
-        if unlocked_event:
-            persist_lock_state(
-                conn,
-                trade_id=int(open_trade["id"]),
-                lock_stage=int(open_trade["lock_stage"]),
-                active_stop_pct=active_stop_pct,
-            )
-            print(
-                f"[LOCK] id={open_trade['id']} {contract_sym} "
-                f"{unlocked_event} stop={active_stop_pct:+.1f}%"
-            )
-
-        stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
-
-        # 2. Optional chart-based reversal/trap check when 55+ 5m bars are available
-        trap_exit = False
-        trap_reason = ""
-        info = uoa_map.get(und)
-        df_open = info["df_5m"] if info and info.get("df_5m") is not None else None
-        if df_open is None:
-            raw_one = yf.download(und, period="5d", interval="5m", progress=False, auto_adjust=False)
-            if raw_one is not None and not raw_one.empty:
-                if isinstance(raw_one.columns, pd.MultiIndex):
-                    raw_one.columns = raw_one.columns.get_level_values(0)
-                df_open = raw_one.dropna(subset=["Close"])
-
-        if df_open is not None and len(df_open) >= 55:
-            ind_open = compute_chart_indicators(df_open)
-            last_b = ind_open.iloc[-1]
-            prev_b = ind_open.iloc[-2]
-            spot_now = float(last_b["Close"])
-            atr_b = max(float(last_b["atr"]), 0.1)
-            dist_b = abs(spot_now - float(last_b["ema9"])) / atr_b
-            is_trap_open, raw_trap_reason = detect_reversal_or_counter_trend_trap(
-                side=open_trade["side"],
-                spot=spot_now,
-                prev_close=float(prev_b["Close"]),
-                ema9=float(last_b["ema9"]),
-                prev_ema9=float(prev_b["ema9"]),
-                ema21=float(last_b["ema21"]),
-                ema50=float(last_b["ema50"]),
-                vwap=float(last_b["vwap"]),
-                rsi=float(last_b["rsi"]),
-                prev_rsi=float(prev_b["rsi"]),
-                adx=float(last_b["adx"]),
-                plus_di=float(last_b["plus_di"]),
-                minus_di=float(last_b["minus_di"]),
-                ema9_dist_atr=dist_b,
-                ind=ind_open,
-            )
-            trap_exit = is_trap_open and (pnl_pct > 0.0 or int(open_trade.get("lock_stage") or 0) > 0)
-            trap_reason = f"TRAP_OR_REVERSAL_EXIT ({raw_trap_reason})"
-
-        close_reason_to_use: str | None = None
-        if eod_close and eod_reason:
-            close_reason_to_use = eod_reason
-        elif pnl_pct >= PROFIT_TARGET_PCT:
-            close_reason_to_use = "TARGET_HIT"
-        elif trap_exit:
-            close_reason_to_use = trap_reason
-        elif pnl_pct <= active_stop_pct:
-            close_reason_to_use = (
-                "PROFIT_LOCK_EXIT"
-                if active_stop_pct > 0
-                else "BREAKEVEN_EXIT"
-                if active_stop_pct == 0
-                else "STOP_LOSS_EXIT"
-            )
-        elif stall_exit and stall_reason:
-            close_reason_to_use = stall_reason
-
-        if close_reason_to_use:
-            pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
-                conn, open_trade, mark_premium, pnl_pct, close_reason_to_use, now
-            )
-            print(
-                f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
-                f"reason={close_reason_to_use} pnl={pnl_pct:+.1f}%"
-            )
-            if rca_code:
-                print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-            _notify_option_close(
-                conn,
-                open_trade,
-                mark_premium,
-                pnl_usd,
-                pnl_pct,
-                close_reason_to_use,
-                rca_code,
-                rca_summary,
-            )
-            open_trade = None
-
-    if open_trade is not None:
-        return
-
+    # 2. Only scan other stocks once no OPEN trade remains.
     past_cutoff, cutoff_reason = is_past_eod_entry_cutoff(now)
     if past_cutoff and not test_mode:
         print(f"[SKIP ENTRY] {cutoff_reason}")
         return
+
+    uoa_map = scan_unusual_options_activity(universe=symbols, now=now, top_n_stocks=TOP_UNUSUAL_STOCKS)
 
     candidates: list[OptionTradeSignal] = []
     for sym, info in uoa_map.items():
