@@ -24,7 +24,7 @@ NSE_OPEN_TIME = time(9, 15)
 NSE_NO_NEW_ENTRY_TIME = time(14, 45)
 NSE_FORCE_CLOSE_TIME = time(15, 15)
 
-# Private-sector NSE fallback universe when NSE live API is unreachable (excludes PSUs)
+# Private-sector NSE fallback universe (excludes PSUs)
 NSE_FALLBACK_POOL = [
     "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
     "BHARTIARTL.NS", "KOTAKBANK.NS", "AXISBANK.NS", "LT.NS", "BAJFINANCE.NS",
@@ -38,7 +38,6 @@ NSE_FALLBACK_POOL = [
     "HAVELLS.NS", "POLYCAB.NS", "DIXON.NS", "PERSISTENT.NS", "COFORGE.NS",
 ]
 
-# PSU exclusion list
 PSU_BLOCKLIST = {
     "SBIN.NS", "PNB.NS", "BANKBARODA.NS", "CANBK.NS", "UNIONBANK.NS",
     "NTPC.NS", "POWERGRID.NS", "ONGC.NS", "COALINDIA.NS", "IOC.NS",
@@ -57,6 +56,11 @@ NSE_MIN_ADX = 18.0
 NSE_MIN_SCORE = 70.0
 STOP_LOSS_PCT = -1.5
 TARGET_PCT = 3.0
+
+# Daily realized PnL win-lock & loss-cap rules (INR)
+DAILY_WIN_TARGET_INR = 2000.0
+DAILY_PROFIT_FLOOR_INR = 1000.0
+DAILY_MAX_LOSS_INR = -2500.0
 
 
 @dataclass
@@ -213,6 +217,120 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def get_today_realized_pnl(conn: sqlite3.Connection, now_ist: datetime) -> float:
+    today_prefix = now_ist.strftime("%Y-%m-%d")
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(pnl), 0.0)
+        FROM trades
+        WHERE status = 'CLOSED' AND closed_at LIKE ?
+        """,
+        (f"{today_prefix}%",),
+    ).fetchone()
+    return float(row[0] or 0.0)
+
+
+def check_daily_win_lock_and_loss_cap(
+    conn: sqlite3.Connection,
+    now_ist: datetime,
+) -> tuple[bool, bool, str]:
+    """
+    Returns (allow_new_entries, force_flatten_open_trades, status_msg).
+    - Once realized daily profit reaches DAILY_WIN_TARGET_INR, locks in a daily profit floor
+      (DAILY_PROFIT_FLOOR_INR) and pauses new entries.
+    - If realized daily loss breaches DAILY_MAX_LOSS_INR, blocks new entries and flattens open trades.
+    """
+    realized_today = get_today_realized_pnl(conn, now_ist)
+    if realized_today <= DAILY_MAX_LOSS_INR:
+        return False, True, f"DAILY_LOSS_CAP_REACHED (realized={realized_today:+.2f} <= {DAILY_MAX_LOSS_INR:+.2f})"
+
+    if realized_today >= DAILY_WIN_TARGET_INR:
+        return False, False, f"DAILY_WIN_LOCK_ACTIVE (realized={realized_today:+.2f} >= {DAILY_WIN_TARGET_INR:+.2f}; floor={DAILY_PROFIT_FLOOR_INR:+.2f})"
+
+    return True, False, f"DAILY_OK (realized={realized_today:+.2f})"
+
+
+def compute_win_lock_stop(
+    side: str,
+    entry_price: float,
+    cur_price: float,
+    peak_price: float,
+    current_stop: float,
+    atr: float,
+    cost_buffer_pct: float = 0.18,
+) -> tuple[float, str, bool]:
+    """
+    Monotonically ratchets stop-loss upward (for LONG) or downward (for SHORT)
+    to lock in intraday wins after covering trading costs, and triggers giveback exit
+    if a strong winner surrenders >= 50% of its peak gain.
+    Returns (new_stop, lock_stage, giveback_exit_triggered).
+    """
+    atr_safe = max(float(atr), entry_price * 0.002)
+    stop = float(current_stop)
+    stage = "INITIAL_SL"
+
+    if side == "LONG":
+        peak_pnl_pct = ((peak_price - entry_price) / entry_price) * 100.0
+        cur_pnl_pct = ((cur_price - entry_price) / entry_price) * 100.0
+
+        # Stage 1 (+1.0% peak): lock above breakeven to cover STT/fees/slippage
+        if peak_pnl_pct >= 1.0:
+            be_lock = entry_price * (1.0 + cost_buffer_pct / 100.0)
+            if be_lock > stop:
+                stop = be_lock
+                stage = "WIN_LOCK_BREAKEVEN"
+
+        # Stage 2 (+1.8% peak): lock at least +1.0% or ATR trail below peak
+        if peak_pnl_pct >= 1.8:
+            tier2_floor = entry_price * 1.01
+            atr_trail = peak_price - (0.85 * atr_safe)
+            ratcheted = max(tier2_floor, atr_trail)
+            if ratcheted > stop:
+                stop = ratcheted
+                stage = "WIN_LOCK_TRAIL"
+
+        # Stage 3 (+2.5% peak): tighten trail to 0.60 * ATR or +1.6% floor
+        if peak_pnl_pct >= 2.5:
+            tier3_floor = entry_price * 1.016
+            tight_trail = peak_price - (0.60 * atr_safe)
+            ratcheted = max(tier3_floor, tight_trail)
+            if ratcheted > stop:
+                stop = ratcheted
+                stage = "WIN_LOCK_TIGHT"
+
+        giveback_exit = peak_pnl_pct >= 2.0 and cur_pnl_pct <= (0.5 * peak_pnl_pct)
+        return round(stop, 2), stage, giveback_exit
+
+    # SHORT side
+    peak_pnl_pct = ((entry_price - peak_price) / entry_price) * 100.0
+    cur_pnl_pct = ((entry_price - cur_price) / entry_price) * 100.0
+
+    if peak_pnl_pct >= 1.0:
+        be_lock = entry_price * (1.0 - cost_buffer_pct / 100.0)
+        if be_lock < stop:
+            stop = be_lock
+            stage = "WIN_LOCK_BREAKEVEN"
+
+    if peak_pnl_pct >= 1.8:
+        tier2_floor = entry_price * 0.99
+        atr_trail = peak_price + (0.85 * atr_safe)
+        ratcheted = min(tier2_floor, atr_trail)
+        if ratcheted < stop:
+            stop = ratcheted
+            stage = "WIN_LOCK_TRAIL"
+
+    if peak_pnl_pct >= 2.5:
+        tier3_floor = entry_price * 0.984
+        tight_trail = peak_price + (0.60 * atr_safe)
+        ratcheted = min(tier3_floor, tight_trail)
+        if ratcheted < stop:
+            stop = ratcheted
+            stage = "WIN_LOCK_TIGHT"
+
+    giveback_exit = peak_pnl_pct >= 2.0 and cur_pnl_pct <= (0.5 * peak_pnl_pct)
+    return round(stop, 2), stage, giveback_exit
+
+
 def get_today_rca_warnings(conn: sqlite3.Connection, now_ist: datetime, limit: int = 5) -> list[str]:
     today_str = now_ist.strftime("%Y-%m-%d")
     rows = conn.execute(
@@ -229,10 +347,6 @@ def get_today_rca_warnings(conn: sqlite3.Connection, now_ist: datetime, limit: i
 
 
 def fetch_nse_live_volume_gainers(limit: int = 25) -> dict[str, str]:
-    """
-    Fetches live NSE volume gainers / spurts directly from NSE India's public market data endpoint
-    using session cookies. Returns {symbol_ns: volume_tag}.
-    """
     tags: dict[str, str] = {}
     session = requests.Session()
     headers = {
@@ -277,10 +391,6 @@ def fetch_high_volume_nse_data(
     open_symbols: list[str],
     top_n: int = TOP_VOLUME_CANDIDATES,
 ) -> tuple[dict[str, str], dict[str, pd.DataFrame]]:
-    """
-    Combines live NSE volume gainers (when reachable) with a single batch 5m yfinance scan
-    across liquid private-sector NSE stocks, ranking by intraday price move + Relative Volume (RVOL).
-    """
     nse_live_tags = fetch_nse_live_volume_gainers(limit=25)
     pool = sorted((set(NSE_FALLBACK_POOL) | set(nse_live_tags.keys()) | set(open_symbols)) - PSU_BLOCKLIST)
     if not pool:
@@ -508,9 +618,6 @@ def analyze_nse_intraday_candidate(
     stats: dict[str, int],
     allow_short: bool = False,
 ) -> tuple[StockCandidate | None, list[str]]:
-    """
-    Pure deterministic technical & volume analysis for NSE intraday stock selection.
-    """
     if df is None or len(df) < 55:
         stats["insufficient_bars"] += 1
         return None, []
@@ -589,6 +696,7 @@ def analyze_nse_intraday_candidate(
             score += 12.0
         if spot > session_open:
             score += 5.0
+        initial_stop = round(spot * (1.0 + STOP_LOSS_PCT / 100.0), 2)
     else:
         if ema9 < ema21 and ema9 < float(prev["ema9"]):
             score += 24.0
@@ -607,6 +715,7 @@ def analyze_nse_intraday_candidate(
             score += 12.0
         if spot < session_open:
             score += 5.0
+        initial_stop = round(spot * (1.0 - STOP_LOSS_PCT / 100.0), 2)
 
     score = min(100.0, score)
     if score < NSE_MIN_SCORE:
@@ -645,6 +754,10 @@ def analyze_nse_intraday_candidate(
         "minus_di": round(minus_di, 1),
         "ema9_dist_atr": round(ema9_dist_atr, 2),
         "volume_tag": volume_tag,
+        # Win-lock & peak-price state initialized at entry
+        "peak_price": round(spot, 2),
+        "locked_stop": initial_stop,
+        "win_lock_stage": "INITIAL_SL",
     }
 
     return (
@@ -666,6 +779,7 @@ def manage_open_positions(
     conn: sqlite3.Connection,
     latest_prices: dict[str, tuple[float, dict]],
     now_ist: datetime,
+    force_daily_loss_flatten: bool = False,
     test_mode: bool = False,
 ) -> None:
     open_rows = conn.execute("SELECT * FROM trades WHERE status = 'OPEN' ORDER BY id ASC").fetchall()
@@ -676,10 +790,51 @@ def manage_open_positions(
         sym = trade["symbol"]
         if sym not in latest_prices:
             continue
+
         cur_price, cur_metrics = latest_prices[sym]
         entry_price = float(trade["entry_price"])
         qty = int(trade["qty"])
         side = trade["side"]
+        atr = float(cur_metrics.get("atr", entry_price * 0.005))
+
+        ctx: dict = {}
+        if trade.get("entry_context_json"):
+            try:
+                ctx = json.loads(trade["entry_context_json"])
+            except json.JSONDecodeError:
+                ctx = {}
+
+        default_initial_stop = (
+            entry_price * (1.0 + STOP_LOSS_PCT / 100.0)
+            if side == "LONG"
+            else entry_price * (1.0 - STOP_LOSS_PCT / 100.0)
+        )
+        prev_peak = float(ctx.get("peak_price", entry_price))
+        prev_stop = float(ctx.get("locked_stop", default_initial_stop))
+
+        peak_price = max(prev_peak, cur_price) if side == "LONG" else min(prev_peak, cur_price)
+        locked_stop, lock_stage, giveback_exit = compute_win_lock_stop(
+            side=side,
+            entry_price=entry_price,
+            cur_price=cur_price,
+            peak_price=peak_price,
+            current_stop=prev_stop,
+            atr=atr,
+        )
+
+        # Persist updated peak_price & locked_stop in entry_context_json
+        ctx.update(
+            {
+                **cur_metrics,
+                "peak_price": round(peak_price, 2),
+                "locked_stop": locked_stop,
+                "win_lock_stage": lock_stage,
+            }
+        )
+        conn.execute(
+            "UPDATE trades SET entry_context_json = ? WHERE id = ?",
+            (json.dumps(ctx, separators=(",", ":")), int(trade["id"])),
+        )
 
         pnl_pct = (
             ((cur_price - entry_price) / entry_price) * 100.0
@@ -692,22 +847,21 @@ def manage_open_positions(
             else (entry_price - cur_price) * qty
         )
 
+        hit_locked_stop = (cur_price <= locked_stop) if side == "LONG" else (cur_price >= locked_stop)
+
         exit_reason: str | None = None
         if force_eod:
             exit_reason = f"EOD_FORCE_CLOSE ({now_ist.strftime('%H:%M')} IST)"
+        elif force_daily_loss_flatten:
+            exit_reason = "DAILY_LOSS_CAP_FLATTEN"
         elif pnl_pct >= TARGET_PCT:
             exit_reason = "TARGET_HIT"
-        elif pnl_pct <= STOP_LOSS_PCT:
-            exit_reason = "STOP_LOSS_EXIT"
+        elif giveback_exit:
+            exit_reason = f"WIN_LOCK_GIVEBACK ({lock_stage})"
+        elif hit_locked_stop:
+            exit_reason = f"{lock_stage}_EXIT" if lock_stage != "INITIAL_SL" else "STOP_LOSS_EXIT"
 
         if exit_reason:
-            ctx: dict = dict(cur_metrics)
-            if trade.get("entry_context_json"):
-                try:
-                    ctx = {**json.loads(trade["entry_context_json"]), **cur_metrics}
-                except json.JSONDecodeError:
-                    pass
-
             conn.execute(
                 """
                 UPDATE trades
@@ -725,11 +879,14 @@ def manage_open_positions(
                 ),
             )
             conn.commit()
-            print(f"[NSE CLOSE] #{trade['id']} {sym} {side} pnl={pnl_pct:+.2f}% ({exit_reason})")
+            print(
+                f"[NSE CLOSE] #{trade['id']} {sym} {side} pnl={pnl_pct:+.2f}% "
+                f"peak={peak_price:.2f} stop={locked_stop:.2f} ({exit_reason})"
+            )
 
             rca_code: str | None = None
             rca_summary: str | None = None
-            if realized_pnl < 0:
+            if realized_pnl < 0 and lock_stage == "INITIAL_SL":
                 rca_code, rca_summary = record_nse_stock_rca(
                     conn=conn,
                     symbol=sym,
@@ -759,6 +916,8 @@ def manage_open_positions(
                         now_ist=now_ist,
                     )
                 )
+        else:
+            conn.commit()
 
 
 def run_cycle(
@@ -791,6 +950,7 @@ def run_cycle(
             spot,
             {
                 "spot": round(spot, 2),
+                "atr": round(atr, 4),
                 "ema50": round(float(last["ema50"]), 2),
                 "vwap": round(float(last["vwap"]), 2),
                 "adx": round(float(last["adx"]), 1),
@@ -798,7 +958,20 @@ def run_cycle(
             },
         )
 
-    manage_open_positions(conn=conn, latest_prices=latest_prices, now_ist=now_ist, test_mode=test_mode)
+    allow_new_entries, force_loss_flatten, daily_msg = check_daily_win_lock_and_loss_cap(conn, now_ist)
+    print(f"[NSE DAILY GUARD] {daily_msg}")
+
+    manage_open_positions(
+        conn=conn,
+        latest_prices=latest_prices,
+        now_ist=now_ist,
+        force_daily_loss_flatten=force_loss_flatten,
+        test_mode=test_mode,
+    )
+
+    if not allow_new_entries and not test_mode:
+        print(f"[NSE SKIP ENTRY] {daily_msg}")
+        return
 
     if now_ist.time() >= NSE_NO_NEW_ENTRY_TIME and not test_mode:
         print(f"[NSE SKIP ENTRY] Past entry cutoff ({now_ist.strftime('%H:%M')} IST)")
@@ -838,7 +1011,6 @@ def run_cycle(
         r[0] for r in conn.execute("SELECT symbol FROM trades WHERE status = 'OPEN'").fetchall()
     }
 
-    # Rank purely by deterministic technical + volume score
     qualified_candidates.sort(key=lambda pair: pair[0].score, reverse=True)
     for cand, rca_warnings in qualified_candidates:
         if open_count >= MAX_OPEN_POSITIONS or cand.symbol in active_open_syms:
@@ -881,7 +1053,7 @@ def run_cycle(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="High-Volume NSE Intraday Stock Picker & Paper Agent")
+    parser = argparse.ArgumentParser(description="High-Volume NSE Intraday Stock Agent with Win-Lock")
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--sleep-seconds", type=int, default=300)
     parser.add_argument("--test", action="store_true")
