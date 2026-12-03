@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
+import html
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,15 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 
-# --- Paths & Session Configuration ---
+# --- Paths, Telegram & Session Configuration ---
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "single_leg_stock_trades.db"
+
+TELEGRAM_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
 
 SESSION_TZ = ZoneInfo("America/New_York")
 SCAN_WINDOW_START = time(9, 45)
@@ -36,22 +41,23 @@ TOP_UNUSUAL_STOCKS = 20
 MIN_CONTRACT_VOLUME = 500
 MIN_VOL_OI_RATIO = 1.25
 
-# --- Capital, Technical Score & Risk Constants ---
+# --- Capital, Option Sizing, Technical Score & Risk Constants ---
 STARTING_CAPITAL = 100000.0
-MAX_POSITION_PCT = 0.20
+MAX_RISK_PER_TRADE_PCT = 0.05
+OPTION_MULTIPLIER = 100
 MIN_TECH_SCORE = 85.0
 MIN_ADX_TREND = 20.0
 
-BASE_STOP_LOSS_PCT = -1.5
-PROFIT_TARGET_PCT = 3.0
+BASE_STOP_LOSS_PCT = -20.0
+PROFIT_TARGET_PCT = 50.0
 
-BREAKEVEN_TRIGGER_PCT = 1.0
-LOCK_PROFIT_TRIGGER_PCT = 1.8
-LOCK_PROFIT_FLOOR_PCT = 0.8
-TRAIL_STEP_PCT = 0.6
+BREAKEVEN_TRIGGER_PCT = 15.0
+LOCK_PROFIT_TRIGGER_PCT = 25.0
+LOCK_PROFIT_FLOOR_PCT = 10.0
+TRAIL_STEP_PCT = 10.0
 
-STALL_EXIT_MINUTES = 45.0
-STALL_MIN_PNL_PCT = 0.5
+STALL_EXIT_MINUTES = 20.0
+STALL_MIN_PNL_PCT = 5.0
 
 MAX_CONSECUTIVE_LOSSES_PER_DAY = 2
 SAME_SYMBOL_COOLDOWN_MINUTES = 30.0
@@ -72,20 +78,46 @@ class UnusualContractPick:
     bid: float
     ask: float
     last_price: float
+    premium_price: float
     stock_chg_pct: float
     stock_rvol: float
     unusual_score: float
 
 
 @dataclass
-class StockTradeSignal:
-    symbol: str
-    side: str              # "LONG" or "SHORT"
-    entry_price: float
-    qty: int = 1
+class OptionTradeSignal:
+    symbol: str            # Option contract symbol
+    underlying: str        # Stock ticker
+    side: str              # "CALL" or "PUT"
+    strike: float
+    expiry: str
+    entry_price: float     # Option premium per share
+    qty: int = 1           # Option contracts
     confidence: float = 0.0
     setup_type: str = "UNUSUAL_FLOW_TREND"
     entry_context: dict = field(default_factory=dict)
+
+
+def esc(text: object) -> str:
+    return html.escape(str(text), quote=False) if text is not None else ""
+
+
+def send_telegram(msg: str) -> None:
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": msg[:4096],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=10,
+        ).raise_for_status()
+    except Exception as exc:
+        print(f"[TELEGRAM WARN] {exc}", flush=True)
 
 
 def _session_now(now_dt: datetime | None = None) -> datetime:
@@ -106,15 +138,27 @@ def _parse_iso_dt(raw_ts: str | None) -> datetime | None:
 
 def normalize_side(side: str) -> str:
     s = (side or "").strip().upper()
-    if s in {"LONG", "BUY", "CALL", "CE"}:
-        return "LONG"
-    if s in {"SHORT", "SELL", "PUT", "PE"}:
-        return "SHORT"
+    if s in {"CALL", "CE", "LONG", "BUY"}:
+        return "CALL"
+    if s in {"PUT", "PE", "SHORT", "SELL"}:
+        return "PUT"
     return s
 
 
+def extract_quote_mid(row: pd.Series) -> tuple[float, float, float, float]:
+    bid = float(row.get("bid", 0.0) or 0.0)
+    ask = float(row.get("ask", 0.0) or 0.0)
+    last_p = float(row.get("lastPrice", 0.0) or 0.0)
+    if bid > 0 and ask >= bid:
+        mid = round((bid + ask) / 2.0, 2)
+    elif last_p > 0:
+        mid = round(last_p, 2)
+    else:
+        mid = 0.0
+    return round(bid, 2), round(ask, 2), round(last_p, 2), mid
+
+
 def classify_quote_side(last_price: float, bid: float, ask: float) -> str:
-    """Checks whether prints lean toward ASK (buyer-initiated), BID (seller-initiated), or MIDPOINT."""
     if bid <= 0 or ask <= 0 or ask < bid or last_price <= 0:
         return "UNKNOWN"
     spread = ask - bid
@@ -138,7 +182,6 @@ def _top_contracts_from_df(
     stock_chg_pct: float,
     stock_rvol: float,
 ) -> list[UnusualContractPick]:
-    """Filters single-leg high-volume contracts and ranks them by unusual volume/OI activity."""
     if df_opt is None or df_opt.empty:
         return []
 
@@ -156,16 +199,18 @@ def _top_contracts_from_df(
         if oi > 0 and vol_oi < MIN_VOL_OI_RATIO:
             continue
 
-        bid = float(row.get("bid", 0.0) or 0.0)
-        ask = float(row.get("ask", 0.0) or 0.0)
-        last_p = float(row.get("lastPrice", 0.0) or 0.0)
+        bid, ask, last_p, prem = extract_quote_mid(row)
+        if prem <= 0.05:
+            continue
         if ask > 0 and bid > 0 and (ask - bid) > max(0.35 * ((bid + ask) / 2.0), 1.50):
-            # Skip wide multi-leg/illiquid quotes that fail clean single-leg execution check
             continue
 
         q_side = classify_quote_side(last_p, bid, ask)
         agg_bonus = 20.0 if q_side in {"ASK_AGGRESSIVE", "BID_AGGRESSIVE"} else 8.0
-        u_score = round(min(100.0, (min(vol_oi, 10.0) * 12.0) + (min(vol / 1000.0, 25.0) * 1.4) + agg_bonus), 1)
+        u_score = round(
+            min(100.0, (min(vol_oi, 10.0) * 12.0) + (min(vol / 1000.0, 25.0) * 1.4) + agg_bonus),
+            1,
+        )
 
         picks.append(
             UnusualContractPick(
@@ -178,9 +223,10 @@ def _top_contracts_from_df(
                 open_interest=oi,
                 vol_oi_ratio=vol_oi,
                 quote_side=q_side,
-                bid=round(bid, 2),
-                ask=round(ask, 2),
-                last_price=round(last_p, 2),
+                bid=bid,
+                ask=ask,
+                last_price=last_p,
+                premium_price=prem,
                 stock_chg_pct=stock_chg_pct,
                 stock_rvol=stock_rvol,
                 unusual_score=u_score,
@@ -196,10 +242,6 @@ def scan_unusual_options_activity(
     now: datetime,
     top_n_stocks: int = TOP_UNUSUAL_STOCKS,
 ) -> dict[str, dict]:
-    """
-    Scans universe for top 20 stocks with unusual options volume, identifies highest-volume
-    single-leg Calls and Puts, classifies bid/ask/midpoint prints, and compares stock move/RVOL.
-    """
     in_opening_window = SCAN_WINDOW_START <= now.time() <= SCAN_WINDOW_END
     window_tag = "OPENING_0945_1000_ET" if in_opening_window else "INTRADAY_RECHECK"
 
@@ -271,7 +313,11 @@ def scan_unusual_options_activity(
             top_put = put_picks[0] if put_picks else None
             best_contract = max(all_picks, key=lambda p: (p.contract_volume, p.vol_oi_ratio))
 
-            flow_score = float(total_unusual_vol) * max(best_contract.vol_oi_ratio, 1.0) * (1.0 + min(abs(stock_chg_pct), 10.0) * 0.1)
+            flow_score = (
+                float(total_unusual_vol)
+                * max(best_contract.vol_oi_ratio, 1.0)
+                * (1.0 + min(abs(stock_chg_pct), 10.0) * 0.1)
+            )
             stock_flow_rows.append(
                 (
                     flow_score,
@@ -302,15 +348,32 @@ def scan_unusual_options_activity(
         result[sym] = info
         print(
             f"  #{rank:02d} {sym} | Spot={info['spot']:.2f} ({info['stock_chg_pct']:+.2f}%, RVOL={info['stock_rvol']:.2f}x) | "
-            f"Top {bc.opt_side}: {bc.contract_symbol} Vol={bc.contract_volume} OI={bc.open_interest} "
-            f"(V/OI={bc.vol_oi_ratio:.2f}x, {bc.quote_side} @ {bc.last_price:.2f} [{bc.bid:.2f}/{bc.ask:.2f}])"
+            f"Top {bc.opt_side}: {bc.contract_symbol} Prem=${bc.premium_price:.2f} Vol={bc.contract_volume} "
+            f"OI={bc.open_interest} (V/OI={bc.vol_oi_ratio:.2f}x, {bc.quote_side} [{bc.bid:.2f}/{bc.ask:.2f}])"
         )
     return result
 
 
-# ==========================================
-# 2. SQLITE LEDGER & RCA AVOIDANCE TABLES
-# ==========================================
+def fetch_option_contract_premium(
+    underlying: str,
+    expiry: str,
+    contract_symbol: str,
+    strike: float,
+    opt_side: str,
+) -> float | None:
+    try:
+        ch = yf.Ticker(underlying).option_chain(expiry)
+        df = ch.calls if normalize_side(opt_side) == "CALL" else ch.puts
+        if df is None or df.empty:
+            return None
+        matched = df[df["contractSymbol"] == contract_symbol]
+        row = matched.iloc[0] if not matched.empty else df.loc[(df["strike"] - float(strike)).abs().idxmin()]
+        _, _, _, mid = extract_quote_mid(row)
+        return mid if mid > 0 else None
+    except Exception:
+        return None
+
+
 def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
@@ -319,7 +382,10 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS trades (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             symbol TEXT NOT NULL,
+            underlying TEXT NOT NULL DEFAULT '',
             side TEXT NOT NULL,
+            strike REAL NOT NULL DEFAULT 0.0,
+            expiry TEXT NOT NULL DEFAULT '',
             qty INTEGER NOT NULL DEFAULT 1,
             entry_price REAL NOT NULL,
             exit_price REAL,
@@ -328,7 +394,7 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             status TEXT NOT NULL DEFAULT 'OPEN',
             exit_reason TEXT,
             lock_stage INTEGER NOT NULL DEFAULT 0,
-            active_stop_pct REAL NOT NULL DEFAULT -1.5,
+            active_stop_pct REAL NOT NULL DEFAULT -20.0,
             opened_at TEXT NOT NULL,
             closed_at TEXT,
             setup_type TEXT,
@@ -358,6 +424,14 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
     )
     conn.commit()
     return conn
+
+
+def get_virtual_balance(conn: sqlite3.Connection) -> float:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(pnl), 0.0) AS total_pnl FROM trades WHERE status = 'CLOSED'"
+    ).fetchone()
+    realized = float(row["total_pnl"] or 0.0) if row else 0.0
+    return round(STARTING_CAPITAL + realized, 2)
 
 
 def get_open_trade(conn: sqlite3.Connection) -> dict | None:
@@ -405,9 +479,9 @@ def is_past_eod_entry_cutoff(now: datetime) -> tuple[bool, str | None]:
     return False, None
 
 
-def can_enter_single_leg_stock(
+def can_enter_single_leg_option(
     conn: sqlite3.Connection,
-    symbol: str,
+    underlying: str,
     candidate_side: str,
     now: datetime,
 ) -> tuple[bool, str]:
@@ -419,7 +493,7 @@ def can_enter_single_leg_stock(
 
     rows = conn.execute(
         """
-        SELECT symbol, side, pnl, closed_at
+        SELECT underlying, symbol, side, pnl, closed_at
         FROM trades
         WHERE status = 'CLOSED'
           AND closed_at IS NOT NULL
@@ -436,22 +510,22 @@ def can_enter_single_leg_stock(
             continue
 
         norm_side = normalize_side(r["side"])
-        sym = str(r["symbol"] or "").upper()
+        und = str(r["underlying"] or r["symbol"] or "").upper()
         if float(r["pnl"] or 0.0) < 0:
             consecutive_losses += 1
-            last_loss_key[(sym, norm_side)] = closed_dt
+            last_loss_key[(und, norm_side)] = closed_dt
         else:
             consecutive_losses = 0
 
     if consecutive_losses >= MAX_CONSECUTIVE_LOSSES_PER_DAY:
         return False, f"DAILY_STOP_2_CONSECUTIVE_LOSSES ({consecutive_losses})"
 
-    last_dt = last_loss_key.get((symbol.upper(), side))
+    last_dt = last_loss_key.get((underlying.upper(), side))
     if last_dt is not None:
         elapsed_mins = (now - last_dt).total_seconds() / 60.0
         if elapsed_mins < SAME_SYMBOL_COOLDOWN_MINUTES:
             remaining = SAME_SYMBOL_COOLDOWN_MINUTES - elapsed_mins
-            return False, f"SAME_STOCK_COOLDOWN ({symbol} {side}, {remaining:.1f}m left)"
+            return False, f"SAME_STOCK_COOLDOWN ({underlying} {side}, {remaining:.1f}m left)"
 
     return True, "ALLOWED"
 
@@ -462,7 +536,7 @@ def classify_failed_trade_rca(
     pnl_pct: float,
     now: datetime,
 ) -> tuple[str, str, int, float | None, float | None]:
-    sym = str(trade.get("symbol") or "").upper()
+    und = str(trade.get("underlying") or trade.get("symbol") or "").upper()
     side = normalize_side(trade.get("side") or "")
     setup_type = (trade.get("setup_type") or "UNKNOWN").upper()
 
@@ -485,18 +559,18 @@ def classify_failed_trade_rca(
     held_mins = max((now - opened_dt).total_seconds() / 60.0, 0.0)
 
     if ema50 > 0 and vwap > 0 and spot > 0:
-        if side == "LONG" and (spot < ema50 or spot < vwap):
+        if side == "CALL" and (spot < ema50 or spot < vwap):
             return (
                 "COUNTER_TREND_TRAP",
-                f"{sym} LONG below trend anchor (spot={spot:.2f}, ema50={ema50:.2f}, vwap={vwap:.2f}).",
+                f"{und} CALL below trend anchor (spot={spot:.2f}, ema50={ema50:.2f}, vwap={vwap:.2f}).",
                 60,
                 None,
                 None,
             )
-        if side == "SHORT" and (spot > ema50 or spot > vwap):
+        if side == "PUT" and (spot > ema50 or spot > vwap):
             return (
                 "COUNTER_TREND_TRAP",
-                f"{sym} SHORT above trend anchor (spot={spot:.2f}, ema50={ema50:.2f}, vwap={vwap:.2f}).",
+                f"{und} PUT above trend anchor (spot={spot:.2f}, ema50={ema50:.2f}, vwap={vwap:.2f}).",
                 60,
                 None,
                 None,
@@ -505,16 +579,16 @@ def classify_failed_trade_rca(
     if "TIME_STOP_STALL" in exit_reason or adx < 22.0:
         return (
             "CHOP_WHIPSAW_STALL",
-            f"{sym} stalled/whipsawed in low-momentum regime (ADX={adx:.1f}, exit={exit_reason}, pnl={pnl_pct:+.1f}%).",
+            f"{und} {side} stalled/whipsawed (ADX={adx:.1f}, exit={exit_reason}, pnl={pnl_pct:+.1f}%).",
             45,
             24.0,
             None,
         )
 
-    if ema9_dist_atr > 1.35 or (side == "LONG" and rsi > 70.0) or (side == "SHORT" and rsi < 30.0):
+    if ema9_dist_atr > 1.35 or (side == "CALL" and rsi > 70.0) or (side == "PUT" and rsi < 30.0):
         return (
             "OVEREXTENDED_CHASE",
-            f"{sym} chased extended candle (dist_ema9={ema9_dist_atr:.2f} ATR, RSI={rsi:.1f}).",
+            f"{und} {side} chased extended move (dist_ema9={ema9_dist_atr:.2f} ATR, RSI={rsi:.1f}).",
             45,
             None,
             None,
@@ -522,7 +596,7 @@ def classify_failed_trade_rca(
 
     return (
         "MOMENTUM_REVERSAL",
-        f"{sym} {side} ({setup_type}) reversed after {held_mins:.1f}m ({exit_reason}, {pnl_pct:+.1f}%).",
+        f"{und} {side} ({setup_type}) reversed after {held_mins:.1f}m ({exit_reason}, {pnl_pct:+.1f}%).",
         45,
         None,
         min(96.0, MIN_TECH_SCORE + 4.0),
@@ -543,6 +617,7 @@ def record_trade_rca(
         now=now,
     )
     avoid_until = (now + timedelta(minutes=cooldown_mins)).isoformat()
+    und = str(trade.get("underlying") or trade.get("symbol") or "").upper()
 
     conn.execute(
         """
@@ -564,7 +639,7 @@ def record_trade_rca(
         (
             int(trade["id"]),
             now.strftime("%Y-%m-%d"),
-            str(trade.get("symbol") or "").upper(),
+            und,
             normalize_side(trade.get("side") or ""),
             (trade.get("setup_type") or "UNKNOWN").upper(),
             rca_code,
@@ -581,7 +656,7 @@ def record_trade_rca(
 
 def check_rca_avoidance_rules(
     conn: sqlite3.Connection,
-    symbol: str,
+    underlying: str,
     candidate_side: str,
     candidate_setup: str,
     current_adx: float,
@@ -590,7 +665,7 @@ def check_rca_avoidance_rules(
     now: datetime,
 ) -> tuple[bool, str, list[str]]:
     today_str = now.strftime("%Y-%m-%d")
-    sym = symbol.upper()
+    sym = underlying.upper()
     side = normalize_side(candidate_side)
     setup = (candidate_setup or "UNKNOWN").strip().upper()
 
@@ -674,9 +749,9 @@ def detect_reversal_or_counter_trend_trap(
 ) -> tuple[bool, str]:
     s = normalize_side(side)
 
-    if s == "LONG":
+    if s == "CALL":
         if spot < ema50 or spot < vwap:
-            return True, f"COUNTER_TREND_TRAP (LONG below EMA50={ema50:.2f} or VWAP={vwap:.2f})"
+            return True, f"COUNTER_TREND_TRAP (CALL below EMA50={ema50:.2f} or VWAP={vwap:.2f})"
         if ema21 < ema50 and adx >= MIN_ADX_TREND:
             return True, f"COUNTER_TREND_TRAP (EMA21={ema21:.2f} < EMA50={ema50:.2f}, ADX={adx:.1f})"
         if adx >= 22.0 and minus_di > plus_di:
@@ -686,9 +761,9 @@ def detect_reversal_or_counter_trend_trap(
         if spot < ema9 and prev_close >= prev_ema9 and ema9_dist_atr > 1.1:
             return True, f"MOMENTUM_REVERSAL (lost EMA9 after {ema9_dist_atr:.2f} ATR stretch)"
 
-    elif s == "SHORT":
+    elif s == "PUT":
         if spot > ema50 or spot > vwap:
-            return True, f"COUNTER_TREND_TRAP (SHORT above EMA50={ema50:.2f} or VWAP={vwap:.2f})"
+            return True, f"COUNTER_TREND_TRAP (PUT above EMA50={ema50:.2f} or VWAP={vwap:.2f})"
         if ema21 > ema50 and adx >= MIN_ADX_TREND:
             return True, f"COUNTER_TREND_TRAP (EMA21={ema21:.2f} > EMA50={ema50:.2f}, ADX={adx:.1f})"
         if adx >= 22.0 and plus_di > minus_di:
@@ -701,9 +776,6 @@ def detect_reversal_or_counter_trend_trap(
     return False, "CLEAR"
 
 
-# ==========================================
-# 3. PROFIT LOCK, STALL EXIT & TRADE EXECUTION
-# ==========================================
 def update_profit_lock(
     trade: dict,
     current_pnl_pct: float,
@@ -730,7 +802,7 @@ def update_profit_lock(
     elif current_pnl_pct >= BREAKEVEN_TRIGGER_PCT and current_stage < 1:
         current_stage = 1
         active_stop_pct = max(active_stop_pct, 0.0)
-        unlocked_event = "BE_1_0_AT_0%"
+        unlocked_event = "BE_15_AT_0%"
 
     trade["lock_stage"] = current_stage
     trade["active_stop_pct"] = active_stop_pct
@@ -754,7 +826,7 @@ def should_exit_on_stall(
         and lock_stage == 0
         and current_pnl_pct < STALL_MIN_PNL_PCT
     ):
-        return True, f"TIME_STOP_STALL_{int(STALL_EXIT_MINUTES)}M ({current_pnl_pct:+.2f}%)"
+        return True, f"TIME_STOP_STALL_{int(STALL_EXIT_MINUTES)}M ({current_pnl_pct:+.1f}%)"
 
     return False, None
 
@@ -776,9 +848,9 @@ def persist_lock_state(
     conn.commit()
 
 
-def open_single_leg_trade(
+def open_single_leg_option_trade(
     conn: sqlite3.Connection,
-    signal: StockTradeSignal,
+    signal: OptionTradeSignal,
     now: datetime,
 ) -> int:
     side = normalize_side(signal.side)
@@ -786,15 +858,18 @@ def open_single_leg_trade(
     cur = conn.execute(
         """
         INSERT INTO trades (
-            symbol, side, qty, entry_price, status,
-            lock_stage, active_stop_pct, opened_at,
-            setup_type, entry_context_json
+            symbol, underlying, side, strike, expiry, qty,
+            entry_price, status, lock_stage, active_stop_pct,
+            opened_at, setup_type, entry_context_json
         )
-        VALUES (?, ?, ?, ?, 'OPEN', 0, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', 0, ?, ?, ?, ?)
         """,
         (
-            signal.symbol.upper(),
+            signal.symbol,
+            signal.underlying.upper(),
             side,
+            float(signal.strike),
+            signal.expiry,
             int(signal.qty),
             float(signal.entry_price),
             float(BASE_STOP_LOSS_PCT),
@@ -807,22 +882,17 @@ def open_single_leg_trade(
     return int(cur.lastrowid)
 
 
-def close_single_leg_trade(
+def close_single_leg_option_trade(
     conn: sqlite3.Connection,
     trade: dict,
-    exit_price: float,
+    exit_premium: float,
     pnl_pct: float,
     exit_reason: str,
     now: datetime,
-) -> tuple[str | None, str | None]:
-    entry_price = float(trade["entry_price"])
+) -> tuple[float, str | None, str | None]:
+    entry_premium = float(trade["entry_price"])
     qty = int(trade.get("qty") or 1)
-    side = normalize_side(trade.get("side") or "")
-    realized_pnl = (
-        (float(exit_price) - entry_price) * qty
-        if side == "LONG"
-        else (entry_price - float(exit_price)) * qty
-    )
+    realized_pnl = round((float(exit_premium) - entry_premium) * qty * OPTION_MULTIPLIER, 2)
 
     conn.execute(
         """
@@ -838,8 +908,8 @@ def close_single_leg_trade(
         WHERE id = ?
         """,
         (
-            float(exit_price),
-            round(float(realized_pnl), 2),
+            round(float(exit_premium), 2),
+            realized_pnl,
             round(float(pnl_pct), 2),
             exit_reason,
             int(trade.get("lock_stage") or 0),
@@ -851,13 +921,11 @@ def close_single_leg_trade(
     conn.commit()
 
     if realized_pnl < 0:
-        return record_trade_rca(conn, trade, exit_reason=exit_reason, pnl_pct=pnl_pct, now=now)
-    return None, None
+        rca_code, rca_summary = record_trade_rca(conn, trade, exit_reason=exit_reason, pnl_pct=pnl_pct, now=now)
+        return realized_pnl, rca_code, rca_summary
+    return realized_pnl, None, None
 
 
-# ==========================================
-# 4. TECHNICAL SCORE & SIGNAL EVALUATION
-# ==========================================
 def compute_chart_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     close = out["Close"]
@@ -963,9 +1031,9 @@ def compute_technical_score(
         "ema9_dist_atr": round(ema9_dist_atr, 2),
     }
 
-    if preferred_side == "LONG" and not bullish_regime:
+    if preferred_side == "CALL" and not bullish_regime:
         return 0.0, None, "FLOW_REGIME_MISMATCH", metrics
-    if preferred_side == "SHORT" and not bearish_regime:
+    if preferred_side == "PUT" and not bearish_regime:
         return 0.0, None, "FLOW_REGIME_MISMATCH", metrics
     if not bullish_regime and not bearish_regime:
         return 0.0, None, "CHOP_OR_COUNTER_TREND", metrics
@@ -976,7 +1044,7 @@ def compute_technical_score(
     setup_type = "UNUSUAL_FLOW_TREND"
 
     if bullish_regime:
-        side = "LONG"
+        side = "CALL"
         if ema9 > ema21 and ema9 > float(prev["ema9"]):
             tech_score += 28.0
             setup_type = "EMA_TREND"
@@ -991,7 +1059,7 @@ def compute_technical_score(
         if adx >= 25.0:
             tech_score += 10.0
     else:
-        side = "SHORT"
+        side = "PUT"
         if ema9 < ema21 and ema9 < float(prev["ema9"]):
             tech_score += 28.0
             setup_type = "EMA_TREND"
@@ -1012,18 +1080,18 @@ def compute_technical_score(
     return tech_score, side, setup_type, metrics
 
 
-def detect_stock_signal_from_uoa(
+def detect_option_signal_from_uoa(
     conn: sqlite3.Connection,
-    symbol: str,
+    underlying: str,
     flow_info: dict,
     now: datetime,
-) -> StockTradeSignal | None:
+) -> OptionTradeSignal | None:
     df_5m = flow_info.get("df_5m")
     if df_5m is None or len(df_5m) < 55:
         return None
 
     best_c: UnusualContractPick = flow_info["best_contract"]
-    preferred_side = "LONG" if best_c.opt_side == "CALL" else "SHORT"
+    preferred_side = normalize_side(best_c.opt_side)
 
     ind = compute_chart_indicators(df_5m)
     last = ind.iloc[-1]
@@ -1079,7 +1147,7 @@ def detect_stock_signal_from_uoa(
         ema9_dist_atr=ema9_dist_atr,
     )
     if is_trap:
-        print(f"[TRAP SKIP] {symbol} {allowed_side} {setup_type}: {trap_reason}")
+        print(f"[TRAP SKIP] {underlying} {best_c.contract_symbol} {allowed_side}: {trap_reason}")
         return None
 
     if tech_score <= MIN_TECH_SCORE:
@@ -1087,7 +1155,7 @@ def detect_stock_signal_from_uoa(
 
     allowed_rca, rca_reason, _ = check_rca_avoidance_rules(
         conn=conn,
-        symbol=symbol,
+        underlying=underlying,
         candidate_side=allowed_side,
         candidate_setup=setup_type,
         current_adx=adx,
@@ -1096,27 +1164,38 @@ def detect_stock_signal_from_uoa(
         now=now,
     )
     if not allowed_rca:
-        print(f"[SKIP ENTRY] {symbol} {rca_reason}")
+        print(f"[SKIP ENTRY] {underlying} {rca_reason}")
         return None
+
+    contract_cost = best_c.premium_price * OPTION_MULTIPLIER
+    max_budget = STARTING_CAPITAL * MAX_RISK_PER_TRADE_PCT
+    qty = max(1, int(max_budget // max(contract_cost, 1.0)))
 
     metrics.update(
         {
+            "underlying": underlying.upper(),
             "contract_symbol": best_c.contract_symbol,
-            "opt_side": best_c.opt_side,
+            "strike": best_c.strike,
+            "expiry": best_c.expiry,
+            "opt_side": allowed_side,
             "contract_volume": best_c.contract_volume,
             "open_interest": best_c.open_interest,
             "vol_oi_ratio": best_c.vol_oi_ratio,
             "quote_side": best_c.quote_side,
+            "bid": best_c.bid,
+            "ask": best_c.ask,
             "stock_chg_pct": flow_info["stock_chg_pct"],
             "stock_rvol": flow_info["stock_rvol"],
         }
     )
 
-    qty = max(1, int((STARTING_CAPITAL * MAX_POSITION_PCT) // spot))
-    return StockTradeSignal(
-        symbol=symbol.upper(),
+    return OptionTradeSignal(
+        symbol=best_c.contract_symbol,
+        underlying=underlying.upper(),
         side=allowed_side,
-        entry_price=round(spot, 2),
+        strike=best_c.strike,
+        expiry=best_c.expiry,
+        entry_price=best_c.premium_price,
         qty=qty,
         confidence=tech_score,
         setup_type=setup_type,
@@ -1124,14 +1203,43 @@ def detect_stock_signal_from_uoa(
     )
 
 
-def compute_pnl_pct(trade: dict, current_price: float) -> float:
-    entry_price = float(trade["entry_price"])
-    if entry_price <= 0:
+def compute_pnl_pct(trade: dict, current_premium: float) -> float:
+    entry_premium = float(trade["entry_price"])
+    if entry_premium <= 0:
         return 0.0
-    side = normalize_side(trade.get("side") or "")
-    if side == "SHORT":
-        return ((entry_price - float(current_price)) / entry_price) * 100.0
-    return ((float(current_price) - entry_price) / entry_price) * 100.0
+    return ((float(current_premium) - entry_premium) / entry_premium) * 100.0
+
+
+def _notify_option_close(
+    conn: sqlite3.Connection,
+    trade: dict,
+    exit_premium: float,
+    pnl_usd: float,
+    pnl_pct: float,
+    exit_reason: str,
+    rca_code: str | None,
+    rca_summary: str | None,
+) -> None:
+    contract_sym = str(trade["symbol"])
+    und = str(trade.get("underlying") or contract_sym).upper()
+    entry_prem = float(trade["entry_price"])
+    qty = int(trade.get("qty") or 1)
+    bal = get_virtual_balance(conn)
+    icon = "✅" if pnl_usd >= 0 else "❌"
+    rca_line = (
+        f"\n<b>RCA Lesson:</b> <code>{esc(rca_code)}</code> — {esc(rca_summary)}"
+        if rca_code
+        else ""
+    )
+    send_telegram(
+        f"{icon} <b>[SINGLE-LEG OPTION CLOSED — #{trade['id']}]</b>\n"
+        f"<b>Contract:</b> <code>{esc(contract_sym)}</code> ({esc(und)} {esc(trade['side'])})\n"
+        f"<b>Entry:</b> <code>${entry_prem:.2f}</code> | <b>Exit:</b> <code>${exit_premium:.2f}</code> "
+        f"(<code>{pnl_pct:+.1f}%</code>)\n"
+        f"<b>Contracts:</b> <code>{qty}</code> | <b>Realized P&amp;L:</b> <b>${pnl_usd:+,.2f}</b>\n"
+        f"<b>Reason:</b> <code>{esc(exit_reason)}</code>\n"
+        f"<b>Virtual Balance:</b> <b>${bal:,.2f}</b>{rca_line}"
+    )
 
 
 def run_cycle(
@@ -1145,28 +1253,39 @@ def run_cycle(
     uoa_map = scan_unusual_options_activity(universe=symbols, now=now, top_n_stocks=TOP_UNUSUAL_STOCKS)
 
     if open_trade is not None:
-        sym = str(open_trade["symbol"]).upper()
-        info = uoa_map.get(sym)
+        und = str(open_trade.get("underlying") or open_trade.get("symbol") or "").upper()
+        contract_sym = str(open_trade["symbol"])
+        info = uoa_map.get(und)
         df_open = info["df_5m"] if info and info.get("df_5m") is not None else None
         if df_open is None:
-            raw_one = yf.download(sym, period="5d", interval="5m", progress=False, auto_adjust=False)
+            raw_one = yf.download(und, period="5d", interval="5m", progress=False, auto_adjust=False)
             if raw_one is not None and not raw_one.empty:
                 if isinstance(raw_one.columns, pd.MultiIndex):
                     raw_one.columns = raw_one.columns.get_level_values(0)
                 df_open = raw_one.dropna(subset=["Close"])
 
-        if df_open is not None and len(df_open) >= 55:
+        mark_premium = fetch_option_contract_premium(
+            underlying=und,
+            expiry=str(open_trade.get("expiry") or ""),
+            contract_symbol=contract_sym,
+            strike=float(open_trade.get("strike") or 0.0),
+            opt_side=str(open_trade["side"]),
+        )
+        if mark_premium is None and df_open is not None and not df_open.empty:
+            mark_premium = float(open_trade["entry_price"])
+
+        if mark_premium is not None and df_open is not None and len(df_open) >= 55:
             ind_open = compute_chart_indicators(df_open)
             last_b = ind_open.iloc[-1]
             prev_b = ind_open.iloc[-2]
-            mark_price = float(last_b["Close"])
-            pnl_pct = compute_pnl_pct(open_trade, mark_price)
+            spot_now = float(last_b["Close"])
+            pnl_pct = compute_pnl_pct(open_trade, mark_premium)
 
             atr_b = max(float(last_b["atr"]), 0.1)
-            dist_b = abs(mark_price - float(last_b["ema9"])) / atr_b
+            dist_b = abs(spot_now - float(last_b["ema9"])) / atr_b
             is_trap_open, raw_trap_reason = detect_reversal_or_counter_trend_trap(
                 side=open_trade["side"],
-                spot=mark_price,
+                spot=spot_now,
                 prev_close=float(prev_b["Close"]),
                 ema9=float(last_b["ema9"]),
                 prev_ema9=float(prev_b["ema9"]),
@@ -1185,12 +1304,18 @@ def run_cycle(
 
             eod_close, eod_reason = should_force_close_eod(now)
             if eod_close and eod_reason:
-                rca_code, rca_summary = close_single_leg_trade(
-                    conn, open_trade, mark_price, pnl_pct, eod_reason, now
+                pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
+                    conn, open_trade, mark_premium, pnl_pct, eod_reason, now
                 )
-                print(f"[CLOSE] id={open_trade['id']} {sym} reason={eod_reason} pnl={pnl_pct:+.2f}%")
+                print(
+                    f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
+                    f"reason={eod_reason} pnl={pnl_pct:+.1f}%"
+                )
                 if rca_code:
                     print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
+                _notify_option_close(
+                    conn, open_trade, mark_premium, pnl_usd, pnl_pct, eod_reason, rca_code, rca_summary
+                )
                 open_trade = None
             else:
                 active_stop_pct, unlocked_event = update_profit_lock(
@@ -1205,25 +1330,40 @@ def run_cycle(
                         lock_stage=int(open_trade["lock_stage"]),
                         active_stop_pct=active_stop_pct,
                     )
-                    print(f"[LOCK] id={open_trade['id']} {sym} {unlocked_event} stop={active_stop_pct:+.2f}%")
+                    print(
+                        f"[LOCK] id={open_trade['id']} {contract_sym} "
+                        f"{unlocked_event} stop={active_stop_pct:+.1f}%"
+                    )
 
                 stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
 
                 if pnl_pct >= PROFIT_TARGET_PCT:
-                    rca_code, rca_summary = close_single_leg_trade(
-                        conn, open_trade, mark_price, pnl_pct, "TARGET_HIT", now
+                    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
+                        conn, open_trade, mark_premium, pnl_pct, "TARGET_HIT", now
                     )
-                    print(f"[CLOSE] id={open_trade['id']} {sym} reason=TARGET_HIT pnl={pnl_pct:+.2f}%")
+                    print(
+                        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
+                        f"reason=TARGET_HIT pnl={pnl_pct:+.1f}%"
+                    )
                     if rca_code:
                         print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
+                    _notify_option_close(
+                        conn, open_trade, mark_premium, pnl_usd, pnl_pct, "TARGET_HIT", rca_code, rca_summary
+                    )
                     open_trade = None
                 elif trap_exit:
-                    rca_code, rca_summary = close_single_leg_trade(
-                        conn, open_trade, mark_price, pnl_pct, trap_reason, now
+                    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
+                        conn, open_trade, mark_premium, pnl_pct, trap_reason, now
                     )
-                    print(f"[CLOSE] id={open_trade['id']} {sym} reason={trap_reason} pnl={pnl_pct:+.2f}%")
+                    print(
+                        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
+                        f"reason={trap_reason} pnl={pnl_pct:+.1f}%"
+                    )
                     if rca_code:
                         print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
+                    _notify_option_close(
+                        conn, open_trade, mark_premium, pnl_usd, pnl_pct, trap_reason, rca_code, rca_summary
+                    )
                     open_trade = None
                 elif pnl_pct <= active_stop_pct:
                     exit_reason = (
@@ -1233,20 +1373,32 @@ def run_cycle(
                         if active_stop_pct == 0
                         else "STOP_LOSS_EXIT"
                     )
-                    rca_code, rca_summary = close_single_leg_trade(
-                        conn, open_trade, mark_price, pnl_pct, exit_reason, now
+                    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
+                        conn, open_trade, mark_premium, pnl_pct, exit_reason, now
                     )
-                    print(f"[CLOSE] id={open_trade['id']} {sym} reason={exit_reason} pnl={pnl_pct:+.2f}%")
+                    print(
+                        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
+                        f"reason={exit_reason} pnl={pnl_pct:+.1f}%"
+                    )
                     if rca_code:
                         print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
+                    _notify_option_close(
+                        conn, open_trade, mark_premium, pnl_usd, pnl_pct, exit_reason, rca_code, rca_summary
+                    )
                     open_trade = None
                 elif stall_exit and stall_reason:
-                    rca_code, rca_summary = close_single_leg_trade(
-                        conn, open_trade, mark_price, pnl_pct, stall_reason, now
+                    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
+                        conn, open_trade, mark_premium, pnl_pct, stall_reason, now
                     )
-                    print(f"[CLOSE] id={open_trade['id']} {sym} reason={stall_reason} pnl={pnl_pct:+.2f}%")
+                    print(
+                        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
+                        f"reason={stall_reason} pnl={pnl_pct:+.1f}%"
+                    )
                     if rca_code:
                         print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
+                    _notify_option_close(
+                        conn, open_trade, mark_premium, pnl_usd, pnl_pct, stall_reason, rca_code, rca_summary
+                    )
                     open_trade = None
 
     if open_trade is not None:
@@ -1257,16 +1409,19 @@ def run_cycle(
         print(f"[SKIP ENTRY] {cutoff_reason}")
         return
 
-    candidates: list[StockTradeSignal] = []
+    candidates: list[OptionTradeSignal] = []
     for sym, info in uoa_map.items():
-        sig = detect_stock_signal_from_uoa(conn=conn, symbol=sym, flow_info=info, now=now)
+        sig = detect_option_signal_from_uoa(conn=conn, underlying=sym, flow_info=info, now=now)
         if sig is not None:
             candidates.append(sig)
 
     candidates.sort(key=lambda s: s.confidence, reverse=True)
     for signal in candidates:
-        allowed, guard_reason = can_enter_single_leg_stock(
-            conn=conn, symbol=signal.symbol, candidate_side=signal.side, now=now
+        allowed, guard_reason = can_enter_single_leg_option(
+            conn=conn,
+            underlying=signal.underlying,
+            candidate_side=signal.side,
+            now=now,
         )
         if not allowed:
             print(f"[SKIP ENTRY] {signal.symbol} {signal.side} blocked: {guard_reason}")
@@ -1274,15 +1429,30 @@ def run_cycle(
 
         if test_mode:
             print(
-                f"[TEST SIGNAL] {signal.symbol} {signal.side} qty={signal.qty} "
-                f"@ {signal.entry_price} (tech_score={signal.confidence:.1f}, setup={signal.setup_type})"
+                f"[TEST SIGNAL] {signal.symbol} ({signal.underlying} {signal.side}) "
+                f"qty={signal.qty} @ ${signal.entry_price:.2f} "
+                f"(tech_score={signal.confidence:.1f}, setup={signal.setup_type})"
             )
             return
 
-        trade_id = open_single_leg_trade(conn, signal=signal, now=now)
+        trade_id = open_single_leg_option_trade(conn, signal=signal, now=now)
+        outlay_usd = signal.entry_price * signal.qty * OPTION_MULTIPLIER
+        ctx = signal.entry_context or {}
         print(
-            f"[OPEN] id={trade_id} {signal.symbol} {signal.side} qty={signal.qty} "
-            f"@ {signal.entry_price} (tech_score={signal.confidence:.1f}, setup={signal.setup_type})"
+            f"[OPEN] id={trade_id} {signal.symbol} ({signal.underlying} {signal.side}) "
+            f"qty={signal.qty} @ ${signal.entry_price:.2f} "
+            f"(tech_score={signal.confidence:.1f}, setup={signal.setup_type})"
+        )
+        send_telegram(
+            f"🟢 <b>[SINGLE-LEG OPTION OPENED — #{trade_id}]</b>\n"
+            f"<b>Contract:</b> <code>{esc(signal.symbol)}</code> ({esc(signal.underlying)} <b>{esc(signal.side)}</b>)\n"
+            f"<b>Strike / Expiry:</b> <code>${signal.strike:.2f}</code> | <code>{esc(signal.expiry)}</code>\n"
+            f"<b>Entry Premium:</b> <code>${signal.entry_price:.2f}</code> | <b>Contracts:</b> <code>{signal.qty}</code> "
+            f"(Outlay: <code>${outlay_usd:,.2f}</code>)\n"
+            f"<b>Target:</b> <code>+{PROFIT_TARGET_PCT:.0f}%</code> | <b>Initial SL:</b> <code>{BASE_STOP_LOSS_PCT:.0f}%</code>\n"
+            f"<b>Flow:</b> Vol <code>{ctx.get('contract_volume', 0)}</code> / OI <code>{ctx.get('open_interest', 0)}</code> "
+            f"(<code>{ctx.get('vol_oi_ratio', 0):.2f}x</code>, <code>{esc(ctx.get('quote_side', 'N/A'))}</code>)\n"
+            f"<b>Setup:</b> <code>{esc(signal.setup_type)}</code> | <b>TechScore:</b> <code>{signal.confidence:.1f}/100</code>"
         )
         return
 
@@ -1306,7 +1476,7 @@ def run_burst_loop(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Unusual-options-driven single-leg stock paper trading agent (no AI)"
+        description="Unusual-options single-leg CALL/PUT option paper trading agent (no AI)"
     )
     parser.add_argument("--symbols", nargs="+", default=DEFAULT_SCAN_UNIVERSE)
     parser.add_argument("--burst-minutes", type=int, default=15)
