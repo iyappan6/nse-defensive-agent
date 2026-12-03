@@ -9,12 +9,10 @@ import os
 from pathlib import Path
 import sqlite3
 import time as pytime
-from typing import Literal
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, Field
 import yfinance as yf
 
 # --- Paths & Session Configuration ---
@@ -26,10 +24,9 @@ EOD_NO_NEW_ENTRY_TIME = time(15, 30)
 EOD_FORCE_CLOSE_TIME = time(15, 50)
 MARKET_CLOSE_TIME = time(16, 0)
 
-# --- Market, Chart, AI & Risk Constants ---
+# --- Market, Technical Score & Risk Constants ---
 UNDERLYING_TICKER = "^GSPC"
-MIN_SIGNAL_CONFIDENCE = 74.0
-MIN_AI_CONFIDENCE = 80.0
+MIN_TECH_SCORE = 85.0
 MIN_ADX_TREND = 20.0
 RISK_FREE_RATE = 0.045
 IMPLIED_VOL_DEFAULT = 0.16
@@ -58,32 +55,7 @@ class TradeSignal:
     qty: int = 1
     confidence: float = 0.0
     setup_type: str = "MOMENTUM_TREND"
-    ai_confidence: float | None = None
-    ai_reason: str | None = None
     entry_context: dict = field(default_factory=dict)
-
-
-class DynamicTradeAssessment(BaseModel):
-    action: Literal["ENTER", "HOLD"] = Field(
-        description="ENTER only when momentum, structure, and trend align cleanly; otherwise HOLD."
-    )
-    side: Literal["CALL", "PUT", "NONE"] = Field(
-        description="CALL for bullish trend continuation, PUT for bearish trend continuation, NONE if HOLD."
-    )
-    confidence: float = Field(
-        ge=0.0,
-        le=100.0,
-        description="0-100 setup quality score based on trend alignment, breakout/pullback quality, and low chop risk.",
-    )
-    setup_type: str = Field(
-        description="Short label such as VWAP_BREAKOUT, EMA_PULLBACK, TREND_CONTINUATION, or CHOP_SKIP."
-    )
-    risk_flag: Literal["LOW", "MEDIUM", "HIGH"] = Field(
-        description="HIGH if extended, choppy, near VWAP rejection, or weak follow-through."
-    )
-    reason: str = Field(
-        description="Concise 1-sentence explanation grounded strictly in the provided indicators."
-    )
 
 
 def _session_now(now_dt: datetime | None = None) -> datetime:
@@ -160,8 +132,6 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             active_stop_pct REAL NOT NULL DEFAULT -20.0,
             opened_at TEXT NOT NULL,
             closed_at TEXT,
-            ai_confidence REAL,
-            ai_reason TEXT,
             setup_type TEXT,
             entry_context_json TEXT,
             rca_code TEXT,
@@ -181,7 +151,7 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             rca_summary TEXT NOT NULL,
             avoid_until TEXT NOT NULL,
             min_adx_override REAL,
-            min_ai_conf_override REAL,
+            min_score_override REAL,
             created_at TEXT NOT NULL
         )
         """
@@ -196,8 +166,6 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
         "active_stop_pct": f"ALTER TABLE trades ADD COLUMN active_stop_pct REAL NOT NULL DEFAULT {BASE_STOP_LOSS_PCT}",
         "opened_at": "ALTER TABLE trades ADD COLUMN opened_at TEXT",
         "closed_at": "ALTER TABLE trades ADD COLUMN closed_at TEXT",
-        "ai_confidence": "ALTER TABLE trades ADD COLUMN ai_confidence REAL",
-        "ai_reason": "ALTER TABLE trades ADD COLUMN ai_reason TEXT",
         "setup_type": "ALTER TABLE trades ADD COLUMN setup_type TEXT",
         "entry_context_json": "ALTER TABLE trades ADD COLUMN entry_context_json TEXT",
         "rca_code": "ALTER TABLE trades ADD COLUMN rca_code TEXT",
@@ -312,7 +280,6 @@ def classify_failed_trade_rca(
 ) -> tuple[str, str, int, float | None, float | None]:
     side = normalize_side(trade.get("side") or "")
     setup_type = (trade.get("setup_type") or "UNKNOWN").upper()
-    ai_conf = float(trade.get("ai_confidence") or 0.0)
 
     ctx: dict = {}
     raw_ctx = trade.get("entry_context_json")
@@ -368,15 +335,6 @@ def classify_failed_trade_rca(
             None,
         )
 
-    if ai_conf >= 80.0 and held_mins <= 15.0:
-        return (
-            "AI_FALSE_POSITIVE",
-            f"High-score setup ({ai_conf:.1f}, {setup_type}) reversed within {held_mins:.1f}m.",
-            60,
-            None,
-            min(92.0, ai_conf + 5.0),
-        )
-
     if opened_dt.time() >= time(14, 30):
         return (
             "LATE_SESSION_THETA_DECAY",
@@ -391,7 +349,7 @@ def classify_failed_trade_rca(
         f"{side} ({setup_type}) reversed after {held_mins:.1f}m ({exit_reason}, {pnl_pct:+.1f}%).",
         45,
         None,
-        None,
+        min(96.0, MIN_TECH_SCORE + 4.0),
     )
 
 
@@ -402,7 +360,7 @@ def record_trade_rca(
     pnl_pct: float,
     now: datetime,
 ) -> tuple[str, str]:
-    rca_code, rca_summary, cooldown_mins, adx_ovr, conf_ovr = classify_failed_trade_rca(
+    rca_code, rca_summary, cooldown_mins, adx_ovr, score_ovr = classify_failed_trade_rca(
         trade=trade,
         exit_reason=exit_reason,
         pnl_pct=pnl_pct,
@@ -423,7 +381,7 @@ def record_trade_rca(
         INSERT INTO rca_lessons (
             trade_id, session_date, side, setup_type,
             rca_code, rca_summary, avoid_until,
-            min_adx_override, min_ai_conf_override, created_at
+            min_adx_override, min_score_override, created_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
@@ -436,7 +394,7 @@ def record_trade_rca(
             rca_summary,
             avoid_until,
             adx_ovr,
-            conf_ovr,
+            score_ovr,
             now.isoformat(),
         ),
     )
@@ -449,7 +407,7 @@ def check_rca_avoidance_rules(
     candidate_side: str,
     candidate_setup: str,
     current_adx: float,
-    current_ai_conf: float,
+    current_tech_score: float,
     ema9_dist_atr: float,
     now: datetime,
 ) -> tuple[bool, str, list[str]]:
@@ -460,7 +418,7 @@ def check_rca_avoidance_rules(
     rows = conn.execute(
         """
         SELECT side, setup_type, rca_code, rca_summary, avoid_until,
-               min_adx_override, min_ai_conf_override
+               min_adx_override, min_score_override
         FROM rca_lessons
         WHERE session_date = ?
         ORDER BY id DESC
@@ -470,7 +428,7 @@ def check_rca_avoidance_rules(
 
     warnings: list[str] = []
     required_adx = MIN_ADX_TREND
-    required_conf = MIN_AI_CONFIDENCE
+    required_score = MIN_TECH_SCORE
 
     for r in rows:
         r_side = normalize_side(r["side"] or "")
@@ -479,14 +437,14 @@ def check_rca_avoidance_rules(
         r_summary = r["rca_summary"]
         avoid_raw = r["avoid_until"]
         adx_ovr = r["min_adx_override"]
-        conf_ovr = r["min_ai_conf_override"]
+        score_ovr = r["min_score_override"]
 
         warnings.append(f"[{r_code}] {r_summary}")
 
         if adx_ovr is not None:
             required_adx = max(required_adx, float(adx_ovr))
-        if conf_ovr is not None:
-            required_conf = max(required_conf, float(conf_ovr))
+        if score_ovr is not None:
+            required_score = max(required_score, float(score_ovr))
 
         if r_code == "OVEREXTENDED_CHASE" and ema9_dist_atr > 1.15:
             return (
@@ -508,93 +466,14 @@ def check_rca_avoidance_rules(
     if current_adx < required_adx:
         return False, f"RCA_ADX_FLOOR (ADX={current_adx:.1f} < {required_adx:.1f})", warnings
 
-    if current_ai_conf < required_conf:
-        return False, f"RCA_AI_CONF_FLOOR ({current_ai_conf:.1f} < {required_conf:.1f})", warnings
-
-    return True, "RCA_CLEAR", warnings
-
-
-def analyze_setup_dynamically(
-    ticker: str,
-    allowed_side: str,
-    now_iso: str,
-    recent_bars: list[dict],
-    metrics: dict,
-    rca_warnings: list[str],
-    min_confidence: float = MIN_AI_CONFIDENCE,
-) -> tuple[bool, float, str, str]:
-    """
-    Returns (approved, clamped_confidence, setup_type, summary_reason).
-    Fails closed on missing key, error, side mismatch, or weak/high-risk score.
-    """
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    norm_allowed = normalize_side(allowed_side)
-    if norm_allowed not in {"CALL", "PUT"}:
-        return False, 0.0, "INVALID_SIDE", "Invalid allowed_side; fail-closed HOLD"
-
-    if not api_key:
-        return False, 0.0, "NO_API_KEY", "GEMINI_API_KEY missing; fail-closed HOLD"
-
-    try:
-        from google import genai
-        from google.genai import types
-    except Exception as exc:
-        return False, 0.0, "SDK_UNAVAILABLE", f"GenAI SDK import error ({exc}); fail-closed HOLD"
-
-    prompt = (
-        "You are a strict intraday options setup evaluator. "
-        "Evaluate only the provided JSON market data and recent failure lessons. "
-        f"The deterministic trend filter only permits side='{norm_allowed}'. "
-        "Penalize extended candles, choppy whipsaws, weak follow-through, or patterns matching today's RCA lessons. "
-        "Set action='HOLD' and side='NONE' whenever setup quality is not high conviction."
-    )
-    user_payload = json.dumps(
-        {
-            "ticker": ticker,
-            "timestamp": now_iso,
-            "allowed_regime_side": norm_allowed,
-            "metrics": metrics,
-            "today_rca_lessons": rca_warnings[:3],
-            "recent_5m_bars": recent_bars[-10:],
-        },
-        separators=(",", ":"),
-    )
-
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[prompt, user_payload],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                response_mime_type="application/json",
-                response_schema=DynamicTradeAssessment,
-            ),
+    if current_tech_score <= required_score:
+        return (
+            False,
+            f"RCA_TECH_SCORE_FLOOR ({current_tech_score:.1f} <= {required_score:.1f})",
+            warnings,
         )
 
-        parsed: DynamicTradeAssessment | None = getattr(response, "parsed", None)
-        if parsed is None:
-            raw_text = (getattr(response, "text", "") or "").strip()
-            if not raw_text:
-                return False, 0.0, "EMPTY_RESPONSE", "Empty Gemini response; fail-closed HOLD"
-            parsed = DynamicTradeAssessment.model_validate_json(raw_text)
-
-        score = max(0.0, min(100.0, float(parsed.confidence)))
-        setup_label = (parsed.setup_type or "AI_SETUP").strip().upper()
-
-        if parsed.action != "ENTER":
-            return False, score, setup_label, f"AI_HOLD: {parsed.reason}"
-        if parsed.side != norm_allowed:
-            return False, 0.0, setup_label, f"AI_SIDE_MISMATCH ({parsed.side} != {norm_allowed})"
-        if parsed.risk_flag == "HIGH":
-            return False, score, setup_label, f"AI_HIGH_RISK: {parsed.reason}"
-        if score < min_confidence:
-            return False, score, setup_label, f"AI_SCORE_LOW ({score:.1f} < {min_confidence:.1f}): {parsed.reason}"
-
-        return True, score, setup_label, parsed.reason
-
-    except Exception as exc:
-        return False, 0.0, "AI_ERROR", f"AI_ERROR_FAIL_CLOSED ({type(exc).__name__}): {exc}"
+    return True, "RCA_CLEAR", warnings
 
 
 def update_profit_lock(
@@ -681,9 +560,9 @@ def open_single_leg_trade(
         INSERT INTO trades (
             symbol, side, qty, entry_price, status,
             lock_stage, active_stop_pct, opened_at,
-            ai_confidence, ai_reason, setup_type, entry_context_json
+            setup_type, entry_context_json
         )
-        VALUES (?, ?, ?, ?, 'OPEN', 0, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, 'OPEN', 0, ?, ?, ?, ?)
         """,
         (
             signal.symbol,
@@ -692,8 +571,6 @@ def open_single_leg_trade(
             float(signal.entry_price),
             float(BASE_STOP_LOSS_PCT),
             now.isoformat(),
-            float(signal.ai_confidence) if signal.ai_confidence is not None else None,
-            signal.ai_reason,
             signal.setup_type,
             context_json,
         ),
@@ -799,15 +676,14 @@ def compute_chart_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def detect_moving_signal(
-    conn: sqlite3.Connection,
-    df: pd.DataFrame,
-    now: datetime,
-) -> TradeSignal | None:
-    if len(df) < 55:
-        return None
-
-    ind = compute_chart_indicators(df)
+def compute_technical_score(
+    ind: pd.DataFrame,
+    session_open: float,
+) -> tuple[float, str | None, str, dict]:
+    """
+    Deterministic 0-100 technical scoring engine.
+    Returns (tech_score, side_or_none, setup_type, metrics_dict).
+    """
     last = ind.iloc[-1]
     prev = ind.iloc[-2]
     recent = ind.iloc[-13:-1]
@@ -823,12 +699,6 @@ def detect_moving_signal(
     minus_di = float(last["minus_di"])
     adx = float(last["adx"])
     ema9_dist_atr = abs(spot - ema9) / atr
-
-    if ind.index.tzinfo is not None:
-        today_bars = ind[ind.index.tz_convert(SESSION_TZ).date == now.date()]
-    else:
-        today_bars = ind[ind.index.date == now.date()]
-    session_open = float(today_bars["Open"].iloc[0]) if not today_bars.empty else spot
 
     bullish_regime = (
         spot > ema50
@@ -847,76 +717,6 @@ def detect_moving_signal(
         and adx >= MIN_ADX_TREND
     )
 
-    if not bullish_regime and not bearish_regime:
-        print(
-            f"[TREND FILTER] Mixed/counter-trend regime "
-            f"(spot={spot:.2f}, open={session_open:.2f}, ema50={ema50:.2f}, "
-            f"vwap={vwap:.2f}, +DI={plus_di:.1f}, -DI={minus_di:.1f}, ADX={adx:.1f}); skipping."
-        )
-        return None
-
-    allowed_side = "CALL" if bullish_regime else "PUT"
-    recent_high = float(recent["High"].max())
-    recent_low = float(recent["Low"].min())
-
-    tech_score = 0.0
-    tech_setup = "TREND_CONTINUATION"
-    if bullish_regime:
-        if ema9 > ema21 and ema9 > float(prev["ema9"]):
-            tech_score += 28.0
-            tech_setup = "EMA_TREND"
-        if spot > vwap and float(prev["Close"]) >= float(prev["vwap"]):
-            tech_score += 22.0
-            tech_setup = "VWAP_HOLD"
-        if spot > recent_high:
-            tech_score += 25.0
-            tech_setup = "BREAKOUT_1H"
-        if 55.0 <= rsi <= 72.0:
-            tech_score += 15.0
-        if adx >= 25.0:
-            tech_score += 10.0
-    else:
-        if ema9 < ema21 and ema9 < float(prev["ema9"]):
-            tech_score += 28.0
-            tech_setup = "EMA_TREND"
-        if spot < vwap and float(prev["Close"]) <= float(prev["vwap"]):
-            tech_score += 22.0
-            tech_setup = "VWAP_REJECT"
-        if spot < recent_low:
-            tech_score += 25.0
-            tech_setup = "BREAKDOWN_1H"
-        if 28.0 <= rsi <= 45.0:
-            tech_score += 15.0
-        if adx >= 25.0:
-            tech_score += 10.0
-
-    if tech_score < MIN_SIGNAL_CONFIDENCE:
-        return None
-
-    # Pre-check RCA rules before invoking Gemini
-    allowed_rca, rca_reason, rca_warnings = check_rca_avoidance_rules(
-        conn=conn,
-        candidate_side=allowed_side,
-        candidate_setup=tech_setup,
-        current_adx=adx,
-        current_ai_conf=MIN_AI_CONFIDENCE,
-        ema9_dist_atr=ema9_dist_atr,
-        now=now,
-    )
-    if not allowed_rca:
-        print(f"[SKIP ENTRY] {rca_reason}")
-        return None
-
-    recent_bars = [
-        {
-            "o": round(float(r["Open"]), 2),
-            "h": round(float(r["High"]), 2),
-            "l": round(float(r["Low"]), 2),
-            "c": round(float(r["Close"]), 2),
-            "v": int(r["Volume"] or 0),
-        }
-        for _, r in ind.tail(10).iterrows()
-    ]
     metrics = {
         "spot": round(spot, 2),
         "session_open": round(session_open, 2),
@@ -929,34 +729,106 @@ def detect_moving_signal(
         "plus_di": round(plus_di, 1),
         "minus_di": round(minus_di, 1),
         "ema9_dist_atr": round(ema9_dist_atr, 2),
-        "tech_score": tech_score,
-        "tech_setup": tech_setup,
     }
 
-    ai_ok, ai_conf, ai_setup, ai_reason = analyze_setup_dynamically(
-        ticker=UNDERLYING_TICKER,
-        allowed_side=allowed_side,
-        now_iso=now.isoformat(),
-        recent_bars=recent_bars,
-        metrics=metrics,
-        rca_warnings=rca_warnings,
-    )
-    if not ai_ok:
-        print(f"[AI GATE SKIP] {allowed_side} conf={ai_conf:.1f} setup={ai_setup} -> {ai_reason}")
+    if not bullish_regime and not bearish_regime:
+        return 0.0, None, "CHOP_OR_COUNTER_TREND", metrics
+
+    recent_high = float(recent["High"].max())
+    recent_low = float(recent["Low"].min())
+    tech_score = 0.0
+    setup_type = "TREND_CONTINUATION"
+
+    if bullish_regime:
+        side = "CALL"
+        if ema9 > ema21 and ema9 > float(prev["ema9"]):
+            tech_score += 28.0
+            setup_type = "EMA_TREND"
+        if spot > vwap and float(prev["Close"]) >= float(prev["vwap"]):
+            tech_score += 22.0
+            setup_type = "VWAP_HOLD"
+        if spot > recent_high:
+            tech_score += 25.0
+            setup_type = "BREAKOUT_1H"
+        if 55.0 <= rsi <= 72.0:
+            tech_score += 15.0
+        if adx >= 25.0:
+            tech_score += 10.0
+    else:
+        side = "PUT"
+        if ema9 < ema21 and ema9 < float(prev["ema9"]):
+            tech_score += 28.0
+            setup_type = "EMA_TREND"
+        if spot < vwap and float(prev["Close"]) <= float(prev["vwap"]):
+            tech_score += 22.0
+            setup_type = "VWAP_REJECT"
+        if spot < recent_low:
+            tech_score += 25.0
+            setup_type = "BREAKDOWN_1H"
+        if 28.0 <= rsi <= 45.0:
+            tech_score += 15.0
+        if adx >= 25.0:
+            tech_score += 10.0
+
+    tech_score = min(100.0, round(tech_score, 1))
+    metrics["tech_score"] = tech_score
+    metrics["tech_setup"] = setup_type
+    return tech_score, side, setup_type, metrics
+
+
+def detect_moving_signal(
+    conn: sqlite3.Connection,
+    df: pd.DataFrame,
+    now: datetime,
+) -> TradeSignal | None:
+    if len(df) < 55:
         return None
 
-    final_setup = ai_setup or tech_setup
-    allowed_rca_final, rca_reason_final, _ = check_rca_avoidance_rules(
+    ind = compute_chart_indicators(df)
+    last = ind.iloc[-1]
+    spot = float(last["Close"])
+    atr = max(float(last["atr"]), 0.1)
+    adx = float(last["adx"])
+    ema9_dist_atr = abs(spot - float(last["ema9"])) / atr
+
+    if ind.index.tzinfo is not None:
+        today_bars = ind[ind.index.tz_convert(SESSION_TZ).date == now.date()]
+    else:
+        today_bars = ind[ind.index.date == now.date()]
+    session_open = float(today_bars["Open"].iloc[0]) if not today_bars.empty else spot
+
+    tech_score, allowed_side, setup_type, metrics = compute_technical_score(
+        ind=ind,
+        session_open=session_open,
+    )
+
+    if allowed_side is None:
+        print(
+            f"[TREND FILTER] Mixed/counter-trend regime "
+            f"(spot={spot:.2f}, open={session_open:.2f}, ema50={metrics['ema50']:.2f}, "
+            f"vwap={metrics['vwap']:.2f}, +DI={metrics['plus_di']:.1f}, -DI={metrics['minus_di']:.1f}, "
+            f"ADX={adx:.1f}); skipping."
+        )
+        return None
+
+    if tech_score <= MIN_TECH_SCORE:
+        print(
+            f"[TECH SCORE SKIP] {allowed_side} {setup_type} score={tech_score:.1f} "
+            f"<= {MIN_TECH_SCORE:.1f} (spot={spot:.2f}, ADX={adx:.1f})"
+        )
+        return None
+
+    allowed_rca, rca_reason, _ = check_rca_avoidance_rules(
         conn=conn,
         candidate_side=allowed_side,
-        candidate_setup=final_setup,
+        candidate_setup=setup_type,
         current_adx=adx,
-        current_ai_conf=ai_conf,
+        current_tech_score=tech_score,
         ema9_dist_atr=ema9_dist_atr,
         now=now,
     )
-    if not allowed_rca_final:
-        print(f"[SKIP ENTRY] {rca_reason_final}")
+    if not allowed_rca:
+        print(f"[SKIP ENTRY] {rca_reason}")
         return None
 
     atm_strike = round(spot / 5.0) * 5
@@ -975,10 +847,8 @@ def detect_moving_signal(
         side=allowed_side,
         entry_price=premium,
         qty=1,
-        confidence=ai_conf,
-        setup_type=final_setup,
-        ai_confidence=ai_conf,
-        ai_reason=ai_reason,
+        confidence=tech_score,
+        setup_type=setup_type,
         entry_context=metrics,
     )
 
@@ -1005,6 +875,10 @@ def fetch_mark_and_signal(
         df.columns = df.columns.get_level_values(0)
 
     spot = float(df["Close"].iloc[-1])
+    if not np.isfinite(spot) or spot <= 0:
+        print("[WARN] Non-finite spot price returned from yfinance.")
+        return None, None
+
     close_dt = now.replace(
         hour=MARKET_CLOSE_TIME.hour,
         minute=MARKET_CLOSE_TIME.minute,
@@ -1119,12 +993,12 @@ def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mod
         trade_id = open_single_leg_trade(conn, signal=signal, now=now)
         print(
             f"[OPEN] id={trade_id} {signal.symbol} {normalize_side(signal.side)} "
-            f"@ {signal.entry_price} (conf={signal.confidence:.1f}, setup={signal.setup_type})"
+            f"@ {signal.entry_price} (tech_score={signal.confidence:.1f}, setup={signal.setup_type})"
         )
     else:
         print(
             f"[TEST SIGNAL] {signal.symbol} {normalize_side(signal.side)} "
-            f"@ {signal.entry_price} (conf={signal.confidence:.1f}, setup={signal.setup_type})"
+            f"@ {signal.entry_price} (tech_score={signal.confidence:.1f}, setup={signal.setup_type})"
         )
 
 
@@ -1141,7 +1015,7 @@ def run_burst_loop(burst_minutes: int = 15, interval_seconds: int = 300, test_mo
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Single-leg trend paper trading agent")
+    parser = argparse.ArgumentParser(description="Single-leg trend paper trading agent (no AI)")
     parser.add_argument("--burst-minutes", type=int, default=15)
     parser.add_argument("--interval-seconds", type=int, default=300)
     parser.add_argument("--test", action="store_true")
