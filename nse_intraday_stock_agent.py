@@ -6,6 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time as pytime
 from typing import Literal
@@ -24,28 +25,20 @@ NSE_OPEN_TIME = time(9, 15)
 NSE_NO_NEW_ENTRY_TIME = time(14, 45)
 NSE_FORCE_CLOSE_TIME = time(15, 15)
 
-DEFAULT_WATCHLIST = [
-    "RELIANCE.NS",
-    "TCS.NS",
-    "HDFCBANK.NS",
-    "ICICIBANK.NS",
-    "INFY.NS",
-    "BAJFINANCE.NS",
-    "LUPIN.NS",
-    "ZYDUSLIFE.NS",
-    "DRREDDY.NS",
-    "ASHOKLEY.NS",
-    "BAJAJ-AUTO.NS",
-    "EICHERMOT.NS",
-    "TVSMOTOR.NS",
-]
+# PSU exclusion list so AI discovery stays aligned with private-sector NSE stocks
+PSU_BLOCKLIST = {
+    "SBIN.NS", "PNB.NS", "BANKBARODA.NS", "CANBK.NS", "UNIONBANK.NS",
+    "NTPC.NS", "POWERGRID.NS", "ONGC.NS", "COALINDIA.NS", "IOC.NS",
+    "BPCL.NS", "HINDPETRO.NS", "GAIL.NS", "BEL.NS", "HAL.NS",
+    "BHEL.NS", "SAIL.NS", "NMDC.NS", "IRCTC.NS", "IRFC.NS", "RVNL.NS",
+}
 
 STARTING_CAPITAL_INR = 100000.0
 MAX_POSITION_PCT = 0.25
 MAX_OPEN_POSITIONS = 3
-NSE_MIN_ADX = 20.0
-NSE_MIN_CONFIDENCE = 74.0
-MIN_AI_CONFIDENCE = 80.0
+NSE_MIN_ADX = 18.0
+NSE_MIN_CONFIDENCE = 70.0
+MIN_AI_CONFIDENCE = 75.0
 STOP_LOSS_PCT = -1.5
 TARGET_PCT = 3.0
 
@@ -58,25 +51,36 @@ class StockCandidate:
     qty: int
     score: float
     setup_type: str
+    catalyst: str = ""
     metrics: dict = field(default_factory=dict)
+    recent_bars: list[dict] = field(default_factory=list)
     ai_confidence: float | None = None
     ai_reason: str | None = None
 
 
+class DiscoveredStock(BaseModel):
+    symbol: str = Field(description="Exact Yahoo Finance NSE ticker ending in .NS, e.g. LUPIN.NS")
+    catalyst: str = Field(description="Short reason why this stock is trending or seeing high volume today.")
+
+
+class AiTrendingDiscoveryResponse(BaseModel):
+    stocks: list[DiscoveredStock] = Field(default_factory=list)
+
+
 class NseStockAiAssessment(BaseModel):
     action: Literal["ENTER", "HOLD"] = Field(
-        description="ENTER only when NSE trend, VWAP/EMA structure, and momentum align cleanly; otherwise HOLD."
+        description="ENTER only when NSE trend, catalyst/volume, and VWAP/EMA structure align cleanly; otherwise HOLD."
     )
     confidence: float = Field(
         ge=0.0,
         le=100.0,
-        description="0-100 setup quality score based on trend alignment, breakout/pullback quality, and low chop risk.",
+        description="0-100 setup quality score based on trend alignment, catalyst strength, and low chop risk.",
     )
     risk_flag: Literal["LOW", "MEDIUM", "HIGH"] = Field(
-        description="HIGH if extended, choppy, or weak follow-through."
+        description="HIGH if overextended, choppy, or weak follow-through."
     )
     reason: str = Field(
-        description="Concise 1-sentence explanation grounded strictly in the provided metrics."
+        description="Concise 1-sentence explanation grounded strictly in the provided metrics, bars, and catalyst."
     )
 
 
@@ -94,20 +98,6 @@ def _parse_ist(raw: str | None) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=NSE_TZ)
     return dt.astimezone(NSE_TZ)
-
-
-def load_watchlist(path: Path = BASE_DIR / "watchlist.txt") -> list[str]:
-    if not path.exists():
-        return list(DEFAULT_WATCHLIST)
-    symbols: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        item = line.strip().upper()
-        if not item or item.startswith("#"):
-            continue
-        if not item.endswith(".NS") and not item.startswith("^"):
-            item = f"{item}.NS"
-        symbols.append(item)
-    return symbols or list(DEFAULT_WATCHLIST)
 
 
 def ensure_nse_ai_columns(conn: sqlite3.Connection) -> None:
@@ -165,6 +155,86 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
     conn.commit()
     ensure_nse_ai_columns(conn)
     return conn
+
+
+def _extract_json_block(text: str) -> str:
+    cleaned = (text or "").strip()
+    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    if match:
+        return match.group(1)
+    brace_start = cleaned.find("{")
+    brace_end = cleaned.rfind("}")
+    if brace_start != -1 and brace_end > brace_start:
+        return cleaned[brace_start : brace_end + 1]
+    return cleaned
+
+
+def discover_trending_nse_stocks_with_ai(
+    now_ist: datetime,
+    max_stocks: int = 12,
+) -> dict[str, str]:
+    """
+    Uses Gemini + Google Search Grounding to find today's live trending, high-volume,
+    and news-catalyst private-sector NSE stocks without any static watchlist or pool.
+    Returns {symbol: catalyst_reason}.
+    """
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        print("[AI DISCOVERY SKIP] GEMINI_API_KEY missing; cannot discover trending stocks.")
+        return {}
+
+    try:
+        from google import genai
+        from google.genai import types
+    except Exception as exc:
+        print(f"[AI DISCOVERY SKIP] GenAI SDK unavailable: {exc}")
+        return {}
+
+    date_str = now_ist.strftime("%Y-%m-%d")
+    time_str = now_ist.strftime("%H:%M IST")
+
+    prompt = (
+        f"Search live Indian stock market data for NSE India top gainers, volume buzzers, "
+        f"and intraday breakout stocks on {date_str} around {time_str}. "
+        f"Identify up to {max_stocks} liquid private-sector NSE stocks (exclude PSU / government-owned companies like SBI, NTPC, ONGC, HAL, BEL, Coal India, IRCTC, RVNL) "
+        f"showing strong intraday upward momentum, volume spurts, or positive news catalysts today. "
+        f"Return ONLY raw JSON in this exact format with no extra commentary:\n"
+        f'{{"stocks": [{{"symbol": "TICKER.NS", "catalyst": "short reason"}}]}}'
+    )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=0.2,
+                tools=[{"google_search": {}}],
+            ),
+        )
+        raw_text = (getattr(response, "text", "") or "").strip()
+        if not raw_text:
+            print("[AI DISCOVERY] Empty response from Gemini Search grounding.")
+            return {}
+
+        parsed = AiTrendingDiscoveryResponse.model_validate_json(_extract_json_block(raw_text))
+        discovered: dict[str, str] = {}
+        for item in parsed.stocks:
+            sym = item.symbol.strip().upper()
+            if not sym:
+                continue
+            if not sym.endswith(".NS"):
+                sym = f"{sym}.NS"
+            if sym in PSU_BLOCKLIST:
+                continue
+            discovered[sym] = item.catalyst.strip() or "AI live search trending mover"
+
+        print(f"[AI DISCOVERY] Found {len(discovered)} trending NSE stocks: {list(discovered.keys())}")
+        return discovered
+
+    except Exception as exc:
+        print(f"[AI DISCOVERY ERROR] {type(exc).__name__}: {exc}")
+        return {}
 
 
 def compute_nse_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -283,11 +353,11 @@ def can_trade_nse_stock_rca(
     setup_type: str,
     ema9_dist_atr: float,
     now_ist: datetime,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, list[str]]:
     today_str = now_ist.strftime("%Y-%m-%d")
     rows = conn.execute(
         """
-        SELECT symbol, side, setup_type, rca_code, avoid_until
+        SELECT symbol, side, setup_type, rca_code, rca_summary, avoid_until
         FROM nse_rca_lessons
         WHERE session_date = ?
         ORDER BY id DESC
@@ -295,25 +365,28 @@ def can_trade_nse_stock_rca(
         (today_str,),
     ).fetchall()
 
-    for r_sym, r_side, r_setup, r_code, avoid_raw in rows:
+    warnings: list[str] = []
+    for r_sym, r_side, r_setup, r_code, r_summary, avoid_raw in rows:
+        warnings.append(f"[{r_code}] {r_summary}")
         avoid_dt = _parse_ist(avoid_raw)
         if r_code == "OVEREXTENDED_CHASE" and r_sym == symbol and ema9_dist_atr > 1.15:
-            return False, f"RCA_BLOCK ({symbol} {r_code}: {ema9_dist_atr:.2f} ATR from EMA9)"
+            return False, f"RCA_BLOCK ({symbol} {r_code}: {ema9_dist_atr:.2f} ATR from EMA9)", warnings
         if avoid_dt is not None and now_ist < avoid_dt and r_sym == symbol and (r_side == side or r_setup == setup_type):
             mins_left = (avoid_dt - now_ist).total_seconds() / 60.0
-            return False, f"RCA_COOLDOWN ({symbol} {r_code}, {mins_left:.1f}m left)"
+            return False, f"RCA_COOLDOWN ({symbol} {r_code}, {mins_left:.1f}m left)", warnings
 
-    return True, "RCA_CLEAR"
+    return True, "RCA_CLEAR", warnings
 
 
-def score_nse_setup_with_ai(
+def select_and_score_candidate_with_ai(
     candidate: StockCandidate,
+    rca_warnings: list[str],
     now_ist: datetime,
     min_confidence: float = MIN_AI_CONFIDENCE,
 ) -> tuple[bool, float, str]:
     """
-    Evaluates a technically qualified NSE candidate with Gemini.
-    Returns (approved, ai_confidence, reason) and fails closed on errors or weak scores.
+    Step 2 AI Selection: evaluates the AI-discovered stock's live 5m indicators,
+    catalyst, recent bars, and RCA warnings using strict schema output.
     """
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key:
@@ -326,19 +399,22 @@ def score_nse_setup_with_ai(
         return False, 0.0, f"GenAI SDK unavailable ({exc}); fail-closed HOLD"
 
     prompt = (
-        "You are a strict NSE intraday stock setup evaluator. "
-        "Evaluate only the provided JSON setup and indicator metrics. "
-        "Penalize extended candles, low momentum, or weak follow-through. "
-        "Return action='HOLD' unless conviction is strong."
+        "You are a strict NSE intraday stock selector. "
+        "Evaluate only the provided JSON metrics, live catalyst, recent 5m bars, and today's RCA failure lessons. "
+        "Penalize overextended candles, choppy pullbacks, or patterns matching recent RCA failures. "
+        "Set action='ENTER' only for high-conviction intraday trend continuation."
     )
     payload = json.dumps(
         {
             "symbol": candidate.symbol,
             "side": candidate.side,
             "setup_type": candidate.setup_type,
+            "catalyst": candidate.catalyst,
             "tech_score": candidate.score,
             "timestamp_ist": now_ist.isoformat(),
             "metrics": candidate.metrics,
+            "today_rca_lessons": rca_warnings[:3],
+            "recent_5m_bars": candidate.recent_bars[-8:],
         },
         separators=(",", ":"),
     )
@@ -371,18 +447,21 @@ def score_nse_setup_with_ai(
 
         return True, ai_conf, parsed.reason
     except Exception as exc:
-        return False, 0.0, f"AI_ERROR ({type(exc).__name__}): {exc}"
+        return False, 0.0, f"AI_ERROR_FAIL_CLOSED ({type(exc).__name__}): {exc}"
 
 
 def evaluate_nse_stock_setup(
     conn: sqlite3.Connection,
     symbol: str,
+    catalyst: str,
     df: pd.DataFrame,
     now_ist: datetime,
+    stats: dict[str, int],
     allow_short: bool = False,
-) -> StockCandidate | None:
+) -> tuple[StockCandidate | None, list[str]]:
     if df is None or len(df) < 55:
-        return None
+        stats["insufficient_bars"] += 1
+        return None, []
 
     ind = compute_nse_indicators(df)
     last = ind.iloc[-1]
@@ -391,7 +470,8 @@ def evaluate_nse_stock_setup(
 
     spot = float(last["Close"])
     if spot <= 0:
-        return None
+        stats["insufficient_bars"] += 1
+        return None, []
 
     ema9 = float(last["ema9"])
     ema21 = float(last["ema21"])
@@ -404,6 +484,9 @@ def evaluate_nse_stock_setup(
     adx = float(last["adx"])
     ema9_dist_atr = abs(spot - ema9) / atr
 
+    vol = df["Volume"].fillna(0.0)
+    rvol = float(vol.iloc[-3:].mean()) / max(float(vol.iloc[-53:-3].replace(0, np.nan).mean() or 1.0), 1.0)
+
     today_bars = (
         ind[ind.index.tz_convert(NSE_TZ).date == now_ist.date()]
         if ind.index.tzinfo is not None
@@ -415,7 +498,6 @@ def evaluate_nse_stock_setup(
         spot > ema50
         and ema21 >= ema50
         and spot > vwap
-        and spot > session_open
         and plus_di > minus_di
         and adx >= NSE_MIN_ADX
     )
@@ -424,13 +506,13 @@ def evaluate_nse_stock_setup(
         and spot < ema50
         and ema21 <= ema50
         and spot < vwap
-        and spot < session_open
         and minus_di > plus_di
         and adx >= NSE_MIN_ADX
     )
 
     if not bullish_trend and not bearish_trend:
-        return None
+        stats["regime_filtered"] += 1
+        return None, []
 
     score = 0.0
     setup_type = "TREND_CONTINUATION"
@@ -438,37 +520,47 @@ def evaluate_nse_stock_setup(
 
     if bullish_trend:
         if ema9 > ema21 and ema9 > float(prev["ema9"]):
-            score += 28.0
+            score += 25.0
             setup_type = "EMA_TREND"
         if spot > vwap and float(prev["Close"]) >= float(prev["vwap"]):
-            score += 22.0
+            score += 20.0
             setup_type = "VWAP_HOLD"
         if spot > float(recent["High"].max()):
-            score += 25.0
+            score += 22.0
             setup_type = "BREAKOUT_1H"
-        if 55.0 <= rsi <= 72.0:
-            score += 15.0
-        if adx >= 25.0:
+        if 52.0 <= rsi <= 74.0:
+            score += 13.0
+        if adx >= 23.0:
             score += 10.0
+        if rvol >= 1.3:
+            score += 10.0
+        if spot > session_open:
+            score += 5.0
     else:
         if ema9 < ema21 and ema9 < float(prev["ema9"]):
-            score += 28.0
+            score += 25.0
             setup_type = "EMA_TREND"
         if spot < vwap and float(prev["Close"]) <= float(prev["vwap"]):
-            score += 22.0
+            score += 20.0
             setup_type = "VWAP_REJECT"
         if spot < float(recent["Low"].min()):
-            score += 25.0
+            score += 22.0
             setup_type = "BREAKDOWN_1H"
-        if 28.0 <= rsi <= 45.0:
-            score += 15.0
-        if adx >= 25.0:
+        if 26.0 <= rsi <= 48.0:
+            score += 13.0
+        if adx >= 23.0:
             score += 10.0
+        if rvol >= 1.3:
+            score += 10.0
+        if spot < session_open:
+            score += 5.0
 
+    score = min(100.0, score)
     if score < NSE_MIN_CONFIDENCE:
-        return None
+        stats["low_tech_score"] += 1
+        return None, []
 
-    allowed_rca, rca_reason = can_trade_nse_stock_rca(
+    allowed_rca, rca_reason, rca_warnings = can_trade_nse_stock_rca(
         conn=conn,
         symbol=symbol,
         side=side,
@@ -477,14 +569,17 @@ def evaluate_nse_stock_setup(
         now_ist=now_ist,
     )
     if not allowed_rca:
+        stats["rca_blocked"] += 1
         print(f"[NSE SKIP] {rca_reason}")
-        return None
+        return None, rca_warnings
 
+    stats["qualified"] += 1
     alloc_budget = STARTING_CAPITAL_INR * MAX_POSITION_PCT
     qty = max(1, int(alloc_budget // spot))
     metrics = {
         "spot": round(spot, 2),
         "session_open": round(session_open, 2),
+        "rvol": round(rvol, 2),
         "ema9": round(ema9, 2),
         "ema21": round(ema21, 2),
         "ema50": round(ema50, 2),
@@ -495,15 +590,30 @@ def evaluate_nse_stock_setup(
         "minus_di": round(minus_di, 1),
         "ema9_dist_atr": round(ema9_dist_atr, 2),
     }
+    recent_bars = [
+        {
+            "o": round(float(r["Open"]), 2),
+            "h": round(float(r["High"]), 2),
+            "l": round(float(r["Low"]), 2),
+            "c": round(float(r["Close"]), 2),
+            "v": int(r["Volume"] or 0),
+        }
+        for _, r in ind.tail(8).iterrows()
+    ]
 
-    return StockCandidate(
-        symbol=symbol,
-        side=side,
-        price=round(spot, 2),
-        qty=qty,
-        score=round(score, 1),
-        setup_type=setup_type,
-        metrics=metrics,
+    return (
+        StockCandidate(
+            symbol=symbol,
+            side=side,
+            price=round(spot, 2),
+            qty=qty,
+            score=round(score, 1),
+            setup_type=setup_type,
+            catalyst=catalyst,
+            metrics=metrics,
+            recent_bars=recent_bars,
+        ),
+        rca_warnings,
     )
 
 
@@ -579,7 +689,6 @@ def manage_open_positions(
 
 def run_cycle(
     conn: sqlite3.Connection,
-    symbols: list[str],
     now_dt: datetime | None = None,
     test_mode: bool = False,
 ) -> None:
@@ -588,34 +697,59 @@ def run_cycle(
         print(f"[NSE SKIP] Outside NSE cash window ({now_ist.strftime('%H:%M')} IST)")
         return
 
+    open_rows = conn.execute("SELECT symbol FROM trades WHERE status = 'OPEN'").fetchall()
+    open_syms = [r[0] for r in open_rows]
+
+    ai_catalysts = discover_trending_nse_stocks_with_ai(now_ist=now_ist, max_stocks=12)
+    all_symbols = sorted(set(ai_catalysts.keys()) | set(open_syms))
+    if not all_symbols:
+        return
+
+    raw = yf.download(
+        tickers=all_symbols,
+        period="5d",
+        interval="5m",
+        group_by="ticker",
+        progress=False,
+        auto_adjust=False,
+        threads=True,
+    )
+    if raw is None or raw.empty:
+        print("[WARN] Empty 5m candle data returned from yfinance for AI-discovered symbols.")
+        return
+
+    frames_by_symbol: dict[str, pd.DataFrame] = {}
     latest_prices: dict[str, tuple[float, dict]] = {}
-    candidates: list[StockCandidate] = []
 
-    for sym in symbols:
-        df = yf.download(sym, period="5d", interval="5m", progress=False, auto_adjust=False)
-        if df is None or df.empty:
+    for sym in all_symbols:
+        try:
+            if isinstance(raw.columns, pd.MultiIndex):
+                if sym not in raw.columns.get_level_values(0):
+                    continue
+                df = raw[sym].dropna(subset=["Close"]).copy()
+            else:
+                df = raw.dropna(subset=["Close"]).copy()
+
+            if df.empty or len(df) < 55:
+                continue
+
+            frames_by_symbol[sym] = df
+            ind = compute_nse_indicators(df)
+            last = ind.iloc[-1]
+            spot = float(last["Close"])
+            atr = max(float(last["atr"]), 0.25)
+            latest_prices[sym] = (
+                spot,
+                {
+                    "spot": round(spot, 2),
+                    "ema50": round(float(last["ema50"]), 2),
+                    "vwap": round(float(last["vwap"]), 2),
+                    "adx": round(float(last["adx"]), 1),
+                    "ema9_dist_atr": round(abs(spot - float(last["ema9"])) / atr, 2),
+                },
+            )
+        except Exception:
             continue
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-
-        ind = compute_nse_indicators(df)
-        last = ind.iloc[-1]
-        spot = float(last["Close"])
-        atr = max(float(last["atr"]), 0.25)
-        latest_prices[sym] = (
-            spot,
-            {
-                "spot": round(spot, 2),
-                "ema50": round(float(last["ema50"]), 2),
-                "vwap": round(float(last["vwap"]), 2),
-                "adx": round(float(last["adx"]), 1),
-                "ema9_dist_atr": round(abs(spot - float(last["ema9"])) / atr, 2),
-            },
-        )
-
-        cand = evaluate_nse_stock_setup(conn=conn, symbol=sym, df=df, now_ist=now_ist, allow_short=False)
-        if cand is not None:
-            candidates.append(cand)
 
     manage_open_positions(conn=conn, latest_prices=latest_prices, now_ist=now_ist)
 
@@ -623,17 +757,50 @@ def run_cycle(
         print(f"[NSE SKIP ENTRY] Past entry cutoff ({now_ist.strftime('%H:%M')} IST)")
         return
 
+    stats = {
+        "qualified": 0,
+        "regime_filtered": 0,
+        "low_tech_score": 0,
+        "rca_blocked": 0,
+        "insufficient_bars": 0,
+    }
+    qualified_candidates: list[tuple[StockCandidate, list[str]]] = []
+
+    for sym, catalyst in ai_catalysts.items():
+        df = frames_by_symbol.get(sym)
+        cand, rca_warnings = evaluate_nse_stock_setup(
+            conn=conn,
+            symbol=sym,
+            catalyst=catalyst,
+            df=df,
+            now_ist=now_ist,
+            stats=stats,
+            allow_short=False,
+        )
+        if cand is not None:
+            qualified_candidates.append((cand, rca_warnings))
+
+    print(
+        f"[NSE SCAN SUMMARY] ai_discovered={len(ai_catalysts)} | qualified={stats['qualified']} | "
+        f"regime_filtered={stats['regime_filtered']} | low_tech_score={stats['low_tech_score']} | "
+        f"rca_blocked={stats['rca_blocked']} | insufficient_bars={stats['insufficient_bars']}"
+    )
+
     open_count = int(conn.execute("SELECT COUNT(*) FROM trades WHERE status = 'OPEN'").fetchone()[0])
-    open_syms = {
+    active_open_syms = {
         r[0] for r in conn.execute("SELECT symbol FROM trades WHERE status = 'OPEN'").fetchall()
     }
 
-    candidates.sort(key=lambda c: c.score, reverse=True)
-    for cand in candidates:
-        if open_count >= MAX_OPEN_POSITIONS or cand.symbol in open_syms:
+    qualified_candidates.sort(key=lambda pair: pair[0].score, reverse=True)
+    for cand, rca_warnings in qualified_candidates:
+        if open_count >= MAX_OPEN_POSITIONS or cand.symbol in active_open_syms:
             break
 
-        ai_ok, ai_conf, ai_reason = score_nse_setup_with_ai(cand, now_ist=now_ist)
+        ai_ok, ai_conf, ai_reason = select_and_score_candidate_with_ai(
+            candidate=cand,
+            rca_warnings=rca_warnings,
+            now_ist=now_ist,
+        )
         if not ai_ok:
             print(f"[NSE AI SKIP] {cand.symbol} ai_conf={ai_conf:.1f} -> {ai_reason}")
             continue
@@ -644,7 +811,8 @@ def run_cycle(
         if test_mode:
             print(
                 f"[NSE TEST SIGNAL] {cand.symbol} {cand.side} qty={cand.qty} @ {cand.price} "
-                f"(tech={cand.score}, ai_conf={ai_conf:.1f}, setup={cand.setup_type}) - {ai_reason}"
+                f"(tech={cand.score}, ai_conf={ai_conf:.1f}, setup={cand.setup_type}, "
+                f"catalyst={cand.catalyst!r}) - {ai_reason}"
             )
             continue
 
@@ -672,15 +840,16 @@ def run_cycle(
         )
         conn.commit()
         open_count += 1
-        open_syms.add(cand.symbol)
+        active_open_syms.add(cand.symbol)
         print(
             f"[NSE OPEN] {cand.symbol} {cand.side} qty={cand.qty} @ {cand.price} "
-            f"(tech={cand.score}, ai_conf={ai_conf:.1f}, setup={cand.setup_type})"
+            f"(tech={cand.score}, ai_conf={ai_conf:.1f}, setup={cand.setup_type}, "
+            f"catalyst={cand.catalyst!r})"
         )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="NSE Intraday Stock Agent")
+    parser = argparse.ArgumentParser(description="AI-Discovered NSE Intraday Stock Agent")
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--sleep-seconds", type=int, default=300)
     parser.add_argument("--test", action="store_true")
@@ -690,10 +859,9 @@ def main() -> None:
         args.test = True
 
     conn = init_db(DB_PATH)
-    symbols = load_watchlist()
     try:
         for i in range(max(1, args.cycles)):
-            run_cycle(conn=conn, symbols=symbols, test_mode=args.test)
+            run_cycle(conn=conn, test_mode=args.test)
             if i < args.cycles - 1 and not args.test:
                 pytime.sleep(args.sleep_seconds)
     finally:
