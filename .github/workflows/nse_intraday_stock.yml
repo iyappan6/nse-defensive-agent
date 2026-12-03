@@ -2,94 +2,117 @@ name: NSE Intraday Stock Agent
 
 on:
   schedule:
-    # Every 5 minutes during NSE market hours (09:15-15:25 IST = 03:45-09:55 UTC, Mon-Fri)
-    - cron: "45,50,55 3 * * 1-5"
-    - cron: "*/5 4-9 * * 1-5"
+    # Seed triggers covering NSE cash session (09:15-15:30 IST = 03:45-10:00 UTC), Mon-Fri
+    - cron: '45 3 * * 1-5'
+    - cron: '0,15,30,45 4-9 * * 1-5'
   workflow_dispatch:
     inputs:
-      mode:
-        description: "Run mode: burst (5m check) or test (single scan)"
+      test_mode:
+        description: 'Run single dry-run test scan without opening live paper trades'
         required: false
-        default: "burst"
-        type: choice
-        options:
-          - burst
-          - test
+        default: 'false'
+        type: boolean
+      chain_next:
+        description: 'Automatically trigger next 15m burst during NSE market hours'
+        required: false
+        default: 'true'
+        type: boolean
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
-  group: nse-intraday-stock-agent
+  group: nse-intraday-stock-agent-chain
   cancel-in-progress: false
 
 jobs:
-  trade-nse-stocks:
+  run-nse-intraday:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-          cache: "pip"
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Syntax check
-        run: python -m py_compile nse_intraday_stock_agent.py
-
-      - name: Run NSE intraday stock agent
+      - name: Run NSE Intraday Stock Agent (3x 5-Min Cycles)
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SEND_HOLD_ALERTS: "false"
         run: |
-          if [ "${{ inputs.mode }}" = "test" ]; then
-            python nse_intraday_stock_agent.py --test
+          set -u
+          if [ "${{ github.event.inputs.test_mode }}" == "true" ]; then
+            python -u nse_intraday_stock_agent.py --test
           else
-            python nse_intraday_stock_agent.py --burst-minutes 5
+            python -u nse_intraday_stock_agent.py --cycles 3 --sleep-seconds 300
           fi
 
-      - name: Commit updated intraday_stock_trades.db
+      - name: Commit and push nse_intraday_trades.db safely
+        id: db_commit
+        if: always()
         run: |
-          set -e
-          mkdir -p "$(dirname intraday_stock_trades.db)"
-          if [ ! -f "intraday_stock_trades.db" ]; then
-            echo "intraday_stock_trades.db not found; skipping commit."
+          if [ ! -f "nse_intraday_trades.db" ]; then
+            echo "db_changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase origin "${{ github.ref_name }}" || true
-          git add intraday_stock_trades.db
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update intraday_stock_trades.db [skip ci]"
-            git push
-          else
-            echo "No changes to intraday_stock_trades.db"
+
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+
+          git add -f nse_intraday_trades.db
+          if git diff --staged --quiet; then
+            echo "No changes in nse_intraday_trades.db."
+            echo "db_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-      - name: Run send_trade_summary.py after 09:55 UTC on weekdays
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          set -e
-          now_hm=$(date -u +%H%M)
-          dow=$(date -u +%u)
-          if [ "$dow" -ge 1 ] && [ "$dow" -le 5 ] && [ "$now_hm" -ge "0955" ]; then
-            if [ -f "send_trade_summary.py" ]; then
-              python send_trade_summary.py
-            else
-              echo "send_trade_summary.py not found in repo root; skipping summary."
+          echo "db_changed=true" >> "$GITHUB_OUTPUT"
+          git commit -m "chore(nse): update nse_intraday_trades.db [skip ci]"
+
+          for i in 1 2 3 4; do
+            if git push origin HEAD:"${{ github.ref_name }}"; then
+              echo "Successfully pushed nse_intraday_trades.db."
+              exit 0
             fi
+            echo "Push conflict detected (attempt $i/4). Rebasing and retrying..."
+            git pull --rebase --autostash origin "${{ github.ref_name }}" || {
+              git rebase --abort || true
+              git fetch origin "${{ github.ref_name }}"
+              git reset --soft "origin/${{ github.ref_name }}"
+              git add -f nse_intraday_trades.db
+              git commit -m "chore(nse): update nse_intraday_trades.db [skip ci]"
+            }
+            sleep $((i * 2))
+          done
+
+          echo "Failed to push nse_intraday_trades.db after 4 attempts."
+          exit 1
+
+      - name: Chain next 15m burst if NSE market is still open
+        if: always() && github.event.inputs.test_mode != 'true' && github.event.inputs.chain_next != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_WORKFLOW_PAT || github.token }}
+        run: |
+          IST_DAY=$(TZ="Asia/Kolkata" date +%u)
+          IST_HHMM=$(TZ="Asia/Kolkata" date +%H%M)
+          WORKFLOW_FILE=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+
+          if [ "$IST_DAY" -le 5 ] && [ "$IST_HHMM" -ge "0915" ] && [ "$IST_HHMM" -lt "1530" ]; then
+            echo "NSE market is open. Dispatching next 15m NSE intraday burst..."
+            gh workflow run "$WORKFLOW_FILE" --ref "${{ github.ref_name }}" -f chain_next=true -f test_mode=false
           else
-            echo "Skipping summary (UTC time: $now_hm, weekday: $dow; runs after 09:55 UTC Mon-Fri)."
+            echo "NSE market is closed. Ending NSE intraday chain for today."
           fi
