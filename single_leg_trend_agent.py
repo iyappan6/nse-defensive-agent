@@ -38,15 +38,20 @@ DEFAULT_SCAN_UNIVERSE = [
 ]
 
 TOP_UNUSUAL_STOCKS = 20
-MIN_CONTRACT_VOLUME = 500
-MIN_VOL_OI_RATIO = 1.25
+MIN_CONTRACT_VOLUME = 250
+MIN_VOL_OI_RATIO = 0.50
 
 # --- Capital, Option Sizing, Technical Score & Risk Constants ---
 STARTING_CAPITAL = 100000.0
 MAX_RISK_PER_TRADE_PCT = 0.05
 OPTION_MULTIPLIER = 100
-MIN_TECH_SCORE = 85.0
+MIN_TECH_SCORE = 74.0
 MIN_ADX_TREND = 20.0
+
+MAX_EMA9_DIST_ATR = 1.25
+MAX_VWAP_DIST_ATR = 1.50
+MAX_WICK_BODY_RATIO = 2.0
+RSI_DIVERGENCE_LOOKBACK = 6
 
 BASE_STOP_LOSS_PCT = -20.0
 PROFIT_TARGET_PCT = 50.0
@@ -62,6 +67,7 @@ STALL_MIN_PNL_PCT = 5.0
 MAX_CONSECUTIVE_LOSSES_PER_DAY = 2
 SAME_SYMBOL_COOLDOWN_MINUTES = 30.0
 MAX_TRADES_PER_DAY = 3
+RCA_LOOKBACK_DAYS = 7
 
 
 @dataclass
@@ -374,6 +380,9 @@ def fetch_option_contract_premium(
         return None
 
 
+# ==========================================
+# 2. SQLITE LEDGER & MULTI-SESSION RCA ENGINE
+# ==========================================
 def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
@@ -411,6 +420,7 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             trade_id INTEGER NOT NULL,
             session_date TEXT NOT NULL,
             symbol TEXT NOT NULL,
+            contract_symbol TEXT NOT NULL DEFAULT '',
             side TEXT NOT NULL,
             setup_type TEXT,
             rca_code TEXT NOT NULL,
@@ -418,10 +428,26 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
             avoid_until TEXT NOT NULL,
             min_adx_override REAL,
             min_score_override REAL,
+            max_ema9_dist_override REAL,
+            max_vwap_dist_override REAL,
             created_at TEXT NOT NULL
         )
         """
     )
+    conn.commit()
+
+    # Safe schema migrations for existing DB files
+    existing_rca_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(rca_lessons)").fetchall()
+    }
+    rca_migrations = {
+        "contract_symbol": "ALTER TABLE rca_lessons ADD COLUMN contract_symbol TEXT NOT NULL DEFAULT ''",
+        "max_ema9_dist_override": "ALTER TABLE rca_lessons ADD COLUMN max_ema9_dist_override REAL",
+        "max_vwap_dist_override": "ALTER TABLE rca_lessons ADD COLUMN max_vwap_dist_override REAL",
+    }
+    for col, ddl in rca_migrations.items():
+        if col not in existing_rca_cols:
+            conn.execute(ddl)
     conn.commit()
     return conn
 
@@ -535,7 +561,11 @@ def classify_failed_trade_rca(
     exit_reason: str,
     pnl_pct: float,
     now: datetime,
-) -> tuple[str, str, int, float | None, float | None]:
+) -> tuple[str, str, int, float | None, float | None, float | None, float | None]:
+    """
+    Diagnoses why a closed losing trade failed and outputs adaptive guardrails:
+    (rca_code, rca_summary, cooldown_mins, min_adx_ovr, min_score_ovr, max_ema9_ovr, max_vwap_ovr)
+    """
     und = str(trade.get("underlying") or trade.get("symbol") or "").upper()
     side = normalize_side(trade.get("side") or "")
     setup_type = (trade.get("setup_type") or "UNKNOWN").upper()
@@ -554,6 +584,8 @@ def classify_failed_trade_rca(
     adx = float(ctx.get("adx", 25.0))
     rsi = float(ctx.get("rsi", 50.0))
     ema9_dist_atr = float(ctx.get("ema9_dist_atr", 0.0))
+    vwap_dist_atr = float(ctx.get("vwap_dist_atr", 0.0))
+    entry_score = float(ctx.get("tech_score", MIN_TECH_SCORE))
 
     opened_dt = _parse_iso_dt(trade.get("opened_at")) or now
     held_mins = max((now - opened_dt).total_seconds() / 60.0, 0.0)
@@ -563,7 +595,9 @@ def classify_failed_trade_rca(
             return (
                 "COUNTER_TREND_TRAP",
                 f"{und} CALL below trend anchor (spot={spot:.2f}, ema50={ema50:.2f}, vwap={vwap:.2f}).",
-                60,
+                90,
+                23.0,
+                min(92.0, entry_score + 4.0),
                 None,
                 None,
             )
@@ -571,7 +605,9 @@ def classify_failed_trade_rca(
             return (
                 "COUNTER_TREND_TRAP",
                 f"{und} PUT above trend anchor (spot={spot:.2f}, ema50={ema50:.2f}, vwap={vwap:.2f}).",
-                60,
+                90,
+                23.0,
+                min(92.0, entry_score + 4.0),
                 None,
                 None,
             )
@@ -580,26 +616,39 @@ def classify_failed_trade_rca(
         return (
             "CHOP_WHIPSAW_STALL",
             f"{und} {side} stalled/whipsawed (ADX={adx:.1f}, exit={exit_reason}, pnl={pnl_pct:+.1f}%).",
-            45,
-            24.0,
+            60,
+            24.5,
+            min(90.0, entry_score + 3.0),
+            None,
             None,
         )
 
-    if ema9_dist_atr > 1.35 or (side == "CALL" and rsi > 70.0) or (side == "PUT" and rsi < 30.0):
+    if (
+        ema9_dist_atr > 1.05
+        or vwap_dist_atr > 1.25
+        or (side == "CALL" and rsi > 68.0)
+        or (side == "PUT" and rsi < 32.0)
+    ):
+        tight_ema9 = round(max(0.75, min(MAX_EMA9_DIST_ATR - 0.25, ema9_dist_atr * 0.85)), 2) if ema9_dist_atr > 0 else 0.95
+        tight_vwap = round(max(0.95, min(MAX_VWAP_DIST_ATR - 0.25, vwap_dist_atr * 0.85)), 2) if vwap_dist_atr > 0 else 1.15
         return (
             "OVEREXTENDED_CHASE",
-            f"{und} {side} chased extended move (dist_ema9={ema9_dist_atr:.2f} ATR, RSI={rsi:.1f}).",
-            45,
+            f"{und} {side} chased stretched move (ema9={ema9_dist_atr:.2f} ATR, vwap={vwap_dist_atr:.2f} ATR, RSI={rsi:.1f}).",
+            90,
             None,
-            None,
+            min(92.0, entry_score + 4.0),
+            tight_ema9,
+            tight_vwap,
         )
 
     return (
         "MOMENTUM_REVERSAL",
         f"{und} {side} ({setup_type}) reversed after {held_mins:.1f}m ({exit_reason}, {pnl_pct:+.1f}%).",
-        45,
-        None,
-        min(96.0, MIN_TECH_SCORE + 4.0),
+        60,
+        22.5,
+        min(92.0, max(MIN_TECH_SCORE + 5.0, entry_score + 3.0)),
+        1.00,
+        1.20,
     )
 
 
@@ -610,7 +659,15 @@ def record_trade_rca(
     pnl_pct: float,
     now: datetime,
 ) -> tuple[str, str]:
-    rca_code, rca_summary, cooldown_mins, adx_ovr, score_ovr = classify_failed_trade_rca(
+    (
+        rca_code,
+        rca_summary,
+        cooldown_mins,
+        adx_ovr,
+        score_ovr,
+        ema9_ovr,
+        vwap_ovr,
+    ) = classify_failed_trade_rca(
         trade=trade,
         exit_reason=exit_reason,
         pnl_pct=pnl_pct,
@@ -618,6 +675,7 @@ def record_trade_rca(
     )
     avoid_until = (now + timedelta(minutes=cooldown_mins)).isoformat()
     und = str(trade.get("underlying") or trade.get("symbol") or "").upper()
+    contract_sym = str(trade.get("symbol") or "")
 
     conn.execute(
         """
@@ -630,16 +688,18 @@ def record_trade_rca(
     conn.execute(
         """
         INSERT INTO rca_lessons (
-            trade_id, session_date, symbol, side, setup_type,
+            trade_id, session_date, symbol, contract_symbol, side, setup_type,
             rca_code, rca_summary, avoid_until,
-            min_adx_override, min_score_override, created_at
+            min_adx_override, min_score_override,
+            max_ema9_dist_override, max_vwap_dist_override, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             int(trade["id"]),
             now.strftime("%Y-%m-%d"),
             und,
+            contract_sym,
             normalize_side(trade.get("side") or ""),
             (trade.get("setup_type") or "UNKNOWN").upper(),
             rca_code,
@@ -647,6 +707,8 @@ def record_trade_rca(
             avoid_until,
             adx_ovr,
             score_ovr,
+            ema9_ovr,
+            vwap_ovr,
             now.isoformat(),
         ),
     )
@@ -657,78 +719,215 @@ def record_trade_rca(
 def check_rca_avoidance_rules(
     conn: sqlite3.Connection,
     underlying: str,
+    contract_symbol: str,
     candidate_side: str,
     candidate_setup: str,
     current_adx: float,
     current_tech_score: float,
     ema9_dist_atr: float,
+    vwap_dist_atr: float,
     now: datetime,
 ) -> tuple[bool, str, list[str]]:
+    """
+    Inspects historical RCA failures over the rolling 7-day window + today's session:
+      1) Blocks re-entering the exact failed option contract symbol.
+      2) Enforces per-stock cooldowns when the same stock + side/setup failed recently.
+      3) Detects repeat failure patterns across stocks (e.g., >=2 recent losses of the same
+         side+setup or same rca_code today) and blocks repeating that mistake.
+      4) Tightens ADX, TechScore, EMA9 ATR, and VWAP ATR thresholds from past RCA overrides.
+    """
+    cutoff_date_str = (now.date() - timedelta(days=RCA_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     today_str = now.strftime("%Y-%m-%d")
     sym = underlying.upper()
+    c_sym = contract_symbol.strip()
     side = normalize_side(candidate_side)
     setup = (candidate_setup or "UNKNOWN").strip().upper()
 
     rows = conn.execute(
         """
-        SELECT symbol, side, setup_type, rca_code, rca_summary, avoid_until,
-               min_adx_override, min_score_override
+        SELECT trade_id, session_date, symbol, contract_symbol, side, setup_type,
+               rca_code, rca_summary, avoid_until,
+               min_adx_override, min_score_override,
+               max_ema9_dist_override, max_vwap_dist_override
         FROM rca_lessons
-        WHERE session_date = ?
+        WHERE session_date >= ?
         ORDER BY id DESC
         """,
-        (today_str,),
+        (cutoff_date_str,),
     ).fetchall()
 
     warnings: list[str] = []
     required_adx = MIN_ADX_TREND
     required_score = MIN_TECH_SCORE
+    allowed_ema9_dist = MAX_EMA9_DIST_ATR
+    allowed_vwap_dist = MAX_VWAP_DIST_ATR
+
+    same_stock_side_losses = 0
+    today_same_side_setup_losses = 0
 
     for r in rows:
+        r_tid = r["trade_id"]
+        r_date = str(r["session_date"] or "")
         r_sym = str(r["symbol"] or "").upper()
+        r_csym = str(r["contract_symbol"] or "").strip()
         r_side = normalize_side(r["side"] or "")
         r_setup = (r["setup_type"] or "UNKNOWN").upper()
-        r_code = r["rca_code"]
-        r_summary = r["rca_summary"]
+        r_code = str(r["rca_code"] or "")
+        r_summary = str(r["rca_summary"] or "")
         avoid_raw = r["avoid_until"]
-        adx_ovr = r["min_adx_override"]
-        score_ovr = r["min_score_override"]
 
-        warnings.append(f"[{r_code}] {r_summary}")
+        warnings.append(f"[T#{r_tid} {r_code}] {r_summary}")
 
-        if adx_ovr is not None:
-            required_adx = max(required_adx, float(adx_ovr))
-        if score_ovr is not None:
-            required_score = max(required_score, float(score_ovr))
-
-        if r_sym == sym and r_code == "OVEREXTENDED_CHASE" and ema9_dist_atr > 1.15:
+        # 1. Never re-enter an exact option contract that already produced an RCA loss
+        if c_sym and r_csym and c_sym == r_csym:
             return (
                 False,
-                f"RCA_BLOCK ({sym} {r_code}): stretched {ema9_dist_atr:.2f} ATR from EMA9",
+                f"RCA_REPEAT_CONTRACT_BLOCK (prior loss Trade #{r_tid} on {c_sym}: {r_code})",
                 warnings,
             )
 
+        # Apply adaptive overrides from today's losses or same-stock recent losses
+        is_today = r_date == today_str
+        is_same_stock = r_sym == sym
+        if is_today or is_same_stock:
+            if r["min_adx_override"] is not None:
+                required_adx = max(required_adx, float(r["min_adx_override"]))
+            if r["min_score_override"] is not None:
+                required_score = max(required_score, float(r["min_score_override"]))
+            if r["max_ema9_dist_override"] is not None:
+                allowed_ema9_dist = min(allowed_ema9_dist, float(r["max_ema9_dist_override"]))
+            if r["max_vwap_dist_override"] is not None:
+                allowed_vwap_dist = min(allowed_vwap_dist, float(r["max_vwap_dist_override"]))
+
+        # 2. Active time cooldown on the same stock + direction/setup
         avoid_dt = _parse_iso_dt(avoid_raw)
         if avoid_dt is not None and now < avoid_dt:
-            if r_sym == sym and (r_side == side or (r_setup and r_setup == setup)):
+            if is_same_stock and (r_side == side or (r_setup and r_setup == setup)):
                 mins_left = (avoid_dt - now).total_seconds() / 60.0
                 return (
                     False,
-                    f"RCA_COOLDOWN ({sym} {r_code} on {r_side}/{r_setup}, {mins_left:.1f}m left)",
+                    f"RCA_COOLDOWN ({sym} {r_code} from Trade #{r_tid} on {r_side}/{r_setup}, {mins_left:.1f}m left)",
                     warnings,
                 )
 
-    if current_adx < required_adx:
-        return False, f"RCA_ADX_FLOOR (ADX={current_adx:.1f} < {required_adx:.1f})", warnings
+        # 3. Count repeat pattern failures
+        if is_same_stock and r_side == side:
+            same_stock_side_losses += 1
+        if is_today and r_side == side and r_setup == setup:
+            today_same_side_setup_losses += 1
 
-    if current_tech_score <= required_score:
+    # Block if this exact stock + direction already failed >= 2 times in lookback window
+    if same_stock_side_losses >= 2:
         return (
             False,
-            f"RCA_TECH_SCORE_FLOOR ({current_tech_score:.1f} <= {required_score:.1f})",
+            f"RCA_REPEAT_SYMBOL_PATTERN ({sym} {side} failed {same_stock_side_losses}x in last {RCA_LOOKBACK_DAYS}d)",
+            warnings,
+        )
+
+    # Block if the same direction + setup pattern already failed >= 2 times today across market
+    if today_same_side_setup_losses >= 2:
+        return (
+            False,
+            f"RCA_REPEAT_SETUP_PATTERN ({side} {setup} failed {today_same_side_setup_losses}x today)",
+            warnings,
+        )
+
+    # 4. Enforce RCA-tightened thresholds
+    if ema9_dist_atr > allowed_ema9_dist:
+        return (
+            False,
+            f"RCA_EMA9_STRETCH_BLOCK ({sym}: {ema9_dist_atr:.2f} ATR > RCA cap {allowed_ema9_dist:.2f})",
+            warnings,
+        )
+
+    if vwap_dist_atr > allowed_vwap_dist:
+        return (
+            False,
+            f"RCA_VWAP_STRETCH_BLOCK ({sym}: {vwap_dist_atr:.2f} ATR > RCA cap {allowed_vwap_dist:.2f})",
+            warnings,
+        )
+
+    if current_adx < required_adx:
+        return (
+            False,
+            f"RCA_ADX_FLOOR ({sym}: ADX={current_adx:.1f} < RCA floor {required_adx:.1f})",
+            warnings,
+        )
+
+    if current_tech_score < required_score:
+        return (
+            False,
+            f"RCA_TECH_SCORE_FLOOR ({sym}: score={current_tech_score:.1f} < RCA floor {required_score:.1f})",
             warnings,
         )
 
     return True, "RCA_CLEAR", warnings
+
+
+def _detect_rsi_divergence(side: str, ind: pd.DataFrame | None) -> str | None:
+    if ind is None or len(ind) < RSI_DIVERGENCE_LOOKBACK + 1:
+        return None
+    if "rsi" not in ind.columns or "High" not in ind.columns or "Low" not in ind.columns:
+        return None
+
+    win = ind.iloc[-(RSI_DIVERGENCE_LOOKBACK + 1) :]
+    curr = win.iloc[-1]
+    prior = win.iloc[:-1]
+
+    curr_rsi = float(curr["rsi"])
+    if not np.isfinite(curr_rsi):
+        return None
+
+    s = normalize_side(side)
+    if s == "CALL":
+        prev_high_idx = prior["High"].idxmax()
+        prev_high = float(prior.loc[prev_high_idx, "High"])
+        prev_rsi = float(prior.loc[prev_high_idx, "rsi"])
+        curr_high = float(curr["High"])
+        if np.isfinite(prev_rsi) and curr_high > prev_high and curr_rsi < prev_rsi - 1.5 and curr_rsi >= 60.0:
+            return (
+                f"RSI_DIVERGENCE (CALL higher high {curr_high:.2f} > {prev_high:.2f}, "
+                f"RSI {curr_rsi:.1f} < {prev_rsi:.1f})"
+            )
+    elif s == "PUT":
+        prev_low_idx = prior["Low"].idxmin()
+        prev_low = float(prior.loc[prev_low_idx, "Low"])
+        prev_rsi = float(prior.loc[prev_low_idx, "rsi"])
+        curr_low = float(curr["Low"])
+        if np.isfinite(prev_rsi) and curr_low < prev_low and curr_rsi > prev_rsi + 1.5 and curr_rsi <= 40.0:
+            return (
+                f"RSI_DIVERGENCE (PUT lower low {curr_low:.2f} < {prev_low:.2f}, "
+                f"RSI {curr_rsi:.1f} > {prev_rsi:.1f})"
+            )
+    return None
+
+
+def _detect_candle_wick_rejection(side: str, ind: pd.DataFrame | None) -> str | None:
+    if ind is None or ind.empty:
+        return None
+    last = ind.iloc[-1]
+    o = float(last["Open"])
+    h = float(last["High"])
+    l = float(last["Low"])
+    c = float(last["Close"])
+    body = max(abs(c - o), 0.01)
+
+    s = normalize_side(side)
+    if s == "CALL":
+        upper_wick = max(0.0, h - max(o, c))
+        if upper_wick / body >= MAX_WICK_BODY_RATIO and c <= o + (0.25 * (h - l)):
+            return (
+                f"WICK_REJECTION (CALL upper wick {upper_wick:.2f} vs body {body:.2f}, "
+                f"ratio={upper_wick / body:.1f}x)"
+            )
+    elif s == "PUT":
+        lower_wick = max(0.0, min(o, c) - l)
+        if lower_wick / body >= MAX_WICK_BODY_RATIO and c >= min(o, c) + (0.75 * max(h - l, 0.01)):
+            return (
+                f"WICK_REJECTION (PUT lower wick {lower_wick:.2f} vs body {body:.2f}, "
+                f"ratio={lower_wick / body:.1f}x)"
+            )
+    return None
 
 
 def detect_reversal_or_counter_trend_trap(
@@ -746,6 +945,7 @@ def detect_reversal_or_counter_trend_trap(
     plus_di: float,
     minus_di: float,
     ema9_dist_atr: float,
+    ind: pd.DataFrame | None = None,
 ) -> tuple[bool, str]:
     s = normalize_side(side)
 
@@ -773,7 +973,40 @@ def detect_reversal_or_counter_trend_trap(
         if spot > ema9 and prev_close <= prev_ema9 and ema9_dist_atr > 1.1:
             return True, f"MOMENTUM_REVERSAL (reclaimed EMA9 after {ema9_dist_atr:.2f} ATR drop)"
 
+    div_reason = _detect_rsi_divergence(s, ind)
+    if div_reason:
+        return True, f"MOMENTUM_REVERSAL ({div_reason})"
+
+    wick_reason = _detect_candle_wick_rejection(s, ind)
+    if wick_reason:
+        return True, f"MOMENTUM_REVERSAL ({wick_reason})"
+
     return False, "CLEAR"
+
+
+def check_atr_extension_cap(
+    symbol: str,
+    side: str,
+    spot: float,
+    ema9: float,
+    vwap: float,
+    atr: float,
+) -> tuple[bool, str]:
+    safe_atr = max(float(atr), 0.1)
+    ema9_dist = abs(float(spot) - float(ema9)) / safe_atr
+    vwap_dist = abs(float(spot) - float(vwap)) / safe_atr
+
+    if ema9_dist > MAX_EMA9_DIST_ATR:
+        return True, (
+            f"ATR_EXTENSION_CAP ({symbol} {normalize_side(side)}): "
+            f"|spot-EMA9|/ATR = {ema9_dist:.2f} > {MAX_EMA9_DIST_ATR:.2f}"
+        )
+    if vwap_dist > MAX_VWAP_DIST_ATR:
+        return True, (
+            f"ATR_EXTENSION_CAP ({symbol} {normalize_side(side)}): "
+            f"|spot-VWAP|/ATR = {vwap_dist:.2f} > {MAX_VWAP_DIST_ATR:.2f}"
+        )
+    return False, "WITHIN_ATR_CAP"
 
 
 def update_profit_lock(
@@ -1000,6 +1233,7 @@ def compute_technical_score(
     minus_di = float(last["minus_di"])
     adx = float(last["adx"])
     ema9_dist_atr = abs(spot - ema9) / atr
+    vwap_dist_atr = abs(spot - vwap) / atr
 
     bullish_regime = (
         spot > ema50
@@ -1029,6 +1263,7 @@ def compute_technical_score(
         "plus_di": round(plus_di, 1),
         "minus_di": round(minus_di, 1),
         "ema9_dist_atr": round(ema9_dist_atr, 2),
+        "vwap_dist_atr": round(vwap_dist_atr, 2),
     }
 
     if preferred_side == "CALL" and not bullish_regime:
@@ -1054,7 +1289,7 @@ def compute_technical_score(
         if spot > recent_high:
             tech_score += 25.0
             setup_type = "BREAKOUT_1H"
-        if 55.0 <= rsi <= 72.0:
+        if 50.0 <= rsi <= 75.0:
             tech_score += 15.0
         if adx >= 25.0:
             tech_score += 10.0
@@ -1069,7 +1304,7 @@ def compute_technical_score(
         if spot < recent_low:
             tech_score += 25.0
             setup_type = "BREAKDOWN_1H"
-        if 28.0 <= rsi <= 45.0:
+        if 25.0 <= rsi <= 50.0:
             tech_score += 15.0
         if adx >= 25.0:
             tech_score += 10.0
@@ -1089,9 +1324,6 @@ def detect_option_signal_from_uoa(
     df_5m = flow_info.get("df_5m")
     if df_5m is None or len(df_5m) < 55:
         return None
-
-    best_c: UnusualContractPick = flow_info["best_contract"]
-    preferred_side = normalize_side(best_c.opt_side)
 
     ind = compute_chart_indicators(df_5m)
     last = ind.iloc[-1]
@@ -1114,6 +1346,7 @@ def detect_option_signal_from_uoa(
     minus_di = float(last["minus_di"])
     adx = float(last["adx"])
     ema9_dist_atr = abs(spot - ema9) / atr
+    vwap_dist_atr = round(abs(spot - vwap) / atr, 2)
 
     today_bars = (
         ind[ind.index.tz_convert(SESSION_TZ).date == now.date()]
@@ -1122,85 +1355,126 @@ def detect_option_signal_from_uoa(
     )
     session_open = float(today_bars["Open"].iloc[0]) if not today_bars.empty else spot
 
-    tech_score, allowed_side, setup_type, metrics = compute_technical_score(
-        ind=ind,
-        session_open=session_open,
-        preferred_side=preferred_side,
-    )
-    if allowed_side is None:
-        return None
+    contract_candidates: list[UnusualContractPick] = []
+    for key in ("top_call", "top_put"):
+        raw_c = flow_info.get(key)
+        if isinstance(raw_c, dict):
+            contract_candidates.append(UnusualContractPick(**raw_c))
+        elif isinstance(raw_c, UnusualContractPick):
+            contract_candidates.append(raw_c)
+    if not contract_candidates and flow_info.get("best_contract"):
+        contract_candidates.append(flow_info["best_contract"])
 
-    is_trap, trap_reason = detect_reversal_or_counter_trend_trap(
-        side=allowed_side,
-        spot=spot,
-        prev_close=prev_close,
-        ema9=ema9,
-        prev_ema9=prev_ema9,
-        ema21=ema21,
-        ema50=ema50,
-        vwap=vwap,
-        rsi=rsi,
-        prev_rsi=prev_rsi,
-        adx=adx,
-        plus_di=plus_di,
-        minus_di=minus_di,
-        ema9_dist_atr=ema9_dist_atr,
-    )
-    if is_trap:
-        print(f"[TRAP SKIP] {underlying} {best_c.contract_symbol} {allowed_side}: {trap_reason}")
-        return None
+    for pick in contract_candidates:
+        preferred_side = normalize_side(pick.opt_side)
+        tech_score, allowed_side, setup_type, metrics = compute_technical_score(
+            ind=ind,
+            session_open=session_open,
+            preferred_side=preferred_side,
+        )
+        metrics["vwap_dist_atr"] = vwap_dist_atr
 
-    if tech_score <= MIN_TECH_SCORE:
-        return None
+        if allowed_side is None:
+            print(
+                f"[UOA SKIP] {underlying} {pick.contract_symbol} ({preferred_side}): "
+                f"{setup_type} (spot={spot:.2f}, ema50={ema50:.2f}, vwap={vwap:.2f}, ADX={adx:.1f})"
+            )
+            continue
 
-    allowed_rca, rca_reason, _ = check_rca_avoidance_rules(
-        conn=conn,
-        underlying=underlying,
-        candidate_side=allowed_side,
-        candidate_setup=setup_type,
-        current_adx=adx,
-        current_tech_score=tech_score,
-        ema9_dist_atr=ema9_dist_atr,
-        now=now,
-    )
-    if not allowed_rca:
-        print(f"[SKIP ENTRY] {underlying} {rca_reason}")
-        return None
+        is_trap, trap_reason = detect_reversal_or_counter_trend_trap(
+            side=allowed_side,
+            spot=spot,
+            prev_close=prev_close,
+            ema9=ema9,
+            prev_ema9=prev_ema9,
+            ema21=ema21,
+            ema50=ema50,
+            vwap=vwap,
+            rsi=rsi,
+            prev_rsi=prev_rsi,
+            adx=adx,
+            plus_di=plus_di,
+            minus_di=minus_di,
+            ema9_dist_atr=ema9_dist_atr,
+            ind=ind,
+        )
+        if is_trap:
+            print(f"[TRAP SKIP] {underlying} {pick.contract_symbol} {allowed_side}: {trap_reason}")
+            continue
 
-    contract_cost = best_c.premium_price * OPTION_MULTIPLIER
-    max_budget = STARTING_CAPITAL * MAX_RISK_PER_TRADE_PCT
-    qty = max(1, int(max_budget // max(contract_cost, 1.0)))
+        overextended, ext_reason = check_atr_extension_cap(
+            symbol=underlying,
+            side=allowed_side,
+            spot=spot,
+            ema9=ema9,
+            vwap=vwap,
+            atr=atr,
+        )
+        if overextended:
+            print(f"[EXT SKIP] {ext_reason} (tech_score={tech_score:.1f})")
+            continue
 
-    metrics.update(
-        {
-            "underlying": underlying.upper(),
-            "contract_symbol": best_c.contract_symbol,
-            "strike": best_c.strike,
-            "expiry": best_c.expiry,
-            "opt_side": allowed_side,
-            "contract_volume": best_c.contract_volume,
-            "open_interest": best_c.open_interest,
-            "vol_oi_ratio": best_c.vol_oi_ratio,
-            "quote_side": best_c.quote_side,
-            "bid": best_c.bid,
-            "ask": best_c.ask,
-            "stock_chg_pct": flow_info["stock_chg_pct"],
-            "stock_rvol": flow_info["stock_rvol"],
-        }
-    )
+        if tech_score < MIN_TECH_SCORE:
+            print(
+                f"[SCORE SKIP] {underlying} {pick.contract_symbol} ({allowed_side}): "
+                f"tech_score={tech_score:.1f} < {MIN_TECH_SCORE:.1f} "
+                f"(setup={setup_type}, RSI={rsi:.1f}, ADX={adx:.1f})"
+            )
+            continue
 
-    return OptionTradeSignal(
-        symbol=best_c.contract_symbol,
-        underlying=underlying.upper(),
-        side=allowed_side,
-        strike=best_c.strike,
-        expiry=best_c.expiry,
-        entry_price=best_c.premium_price,
-        qty=qty,
-        confidence=tech_score,
-        setup_type=setup_type,
-        entry_context=metrics,
-    )
+        # Check historical RCA failures and avoid repeating the same mistake
+        allowed_rca, rca_reason, _ = check_rca_avoidance_rules(
+            conn=conn,
+            underlying=underlying,
+            contract_symbol=pick.contract_symbol,
+            candidate_side=allowed_side,
+            candidate_setup=setup_type,
+            current_adx=adx,
+            current_tech_score=tech_score,
+            ema9_dist_atr=ema9_dist_atr,
+            vwap_dist_atr=vwap_dist_atr,
+            now=now,
+        )
+        if not allowed_rca:
+            print(f"[RCA AVOIDANCE BLOCK] {underlying} {pick.contract_symbol}: {rca_reason}")
+            continue
+
+        contract_cost = pick.premium_price * OPTION_MULTIPLIER
+        max_budget = STARTING_CAPITAL * MAX_RISK_PER_TRADE_PCT
+        qty = max(1, int(max_budget // max(contract_cost, 1.0)))
+
+        metrics.update(
+            {
+                "underlying": underlying.upper(),
+                "contract_symbol": pick.contract_symbol,
+                "strike": pick.strike,
+                "expiry": pick.expiry,
+                "opt_side": allowed_side,
+                "contract_volume": pick.contract_volume,
+                "open_interest": pick.open_interest,
+                "vol_oi_ratio": pick.vol_oi_ratio,
+                "quote_side": pick.quote_side,
+                "bid": pick.bid,
+                "ask": pick.ask,
+                "stock_chg_pct": flow_info["stock_chg_pct"],
+                "stock_rvol": flow_info["stock_rvol"],
+            }
+        )
+
+        return OptionTradeSignal(
+            symbol=pick.contract_symbol,
+            underlying=underlying.upper(),
+            side=allowed_side,
+            strike=pick.strike,
+            expiry=pick.expiry,
+            entry_price=pick.premium_price,
+            qty=qty,
+            confidence=tech_score,
+            setup_type=setup_type,
+            entry_context=metrics,
+        )
+
+    return None
 
 
 def compute_pnl_pct(trade: dict, current_premium: float) -> float:
@@ -1227,7 +1501,7 @@ def _notify_option_close(
     bal = get_virtual_balance(conn)
     icon = "✅" if pnl_usd >= 0 else "❌"
     rca_line = (
-        f"\n<b>RCA Lesson:</b> <code>{esc(rca_code)}</code> — {esc(rca_summary)}"
+        f"\n<b>RCA Lesson Saved:</b> <code>{esc(rca_code)}</code> — {esc(rca_summary)}"
         if rca_code
         else ""
     )
@@ -1298,6 +1572,7 @@ def run_cycle(
                 plus_di=float(last_b["plus_di"]),
                 minus_di=float(last_b["minus_di"]),
                 ema9_dist_atr=dist_b,
+                ind=ind_open,
             )
             trap_exit = is_trap_open and (pnl_pct > 0.0 or int(open_trade.get("lock_stage") or 0) > 0)
             trap_reason = f"TRAP_OR_REVERSAL_EXIT ({raw_trap_reason})"
