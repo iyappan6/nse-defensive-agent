@@ -69,6 +69,9 @@ SAME_SYMBOL_COOLDOWN_MINUTES = 30.0
 MAX_TRADES_PER_DAY = 3
 RCA_LOOKBACK_DAYS = 7
 
+OPEN_TRADE_POLL_SECONDS = 60
+DEFAULT_SCAN_INTERVAL_SECONDS = 300
+
 
 @dataclass
 class UnusualContractPick:
@@ -1516,7 +1519,7 @@ def _manage_open_trade(
 ) -> bool:
     """
     Monitors ONLY the active OPEN trade while pausing all scanning for other stocks.
-    Returns True if the trade was closed this cycle (so scanning can resume), False if still OPEN.
+    Returns True if the trade was closed this cycle, False if still OPEN.
     """
     und = str(open_trade.get("underlying") or open_trade.get("symbol") or "").upper()
     contract_sym = str(open_trade["symbol"])
@@ -1652,13 +1655,11 @@ def run_cycle(
     now = _session_now(now_dt)
     open_trade = get_open_trade(conn)
 
-    # 1. If a trade is already OPEN, stop scanning other stocks and manage it until closed.
     if open_trade is not None:
         was_closed = _manage_open_trade(conn=conn, open_trade=open_trade, now=now)
         if not was_closed:
             return
 
-    # 2. Only scan other stocks once no OPEN trade remains.
     past_cutoff, cutoff_reason = is_past_eod_entry_cutoff(now)
     if past_cutoff and not test_mode:
         print(f"[SKIP ENTRY] {cutoff_reason}")
@@ -1717,16 +1718,32 @@ def run_cycle(
 def run_burst_loop(
     symbols: list[str],
     burst_minutes: int = 15,
-    interval_seconds: int = 300,
+    interval_seconds: int = DEFAULT_SCAN_INTERVAL_SECONDS,
     test_mode: bool = False,
 ) -> None:
     conn = init_db(DB_PATH)
     try:
-        cycles = max(1, burst_minutes * 60 // max(1, interval_seconds))
-        for idx in range(cycles):
+        max_duration_secs = max(1, burst_minutes * 60)
+        deadline = pytime.monotonic() + max_duration_secs
+
+        while True:
             run_cycle(conn, symbols=symbols, test_mode=test_mode)
-            if idx < cycles - 1 and not test_mode:
-                pytime.sleep(interval_seconds)
+            if test_mode:
+                break
+
+            remaining_secs = deadline - pytime.monotonic()
+            if remaining_secs <= 1.0:
+                break
+
+            has_open_trade = get_open_trade(conn) is not None
+            desired_sleep = OPEN_TRADE_POLL_SECONDS if has_open_trade else max(1, interval_seconds)
+            sleep_secs = min(desired_sleep, remaining_secs)
+            if sleep_secs <= 0:
+                break
+
+            mode_label = "OPEN_TRADE_60S" if has_open_trade else f"SCAN_{int(desired_sleep)}S"
+            print(f"[LOOP SLEEP] {mode_label}: sleeping {sleep_secs:.1f}s ({remaining_secs:.1f}s left in burst)")
+            pytime.sleep(sleep_secs)
     finally:
         conn.close()
 
@@ -1737,7 +1754,7 @@ def main() -> None:
     )
     parser.add_argument("--symbols", nargs="+", default=DEFAULT_SCAN_UNIVERSE)
     parser.add_argument("--burst-minutes", type=int, default=15)
-    parser.add_argument("--interval-seconds", type=int, default=300)
+    parser.add_argument("--interval-seconds", type=int, default=DEFAULT_SCAN_INTERVAL_SECONDS)
     parser.add_argument("--test", action="store_true")
     args = parser.parse_args()
 
