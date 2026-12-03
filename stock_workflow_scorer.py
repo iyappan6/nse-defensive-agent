@@ -1,5 +1,4 @@
 import argparse
-import csv
 import datetime as dt
 import html
 import json
@@ -32,10 +31,15 @@ UPCOMING_MACRO_EVENTS: List[Tuple[str, str]] = [
     ("2027-11-17", "FOMC Rate Decision"),
 ]
 
-NSE_QUALITY_UNIVERSE: List[str] = [
-    "TCS", "INFY", "HDFCBANK", "ICICIBANK", "FORCEMOT", "GESHIP",
-    "MARUTI", "BAJAJ-AUTO", "HINDUNILVR", "LT", "SUNPHARMA", "DIVISLAB",
-    "ZYDUSLIFE", "MANAPPURAM", "ONGC", "ASIANPAINT", "INDIGO", "BEL",
+# Screener universe restricted strictly to GOLD, EXPORT (IT/Pharma), and OIL themes
+NSE_GOLD_EXPORT_OIL_UNIVERSE: List[str] = [
+    # Gold (Loan NBFCs & Jewellery)
+    "MUTHOOTFIN", "MANAPPURAM", "TITAN", "KALYANKJIL",
+    # Exporters (IT & Pharma)
+    "TCS", "INFY", "HCLTECH", "WIPRO", "PERSISTENT",
+    "SUNPHARMA", "DIVISLAB", "ZYDUSLIFE", "DRREDDY", "CIPLA",
+    # Oil & Crude-Linked
+    "GESHIP", "RELIANCE", "ONGC", "OIL", "HINDPETRO",
 ]
 
 MACRO_TICKERS: List[str] = ["GOLD", "GOLDBEES", "SILVER", "SILVERBEES", "CRUDE", "USDINR", "DXY"]
@@ -62,9 +66,11 @@ GOLD_LINKED_TICKERS = {
 
 CRUDE_LINKED_TICKERS = {
     "ONGC.NS": "CRUDE_PRODUCER", "OIL.NS": "CRUDE_PRODUCER", "GESHIP.NS": "CRUDE_PRODUCER",
+    "RELIANCE.NS": "CRUDE_PRODUCER",
     "INDIGO.NS": "CRUDE_CONSUMER", "ASIANPAINT.NS": "CRUDE_CONSUMER", "BERGEPAINT.NS": "CRUDE_CONSUMER",
     "PIDILITIND.NS": "CRUDE_CONSUMER", "MRF.NS": "CRUDE_CONSUMER", "CEATLTD.NS": "CRUDE_CONSUMER",
     "IOC.NS": "OMC_DOWNSTREAM", "BPCL.NS": "OMC_DOWNSTREAM", "HPCL.NS": "OMC_DOWNSTREAM",
+    "HINDPETRO.NS": "OMC_DOWNSTREAM",
 }
 
 NEGATIVE_NEWS_PATTERNS = [
@@ -87,6 +93,7 @@ class AssetScoreResult:
     input_name: str
     ticker: str
     asset_type: str
+    theme_bucket: str        # GOLD, EXPORT, OIL, OTHER
     fx_profile: str
     gold_business: str
     crude_exposure: str
@@ -362,7 +369,7 @@ def detect_asset_type(ticker: str, info: dict, meta: dict) -> str:
     return "BANK" if any(k in sec or k in ind for k in ("bank", "financial", "insurance", "credit", "nbfc")) else "NON_BANK"
 
 
-def detect_relevance(ticker: str, currency: str, info: dict, meta: dict) -> Tuple[bool, str, str, str]:
+def detect_relevance(ticker: str, currency: str, info: dict, meta: dict) -> Tuple[bool, str, str, str, str]:
     sec = (info.get("sector") or "").lower()
     ind = (info.get("industry") or "").lower()
     summary = (info.get("longBusinessSummary") or "").lower()
@@ -380,21 +387,32 @@ def detect_relevance(ticker: str, currency: str, info: dict, meta: dict) -> Tupl
     if crude_exp not in ("CRUDE_PRODUCER", "CRUDE_CONSUMER", "OMC_DOWNSTREAM"):
         crude_exp = CRUDE_LINKED_TICKERS.get(ticker, "NO")
 
+    fx_app = False
+    fx_prof = "NO"
     explicit_fx = (meta.get("fx_profile") or "").upper()
-    if explicit_fx in ("NO", "DOMESTIC"):
-        return False, "NO", gold_biz, crude_exp
     if explicit_fx in ("IT_EXPORTER", "PHARMA_EXPORTER", "IMPORTER", "USD_NATIVE"):
-        return True, explicit_fx, gold_biz, crude_exp
-    if currency == "USD" and not ticker.endswith((".NS", ".BO")):
-        return True, "USD_NATIVE", gold_biz, crude_exp
-    if "technology" in sec or "software" in ind or "it services" in ind:
-        return True, "IT_EXPORTER", gold_biz, crude_exp
-    if "drug" in ind or "pharma" in ind or "biotech" in ind or "healthcare" in sec:
-        return True, "PHARMA_EXPORTER", gold_biz, crude_exp
-    if any(k in ind or k in summary for k in ("airline", "aviation", "refining", "electronics", "import")):
-        return True, "IMPORTER", gold_biz, crude_exp
+        fx_app, fx_prof = True, explicit_fx
+    elif explicit_fx not in ("NO", "DOMESTIC"):
+        if currency == "USD" and not ticker.endswith((".NS", ".BO")):
+            fx_app, fx_prof = True, "USD_NATIVE"
+        elif "technology" in sec or "software" in ind or "it services" in ind:
+            fx_app, fx_prof = True, "IT_EXPORTER"
+        elif "drug" in ind or "pharma" in ind or "biotech" in ind or "healthcare" in sec:
+            fx_app, fx_prof = True, "PHARMA_EXPORTER"
+        elif any(k in ind or k in summary for k in ("airline", "aviation", "refining", "electronics", "import")):
+            fx_app, fx_prof = True, "IMPORTER"
 
-    return False, "NO", gold_biz, crude_exp
+    # Classify theme bucket strictly into GOLD, EXPORT, OIL, or OTHER
+    if gold_biz != "NO":
+        theme = "GOLD"
+    elif fx_prof in ("IT_EXPORTER", "PHARMA_EXPORTER"):
+        theme = "EXPORT"
+    elif crude_exp != "NO":
+        theme = "OIL"
+    else:
+        theme = "OTHER"
+
+    return fx_app, fx_prof, gold_biz, crude_exp, theme
 
 
 def score_fx(fx_app: bool, fx_prof: str, macro_ctx: dict) -> Optional[float]:
@@ -510,7 +528,7 @@ def compute_rsi_14(closes: pd.Series) -> Optional[float]:
 
 
 def score_technical(hist: Optional[pd.DataFrame], price: float) -> Tuple[float, dict]:
-    m = {"sma200": None, "rsi14": None, "high_52w": None, "low_52w": None, "vol_ratio": None, "day_chg_pct": 0.0}
+    m = {"sma200": None, "rsi14": None, "vol_ratio": None, "day_chg_pct": 0.0}
     if hist is None or not isinstance(hist, pd.DataFrame) or hist.empty or "Close" not in hist:
         return 50.0, m
     closes = hist["Close"].dropna()
@@ -531,11 +549,7 @@ def score_technical(hist: Optional[pd.DataFrame], price: float) -> Tuple[float, 
             if avg_v and last_v and avg_v > 0:
                 vol_ratio = round(last_v / avg_v, 2)
 
-    m.update({
-        "sma200": sma200, "rsi14": rsi14,
-        "high_52w": _safe_float(closes.max()), "low_52w": _safe_float(closes.min()),
-        "vol_ratio": vol_ratio, "day_chg_pct": day_chg,
-    })
+    m.update({"sma200": sma200, "rsi14": rsi14, "vol_ratio": vol_ratio, "day_chg_pct": day_chg})
 
     pts = 40.0
     if sma200 is not None:
@@ -609,17 +623,17 @@ def evaluate_item(
     if price <= 0:
         return AssetScoreResult(
             input_name=raw_name.strip().upper(), ticker=ticker, asset_type="INVALID",
-            fx_profile="NO", gold_business="NO", crude_exposure="NO", currency=currency,
-            price=0.0, day_change_pct=0.0, fundamental_score=0.0, fx_score=None,
-            gold_score=None, crude_score=None, rate_score=50.0, technical_score=50.0,
-            overall_score=0.0, ceiling_or_target=None, mos_or_edge_pct=None,
+            theme_bucket="OTHER", fx_profile="NO", gold_business="NO", crude_exposure="NO",
+            currency=currency, price=0.0, day_change_pct=0.0, fundamental_score=0.0,
+            fx_score=None, gold_score=None, crude_score=None, rate_score=50.0,
+            technical_score=50.0, overall_score=0.0, ceiling_or_target=None, mos_or_edge_pct=None,
             starter_rate=None, bulk_rate=None, rate_status="INVALID", decision="INVALID",
             holding_action=None, holding_pnl_pct=None,
             move_reason="Symbol not found or delisted", upcoming_events=[], news_headlines=[],
         )
 
     asset_type = detect_asset_type(ticker, info, meta)
-    fx_app, fx_prof, gold_biz, crude_exp = detect_relevance(ticker, currency, info, meta)
+    fx_app, fx_prof, gold_biz, crude_exp, theme = detect_relevance(ticker, currency, info, meta)
     company_name = info.get("shortName") or info.get("longName") or raw_name
     news_pen, headlines, tags, corp_events = fetch_news_and_events(ticker, company_name, tk)
     tech_score, t_metrics = score_technical(hist, price)
@@ -638,6 +652,7 @@ def evaluate_item(
         reason = build_move_reason(ticker, "MACRO", t_metrics["day_chg_pct"], t_metrics["vol_ratio"], is_usd, "MACRO_FX" if is_usd else "NO", "BULLION" if is_gold else "NO", "COMMODITY" if is_crude else "NO", macro_ctx, tags, headlines, t_metrics, price)
         return AssetScoreResult(
             input_name=raw_name.strip().upper(), ticker=ticker, asset_type="MACRO",
+            theme_bucket="GOLD" if is_gold else ("OIL" if is_crude else "EXPORT"),
             fx_profile="MACRO_FX" if is_usd else "NO",
             gold_business="BULLION" if is_gold else "NO",
             crude_exposure="COMMODITY" if is_crude else "NO",
@@ -761,7 +776,8 @@ def evaluate_item(
 
     return AssetScoreResult(
         input_name=raw_name.strip().upper(), ticker=ticker, asset_type=asset_type,
-        fx_profile=fx_prof if fx_app else "NO", gold_business=gold_biz, crude_exposure=crude_exp,
+        theme_bucket=theme, fx_profile=fx_prof if fx_app else "NO",
+        gold_business=gold_biz, crude_exposure=crude_exp,
         currency=currency, price=round(price, 2), day_change_pct=t_metrics["day_chg_pct"],
         fundamental_score=fund_s, fx_score=fx_s, gold_score=gold_s, crude_score=crude_s,
         rate_score=rate_s, technical_score=tech_score, overall_score=ov_s,
@@ -772,64 +788,94 @@ def evaluate_item(
     )
 
 
+def _should_include_in_telegram(mode: str, r: AssetScoreResult) -> bool:
+    """
+    Strictly sends ONLY:
+      - TIME TO BUY or WAIT AND SEE stocks (suppresses AVOID noise)
+      - Held stocks with SELL/TRIM/HOLD updates
+      - Any stock with upcoming Dividend / Bonus / Split / Earnings events
+      - Gold, USD/INR, or Crude Oil macro updates
+    """
+    if r.decision == "INVALID":
+        return False
+    if mode in ("macro", "screen80"):
+        return True
+    if r.upcoming_events:
+        return True
+    if r.holding_action in ("SELL", "TRIM"):
+        return True
+    if r.decision in ("TIME TO BUY", "WAIT AND SEE"):
+        return True
+    return False
+
+
 def format_mode_telegram(mode: str, results: List[AssetScoreResult], macro_ctx: dict, alerts: List[str]) -> str:
     esc = html.escape
+    filtered = [r for r in results if _should_include_in_telegram(mode, r)]
+    if not filtered:
+        return ""
+
     lines: List[str] = []
 
     if mode == "macro":
-        lines.append("<b>Macro, Gold, Crude &amp; USD Briefing</b>")
+        lines.append("<b>Gold, USD/INR &amp; Crude Oil Briefing</b>")
         lines.append(
             f"10Y: <code>{macro_ctx.get('tnx')}%</code> | DXY: <code>{macro_ctx.get('dxy')}</code> | "
             f"USD/INR: <code>₹{macro_ctx.get('usdinr')}</code> | GoldBees: <code>₹{macro_ctx.get('gold_inr')}</code> | "
             f"Brent: <code>${macro_ctx.get('brent')}</code>"
         )
         if alerts:
-            lines.append("<b>Upcoming Dates:</b> " + " | ".join(esc(a) for a in alerts))
+            lines.append("<b>Upcoming Macro Dates:</b> " + " | ".join(esc(a) for a in alerts))
         lines.append("")
-        for r in results:
+        for r in filtered:
             sym = currency_symbol(r.currency)
             lines.append(
-                f"<b>{esc(r.input_name)}</b> (<code>{esc(r.ticker)}</code>) | Px: <code>{sym}{r.price:.2f}</code> (<code>{r.day_change_pct:+.2f}%</code>) | Overall: <code>{r.overall_score}</code>\n"
+                f"<b>{esc(r.input_name)}</b> (<code>{esc(r.ticker)}</code>) | Px: <code>{sym}{r.price:.2f}</code> (<code>{r.day_change_pct:+.2f}%</code>) | <b>{esc(r.decision)}</b>\n"
                 f"  <i>{esc(r.move_reason)}</i>"
             )
 
     elif mode == "news":
-        lines.append("<b>Stock News, Move Reasons &amp; Corporate Events</b>\n")
-        for r in results:
+        lines.append("<b>Buy / Wait Stocks, Dividend &amp; Event Alerts</b>\n")
+        for r in filtered:
             sym = currency_symbol(r.currency)
-            lines.append(f"<b>{esc(r.input_name)}</b> (<code>{sym}{r.price:.2f}</code>) — {esc(r.move_reason)}")
+            lines.append(f"<b>{esc(r.input_name)}</b> (<code>{sym}{r.price:.2f}</code> | <b>{esc(r.decision)}</b>) — {esc(r.move_reason)}")
             if r.upcoming_events:
-                lines.append(f"  <b>Events:</b> {esc(' | '.join(r.upcoming_events))}")
+                lines.append(f"  <b>Dividend / Bonus / Event:</b> {esc(' | '.join(r.upcoming_events))}")
             if r.news_headlines:
                 lines.append(f"  <b>News:</b> {esc(r.news_headlines[0])}")
 
     elif mode == "screen80":
-        lines.append("<b>NSE Quality Stocks (Overall &gt;= 80)</b>\n")
-        for r in results:
+        lines.append("<b>NSE Gold / Export / Oil Picks (Score &gt;= 80)</b>\n")
+        for r in filtered:
             sym = currency_symbol(r.currency)
             lines.append(
-                f"<b>{esc(r.input_name)}</b> | Score: <code>{r.overall_score}</code> | Px: <code>{sym}{r.price:.2f}</code> | "
-                f"1-2sh: <code>{sym}{r.starter_rate}</code> | Bulk: <code>{sym}{r.bulk_rate}</code> | <b>{esc(r.rate_status)}</b>"
+                f"<b>{esc(r.input_name)}</b> [<code>{esc(r.theme_bucket)}</code>] | Score: <code>{r.overall_score}</code> | <b>{esc(r.decision)}</b>\n"
+                f"Px: <code>{sym}{r.price:.2f}</code> | 1-2sh: <code>{sym}{r.starter_rate}</code> | Bulk: <code>{sym}{r.bulk_rate}</code> | <b>{esc(r.rate_status)}</b>"
             )
 
     else:  # watchlist
-        lines.append("<b>Watchlist &amp; Buy Rate Briefing</b>\n")
-        for r in results:
+        lines.append("<b>Watchlist (TIME TO BUY &amp; WAIT AND SEE)</b>\n")
+        for r in filtered:
             sym = currency_symbol(r.currency)
             hold_str = f" | Hold: <b>{esc(r.holding_action)}</b> ({r.holding_pnl_pct:+.1f}%)" if r.holding_action else ""
             fx_str = f"FX:{r.fx_profile}({r.fx_score})" if r.fx_score is not None else "FX:No"
             g_str = f"Gold:{r.gold_business}({r.gold_score})" if r.gold_score is not None else "Gold:No"
             c_str = f"Crude:{r.crude_exposure}({r.crude_score})" if r.crude_score is not None else "Crude:No"
             lines.append(
-                f"<b>{esc(r.input_name)}</b> | <b>{esc(r.decision)}</b>{hold_str} | All: <code>{r.overall_score}</code>\n"
+                f"<b>{esc(r.input_name)}</b> | <b>{esc(r.decision)}</b>{hold_str} | Score: <code>{r.overall_score}</code>\n"
                 f"Px: <code>{sym}{r.price:.2f}</code> | 1-2sh: <code>{sym}{r.starter_rate}</code> | Bulk: <code>{sym}{r.bulk_rate}</code> | {esc(r.rate_status)}\n"
                 f"<code>{esc(fx_str)} | {esc(g_str)} | {esc(c_str)}</code>"
             )
+            if r.upcoming_events:
+                lines.append(f"  <b>Events:</b> {esc(' | '.join(r.upcoming_events))}")
 
     return "\n".join(lines).strip()
 
 
 def send_telegram(text: str) -> None:
+    if not text:
+        print("Telegram skipped: no TIME TO BUY, WAIT AND SEE, or event alerts to send.")
+        return
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     cid = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not cid:
@@ -858,10 +904,14 @@ def run_mode(mode: str, watchlist_path: str = "watchlist.txt", holdings_path: st
     holdings = load_holdings(holdings_path, default_market=default_market)
 
     if mode == "macro":
-        targets = MACRO_TICKERS + [n for n in load_watchlist(watchlist_path) if resolve_ticker_symbol(n, default_market) in GOLD_LINKED_TICKERS or resolve_ticker_symbol(n, default_market) in CRUDE_LINKED_TICKERS]
+        targets = MACRO_TICKERS + [
+            n for n in load_watchlist(watchlist_path)
+            if resolve_ticker_symbol(n, default_market) in GOLD_LINKED_TICKERS
+            or resolve_ticker_symbol(n, default_market) in CRUDE_LINKED_TICKERS
+        ]
         targets = list(dict.fromkeys(targets))
     elif mode == "screen80":
-        targets = list(NSE_QUALITY_UNIVERSE)
+        targets = list(NSE_GOLD_EXPORT_OIL_UNIVERSE)
     else:
         targets = load_watchlist(watchlist_path)
 
@@ -869,18 +919,22 @@ def run_mode(mode: str, watchlist_path: str = "watchlist.txt", holdings_path: st
     results = [r for r in results if r.decision != "INVALID"]
 
     if mode == "screen80":
-        results = sorted([r for r in results if r.overall_score >= min_score], key=lambda x: x.overall_score, reverse=True)
+        results = sorted(
+            [r for r in results if r.theme_bucket in ("GOLD", "EXPORT", "OIL") and r.overall_score >= min_score],
+            key=lambda x: x.overall_score,
+            reverse=True,
+        )
 
     if mode == "macro":
-        rows = [{"Asset": r.input_name, "Ticker": r.ticker, "Price": r.price, "Chg%": f"{r.day_change_pct:+.2f}%", "Overall": r.overall_score, "Reason": r.move_reason} for r in results]
+        rows = [{"Asset": r.input_name, "Ticker": r.ticker, "Price": r.price, "Chg%": f"{r.day_change_pct:+.2f}%", "Decision": r.decision, "Reason": r.move_reason} for r in results]
     elif mode == "news":
-        rows = [{"Stock": r.input_name, "Price": r.price, "Chg%": f"{r.day_change_pct:+.2f}%", "Why_Moved": r.move_reason, "Events": "; ".join(r.upcoming_events) or "-"} for r in results]
+        rows = [{"Stock": r.input_name, "Price": r.price, "Chg%": f"{r.day_change_pct:+.2f}%", "Decision": r.decision, "Why_Moved": r.move_reason, "Events": "; ".join(r.upcoming_events) or "-"} for r in results]
     elif mode == "screen80":
-        rows = [{"Stock": r.input_name, "Score": r.overall_score, "Price": r.price, "1-2Sh": r.starter_rate, "Bulk": r.bulk_rate, "Rate_Advice": r.rate_status} for r in results]
+        rows = [{"Stock": r.input_name, "Category": r.theme_bucket, "Score": r.overall_score, "Price": r.price, "1-2Sh": r.starter_rate, "Bulk": r.bulk_rate, "Rate_Advice": r.rate_status, "Decision": r.decision} for r in results]
     else:
         rows = [
             {
-                "Stock": r.input_name, "Price": r.price, "Chg%": f"{r.day_change_pct:+.2f}%",
+                "Stock": r.input_name, "Category": r.theme_bucket, "Price": r.price, "Chg%": f"{r.day_change_pct:+.2f}%",
                 "FX": f"{r.fx_profile}({r.fx_score})" if r.fx_score is not None else "No",
                 "Gold": f"{r.gold_business}({r.gold_score})" if r.gold_score is not None else "No",
                 "Crude": f"{r.crude_exposure}({r.crude_score})" if r.crude_score is not None else "No",
