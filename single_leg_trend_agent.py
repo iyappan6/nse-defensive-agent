@@ -360,13 +360,14 @@ def scan_unusual_options_activity(
     return result
 
 
-def fetch_option_contract_premium(
+def fetch_option_exit_mark(
     underlying: str,
     expiry: str,
     contract_symbol: str,
     strike: float,
     opt_side: str,
 ) -> float | None:
+    """Uses realistic exit bid (or lastPrice if bid is 0) so wide asks don't mask a stop-loss."""
     try:
         ch = yf.Ticker(underlying).option_chain(expiry)
         df = ch.calls if normalize_side(opt_side) == "CALL" else ch.puts
@@ -374,8 +375,13 @@ def fetch_option_contract_premium(
             return None
         matched = df[df["contractSymbol"] == contract_symbol]
         row = matched.iloc[0] if not matched.empty else df.loc[(df["strike"] - float(strike)).abs().idxmin()]
-        _, _, _, mid = extract_quote_mid(row)
-        return mid if mid > 0 else None
+        bid = float(row.get("bid", 0.0) or 0.0)
+        last_p = float(row.get("lastPrice", 0.0) or 0.0)
+        if bid > 0:
+            return round(bid, 2)
+        if last_p > 0:
+            return round(last_p, 2)
+        return None
     except Exception:
         return None
 
@@ -436,7 +442,6 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
     )
     conn.commit()
 
-    # Safe schema migrations for existing DB files
     existing_rca_cols = {
         row["name"] for row in conn.execute("PRAGMA table_info(rca_lessons)").fetchall()
     }
@@ -562,10 +567,6 @@ def classify_failed_trade_rca(
     pnl_pct: float,
     now: datetime,
 ) -> tuple[str, str, int, float | None, float | None, float | None, float | None]:
-    """
-    Diagnoses why a closed losing trade failed and outputs adaptive guardrails:
-    (rca_code, rca_summary, cooldown_mins, min_adx_ovr, min_score_ovr, max_ema9_ovr, max_vwap_ovr)
-    """
     und = str(trade.get("underlying") or trade.get("symbol") or "").upper()
     side = normalize_side(trade.get("side") or "")
     setup_type = (trade.get("setup_type") or "UNKNOWN").upper()
@@ -629,8 +630,16 @@ def classify_failed_trade_rca(
         or (side == "CALL" and rsi > 68.0)
         or (side == "PUT" and rsi < 32.0)
     ):
-        tight_ema9 = round(max(0.75, min(MAX_EMA9_DIST_ATR - 0.25, ema9_dist_atr * 0.85)), 2) if ema9_dist_atr > 0 else 0.95
-        tight_vwap = round(max(0.95, min(MAX_VWAP_DIST_ATR - 0.25, vwap_dist_atr * 0.85)), 2) if vwap_dist_atr > 0 else 1.15
+        tight_ema9 = (
+            round(max(0.75, min(MAX_EMA9_DIST_ATR - 0.25, ema9_dist_atr * 0.85)), 2)
+            if ema9_dist_atr > 0
+            else 0.95
+        )
+        tight_vwap = (
+            round(max(0.95, min(MAX_VWAP_DIST_ATR - 0.25, vwap_dist_atr * 0.85)), 2)
+            if vwap_dist_atr > 0
+            else 1.15
+        )
         return (
             "OVEREXTENDED_CHASE",
             f"{und} {side} chased stretched move (ema9={ema9_dist_atr:.2f} ATR, vwap={vwap_dist_atr:.2f} ATR, RSI={rsi:.1f}).",
@@ -728,14 +737,6 @@ def check_rca_avoidance_rules(
     vwap_dist_atr: float,
     now: datetime,
 ) -> tuple[bool, str, list[str]]:
-    """
-    Inspects historical RCA failures over the rolling 7-day window + today's session:
-      1) Blocks re-entering the exact failed option contract symbol.
-      2) Enforces per-stock cooldowns when the same stock + side/setup failed recently.
-      3) Detects repeat failure patterns across stocks (e.g., >=2 recent losses of the same
-         side+setup or same rca_code today) and blocks repeating that mistake.
-      4) Tightens ADX, TechScore, EMA9 ATR, and VWAP ATR thresholds from past RCA overrides.
-    """
     cutoff_date_str = (now.date() - timedelta(days=RCA_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     today_str = now.strftime("%Y-%m-%d")
     sym = underlying.upper()
@@ -778,7 +779,6 @@ def check_rca_avoidance_rules(
 
         warnings.append(f"[T#{r_tid} {r_code}] {r_summary}")
 
-        # 1. Never re-enter an exact option contract that already produced an RCA loss
         if c_sym and r_csym and c_sym == r_csym:
             return (
                 False,
@@ -786,7 +786,6 @@ def check_rca_avoidance_rules(
                 warnings,
             )
 
-        # Apply adaptive overrides from today's losses or same-stock recent losses
         is_today = r_date == today_str
         is_same_stock = r_sym == sym
         if is_today or is_same_stock:
@@ -799,7 +798,6 @@ def check_rca_avoidance_rules(
             if r["max_vwap_dist_override"] is not None:
                 allowed_vwap_dist = min(allowed_vwap_dist, float(r["max_vwap_dist_override"]))
 
-        # 2. Active time cooldown on the same stock + direction/setup
         avoid_dt = _parse_iso_dt(avoid_raw)
         if avoid_dt is not None and now < avoid_dt:
             if is_same_stock and (r_side == side or (r_setup and r_setup == setup)):
@@ -810,13 +808,11 @@ def check_rca_avoidance_rules(
                     warnings,
                 )
 
-        # 3. Count repeat pattern failures
         if is_same_stock and r_side == side:
             same_stock_side_losses += 1
         if is_today and r_side == side and r_setup == setup:
             today_same_side_setup_losses += 1
 
-    # Block if this exact stock + direction already failed >= 2 times in lookback window
     if same_stock_side_losses >= 2:
         return (
             False,
@@ -824,7 +820,6 @@ def check_rca_avoidance_rules(
             warnings,
         )
 
-    # Block if the same direction + setup pattern already failed >= 2 times today across market
     if today_same_side_setup_losses >= 2:
         return (
             False,
@@ -832,7 +827,6 @@ def check_rca_avoidance_rules(
             warnings,
         )
 
-    # 4. Enforce RCA-tightened thresholds
     if ema9_dist_atr > allowed_ema9_dist:
         return (
             False,
@@ -1422,7 +1416,6 @@ def detect_option_signal_from_uoa(
             )
             continue
 
-        # Check historical RCA failures and avoid repeating the same mistake
         allowed_rca, rca_reason, _ = check_rca_avoidance_rules(
             conn=conn,
             underlying=underlying,
@@ -1529,6 +1522,49 @@ def run_cycle(
     if open_trade is not None:
         und = str(open_trade.get("underlying") or open_trade.get("symbol") or "").upper()
         contract_sym = str(open_trade["symbol"])
+
+        mark_premium = fetch_option_exit_mark(
+            underlying=und,
+            expiry=str(open_trade.get("expiry") or ""),
+            contract_symbol=contract_sym,
+            strike=float(open_trade.get("strike") or 0.0),
+            opt_side=str(open_trade["side"]),
+        )
+        if mark_premium is None:
+            print(f"[MARK WARN] id={open_trade['id']} {contract_sym}: option quote unavailable this cycle")
+            return
+
+        pnl_pct = compute_pnl_pct(open_trade, mark_premium)
+        print(
+            f"[OPEN MARK] id={open_trade['id']} {contract_sym} "
+            f"entry=${float(open_trade['entry_price']):.2f} mark=${mark_premium:.2f} "
+            f"pnl={pnl_pct:+.1f}% stop={float(open_trade['active_stop_pct']):+.1f}%"
+        )
+
+        # 1. Decoupled EOD force close & stop-loss / profit-lock / target checks
+        eod_close, eod_reason = should_force_close_eod(now)
+        active_stop_pct, unlocked_event = update_profit_lock(
+            open_trade,
+            current_pnl_pct=pnl_pct,
+            base_stop_pct=BASE_STOP_LOSS_PCT,
+        )
+        if unlocked_event:
+            persist_lock_state(
+                conn,
+                trade_id=int(open_trade["id"]),
+                lock_stage=int(open_trade["lock_stage"]),
+                active_stop_pct=active_stop_pct,
+            )
+            print(
+                f"[LOCK] id={open_trade['id']} {contract_sym} "
+                f"{unlocked_event} stop={active_stop_pct:+.1f}%"
+            )
+
+        stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
+
+        # 2. Optional chart-based reversal/trap check when 55+ 5m bars are available
+        trap_exit = False
+        trap_reason = ""
         info = uoa_map.get(und)
         df_open = info["df_5m"] if info and info.get("df_5m") is not None else None
         if df_open is None:
@@ -1538,23 +1574,11 @@ def run_cycle(
                     raw_one.columns = raw_one.columns.get_level_values(0)
                 df_open = raw_one.dropna(subset=["Close"])
 
-        mark_premium = fetch_option_contract_premium(
-            underlying=und,
-            expiry=str(open_trade.get("expiry") or ""),
-            contract_symbol=contract_sym,
-            strike=float(open_trade.get("strike") or 0.0),
-            opt_side=str(open_trade["side"]),
-        )
-        if mark_premium is None and df_open is not None and not df_open.empty:
-            mark_premium = float(open_trade["entry_price"])
-
-        if mark_premium is not None and df_open is not None and len(df_open) >= 55:
+        if df_open is not None and len(df_open) >= 55:
             ind_open = compute_chart_indicators(df_open)
             last_b = ind_open.iloc[-1]
             prev_b = ind_open.iloc[-2]
             spot_now = float(last_b["Close"])
-            pnl_pct = compute_pnl_pct(open_trade, mark_premium)
-
             atr_b = max(float(last_b["atr"]), 0.1)
             dist_b = abs(spot_now - float(last_b["ema9"])) / atr_b
             is_trap_open, raw_trap_reason = detect_reversal_or_counter_trend_trap(
@@ -1577,104 +1601,45 @@ def run_cycle(
             trap_exit = is_trap_open and (pnl_pct > 0.0 or int(open_trade.get("lock_stage") or 0) > 0)
             trap_reason = f"TRAP_OR_REVERSAL_EXIT ({raw_trap_reason})"
 
-            eod_close, eod_reason = should_force_close_eod(now)
-            if eod_close and eod_reason:
-                pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
-                    conn, open_trade, mark_premium, pnl_pct, eod_reason, now
-                )
-                print(
-                    f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
-                    f"reason={eod_reason} pnl={pnl_pct:+.1f}%"
-                )
-                if rca_code:
-                    print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-                _notify_option_close(
-                    conn, open_trade, mark_premium, pnl_usd, pnl_pct, eod_reason, rca_code, rca_summary
-                )
-                open_trade = None
-            else:
-                active_stop_pct, unlocked_event = update_profit_lock(
-                    open_trade,
-                    current_pnl_pct=pnl_pct,
-                    base_stop_pct=BASE_STOP_LOSS_PCT,
-                )
-                if unlocked_event:
-                    persist_lock_state(
-                        conn,
-                        trade_id=int(open_trade["id"]),
-                        lock_stage=int(open_trade["lock_stage"]),
-                        active_stop_pct=active_stop_pct,
-                    )
-                    print(
-                        f"[LOCK] id={open_trade['id']} {contract_sym} "
-                        f"{unlocked_event} stop={active_stop_pct:+.1f}%"
-                    )
+        close_reason_to_use: str | None = None
+        if eod_close and eod_reason:
+            close_reason_to_use = eod_reason
+        elif pnl_pct >= PROFIT_TARGET_PCT:
+            close_reason_to_use = "TARGET_HIT"
+        elif trap_exit:
+            close_reason_to_use = trap_reason
+        elif pnl_pct <= active_stop_pct:
+            close_reason_to_use = (
+                "PROFIT_LOCK_EXIT"
+                if active_stop_pct > 0
+                else "BREAKEVEN_EXIT"
+                if active_stop_pct == 0
+                else "STOP_LOSS_EXIT"
+            )
+        elif stall_exit and stall_reason:
+            close_reason_to_use = stall_reason
 
-                stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
-
-                if pnl_pct >= PROFIT_TARGET_PCT:
-                    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
-                        conn, open_trade, mark_premium, pnl_pct, "TARGET_HIT", now
-                    )
-                    print(
-                        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
-                        f"reason=TARGET_HIT pnl={pnl_pct:+.1f}%"
-                    )
-                    if rca_code:
-                        print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-                    _notify_option_close(
-                        conn, open_trade, mark_premium, pnl_usd, pnl_pct, "TARGET_HIT", rca_code, rca_summary
-                    )
-                    open_trade = None
-                elif trap_exit:
-                    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
-                        conn, open_trade, mark_premium, pnl_pct, trap_reason, now
-                    )
-                    print(
-                        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
-                        f"reason={trap_reason} pnl={pnl_pct:+.1f}%"
-                    )
-                    if rca_code:
-                        print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-                    _notify_option_close(
-                        conn, open_trade, mark_premium, pnl_usd, pnl_pct, trap_reason, rca_code, rca_summary
-                    )
-                    open_trade = None
-                elif pnl_pct <= active_stop_pct:
-                    exit_reason = (
-                        "PROFIT_LOCK_EXIT"
-                        if active_stop_pct > 0
-                        else "BREAKEVEN_EXIT"
-                        if active_stop_pct == 0
-                        else "STOP_LOSS_EXIT"
-                    )
-                    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
-                        conn, open_trade, mark_premium, pnl_pct, exit_reason, now
-                    )
-                    print(
-                        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
-                        f"reason={exit_reason} pnl={pnl_pct:+.1f}%"
-                    )
-                    if rca_code:
-                        print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-                    _notify_option_close(
-                        conn, open_trade, mark_premium, pnl_usd, pnl_pct, exit_reason, rca_code, rca_summary
-                    )
-                    open_trade = None
-                elif stall_exit and stall_reason:
-                    pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
-                        conn, open_trade, mark_premium, pnl_pct, stall_reason, now
-                    )
-                    print(
-                        f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
-                        f"reason={stall_reason} pnl={pnl_pct:+.1f}%"
-                    )
-                    if rca_code:
-                        print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-                    _notify_option_close(
-                        conn, open_trade, mark_premium, pnl_usd, pnl_pct, stall_reason, rca_code, rca_summary
-                    )
-                    open_trade = None
+        if close_reason_to_use:
+            pnl_usd, rca_code, rca_summary = close_single_leg_option_trade(
+                conn, open_trade, mark_premium, pnl_pct, close_reason_to_use, now
+            )
+            print(
+                f"[CLOSE] id={open_trade['id']} {contract_sym} @ ${mark_premium:.2f} "
+                f"reason={close_reason_to_use} pnl={pnl_pct:+.1f}%"
+            )
+            if rca_code:
+                print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
+            _notify_option_close(
+                conn,
+                open_trade,
+                mark_premium,
+                pnl_usd,
+                pnl_pct,
+                close_reason_to_use,
+                rca_code,
+                rca_summary,
+            )
+            open_trade = None
 
     if open_trade is not None:
         return
