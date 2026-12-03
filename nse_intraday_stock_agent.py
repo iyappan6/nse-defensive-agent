@@ -27,6 +27,8 @@ NSE_OPEN_TIME = time(9, 15)
 NSE_NO_NEW_ENTRY_TIME = time(14, 45)
 NSE_FORCE_CLOSE_TIME = time(15, 15)
 
+GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+
 # PSU exclusion list so AI discovery stays aligned with private-sector NSE stocks
 PSU_BLOCKLIST = {
     "SBIN.NS", "PNB.NS", "BANKBARODA.NS", "CANBK.NS", "UNIONBANK.NS",
@@ -306,10 +308,9 @@ def discover_trending_nse_stocks_with_ai(
     try:
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=GEMINI_MODEL,
             contents=prompt,
             config=types.GenerateContentConfig(
-                temperature=0.2,
                 tools=[{"google_search": {}}],
             ),
         )
@@ -519,12 +520,12 @@ def select_and_score_candidate_with_ai(
     try:
         client = genai.Client(api_key=api_key)
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=GEMINI_MODEL,
             contents=[prompt, payload],
             config=types.GenerateContentConfig(
-                temperature=0.1,
                 response_mime_type="application/json",
                 response_schema=NseStockAiAssessment,
+                thinking_config=types.ThinkingConfig(thinking_level="low"),
             ),
         )
         parsed: NseStockAiAssessment | None = getattr(resp, "parsed", None)
