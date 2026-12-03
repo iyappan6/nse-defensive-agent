@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
+import html
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
+import requests
 import yfinance as yf
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -100,6 +102,95 @@ def _parse_ist(raw: str | None) -> datetime | None:
     return dt.astimezone(NSE_TZ)
 
 
+def send_telegram_message(text: str, timeout: float = 10.0) -> bool:
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        return False
+
+    safe_text = (text or "").strip()
+    if not safe_text:
+        return False
+    if len(safe_text) > 4096:
+        safe_text = safe_text[:4093] + "..."
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": safe_text,
+        "parse_mode": "HTML",
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=timeout)
+        if not resp.ok:
+            print(f"[TELEGRAM WARN] HTTP {resp.status_code}: {resp.text[:200]}")
+            return False
+        data = resp.json()
+        if not data.get("ok"):
+            print(f"[TELEGRAM WARN] API error: {data}")
+            return False
+        return True
+    except Exception as exc:
+        print(f"[TELEGRAM WARN] Failed to send alert ({type(exc).__name__}): {exc}")
+        return False
+
+
+def format_nse_open_alert(
+    cand: StockCandidate,
+    rca_warnings: list[str],
+    now_ist: datetime,
+) -> str:
+    esc = html.escape
+    rca_block = (
+        "\n".join(f"• {esc(w)}" for w in rca_warnings[:3])
+        if rca_warnings
+        else "• None active today"
+    )
+    return (
+        f"<b>NSE INTRADAY OPEN</b> ({esc(now_ist.strftime('%H:%M IST'))})\n"
+        f"<b>Stock:</b> <code>{esc(cand.symbol)}</code> ({esc(cand.side)}) | "
+        f"Qty: <code>{cand.qty}</code> @ ₹<code>{cand.price:.2f}</code>\n"
+        f"<b>Setup:</b> <code>{esc(cand.setup_type)}</code> | Tech: <code>{cand.score:.1f}</code> | "
+        f"AI Conf: <b>{float(cand.ai_confidence or 0.0):.1f}%</b>\n"
+        f"<b>AI Catalyst:</b> {esc(cand.catalyst or 'N/A')}\n"
+        f"<b>AI Reason:</b> {esc(cand.ai_reason or 'N/A')}\n"
+        f"<b>RCA Warnings:</b>\n{rca_block}"
+    )
+
+
+def format_nse_close_alert(
+    trade_id: int,
+    symbol: str,
+    side: str,
+    pnl: float,
+    pnl_pct: float,
+    exit_reason: str,
+    ai_confidence: float | None,
+    catalyst: str,
+    rca_code: str | None,
+    rca_summary: str | None,
+    active_rca_warnings: list[str],
+    now_ist: datetime,
+) -> str:
+    esc = html.escape
+    outcome = "PROFIT" if pnl >= 0 else "LOSS"
+    ai_str = f"{float(ai_confidence):.1f}%" if ai_confidence is not None else "N/A"
+    lines = [
+        f"<b>NSE INTRADAY CLOSE [{outcome}]</b> ({esc(now_ist.strftime('%H:%M IST'))})",
+        f"<b>Trade #{trade_id}:</b> <code>{esc(symbol)}</code> ({esc(side)}) | "
+        f"Reason: <code>{esc(exit_reason)}</code>",
+        f"<b>PnL:</b> ₹<code>{pnl:+.2f}</code> (<code>{pnl_pct:+.2f}%</code>) | "
+        f"AI Conf: <code>{ai_str}</code>",
+        f"<b>AI Catalyst:</b> {esc(catalyst or 'N/A')}",
+    ]
+    if rca_code:
+        lines.append(f"<b>RCA Recorded:</b> <code>{esc(rca_code)}</code> — {esc(rca_summary or '')}")
+    if active_rca_warnings:
+        warn_text = "\n".join(f"• {esc(w)}" for w in active_rca_warnings[:3])
+        lines.append(f"<b>Active RCA Warnings:</b>\n{warn_text}")
+    return "\n".join(lines)
+
+
 def ensure_nse_ai_columns(conn: sqlite3.Connection) -> None:
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
     if "ai_confidence" not in existing:
@@ -157,6 +248,21 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def get_today_rca_warnings(conn: sqlite3.Connection, now_ist: datetime, limit: int = 5) -> list[str]:
+    today_str = now_ist.strftime("%Y-%m-%d")
+    rows = conn.execute(
+        """
+        SELECT symbol, rca_code, rca_summary, avoid_until
+        FROM nse_rca_lessons
+        WHERE session_date = ?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (today_str, limit),
+    ).fetchall()
+    return [f"[{r['rca_code']}] {r['rca_summary']}" for r in rows]
+
+
 def _extract_json_block(text: str) -> str:
     cleaned = (text or "").strip()
     match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
@@ -173,11 +279,6 @@ def discover_trending_nse_stocks_with_ai(
     now_ist: datetime,
     max_stocks: int = 12,
 ) -> dict[str, str]:
-    """
-    Uses Gemini + Google Search Grounding to find today's live trending, high-volume,
-    and news-catalyst private-sector NSE stocks without any static watchlist or pool.
-    Returns {symbol: catalyst_reason}.
-    """
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key:
         print("[AI DISCOVERY SKIP] GEMINI_API_KEY missing; cannot discover trending stocks.")
@@ -384,10 +485,6 @@ def select_and_score_candidate_with_ai(
     now_ist: datetime,
     min_confidence: float = MIN_AI_CONFIDENCE,
 ) -> tuple[bool, float, str]:
-    """
-    Step 2 AI Selection: evaluates the AI-discovered stock's live 5m indicators,
-    catalyst, recent bars, and RCA warnings using strict schema output.
-    """
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key:
         return False, 0.0, "GEMINI_API_KEY missing; fail-closed HOLD"
@@ -589,6 +686,7 @@ def evaluate_nse_stock_setup(
         "plus_di": round(plus_di, 1),
         "minus_di": round(minus_di, 1),
         "ema9_dist_atr": round(ema9_dist_atr, 2),
+        "catalyst": catalyst,
     }
     recent_bars = [
         {
@@ -621,6 +719,7 @@ def manage_open_positions(
     conn: sqlite3.Connection,
     latest_prices: dict[str, tuple[float, dict]],
     now_ist: datetime,
+    test_mode: bool = False,
 ) -> None:
     open_rows = conn.execute("SELECT * FROM trades WHERE status = 'OPEN' ORDER BY id ASC").fetchall()
     force_eod = now_ist.time() >= NSE_FORCE_CLOSE_TIME
@@ -655,6 +754,14 @@ def manage_open_positions(
             exit_reason = "STOP_LOSS_EXIT"
 
         if exit_reason:
+            ctx: dict = dict(cur_metrics)
+            if trade.get("entry_context_json"):
+                try:
+                    ctx = {**json.loads(trade["entry_context_json"]), **cur_metrics}
+                except json.JSONDecodeError:
+                    pass
+            catalyst = str(ctx.get("catalyst") or "AI-discovered intraday setup")
+
             conn.execute(
                 """
                 UPDATE trades
@@ -662,18 +769,21 @@ def manage_open_positions(
                     exit_reason = ?, closed_at = ?
                 WHERE id = ?
                 """,
-                (cur_price, round(realized_pnl, 2), round(pnl_pct, 2), exit_reason, now_ist.isoformat(), int(trade["id"])),
+                (
+                    cur_price,
+                    round(realized_pnl, 2),
+                    round(pnl_pct, 2),
+                    exit_reason,
+                    now_ist.isoformat(),
+                    int(trade["id"]),
+                ),
             )
             conn.commit()
             print(f"[NSE CLOSE] #{trade['id']} {sym} {side} pnl={pnl_pct:+.2f}% ({exit_reason})")
 
+            rca_code: str | None = None
+            rca_summary: str | None = None
             if realized_pnl < 0:
-                ctx = cur_metrics
-                if trade.get("entry_context_json"):
-                    try:
-                        ctx = {**json.loads(trade["entry_context_json"]), **cur_metrics}
-                    except json.JSONDecodeError:
-                        pass
                 rca_code, rca_summary = record_nse_stock_rca(
                     conn=conn,
                     symbol=sym,
@@ -685,6 +795,25 @@ def manage_open_positions(
                     now_ist=now_ist,
                 )
                 print(f"[NSE RCA] #{trade['id']} {rca_code}: {rca_summary}")
+
+            active_warnings = get_today_rca_warnings(conn=conn, now_ist=now_ist, limit=3)
+            if not test_mode:
+                send_telegram_message(
+                    format_nse_close_alert(
+                        trade_id=int(trade["id"]),
+                        symbol=sym,
+                        side=side,
+                        pnl=round(realized_pnl, 2),
+                        pnl_pct=round(pnl_pct, 2),
+                        exit_reason=exit_reason,
+                        ai_confidence=trade.get("ai_confidence"),
+                        catalyst=catalyst,
+                        rca_code=rca_code,
+                        rca_summary=rca_summary,
+                        active_rca_warnings=active_warnings,
+                        now_ist=now_ist,
+                    )
+                )
 
 
 def run_cycle(
@@ -751,7 +880,7 @@ def run_cycle(
         except Exception:
             continue
 
-    manage_open_positions(conn=conn, latest_prices=latest_prices, now_ist=now_ist)
+    manage_open_positions(conn=conn, latest_prices=latest_prices, now_ist=now_ist, test_mode=test_mode)
 
     if now_ist.time() >= NSE_NO_NEW_ENTRY_TIME and not test_mode:
         print(f"[NSE SKIP ENTRY] Past entry cutoff ({now_ist.strftime('%H:%M')} IST)")
@@ -846,6 +975,7 @@ def run_cycle(
             f"(tech={cand.score}, ai_conf={ai_conf:.1f}, setup={cand.setup_type}, "
             f"catalyst={cand.catalyst!r})"
         )
+        send_telegram_message(format_nse_open_alert(cand=cand, rca_warnings=rca_warnings, now_ist=now_ist))
 
 
 def main() -> None:
