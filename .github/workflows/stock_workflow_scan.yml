@@ -2,7 +2,6 @@ name: Stock Workflow Modes (Sequential)
 
 on:
   schedule:
-    # 03:30 PM IST (10:00 UTC) Mon-Fri - NSE close sequential run
     - cron: '0 10 * * 1-5'
   workflow_dispatch:
     inputs:
@@ -69,102 +68,7 @@ jobs:
           if [ "$CHOICE" = "all" ]; then
             for m in watchlist macro news screen80; do
               run_single_mode "$m"
-            done
-          else
-            run_single_mode "$CHOICE"
-          fi
-
-      - name: Commit updated files if any
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          STAGED=""
-          for f in score_history.csv bank_metrics.json; do
-            if [ -f "$f" ]; then
-              STAGED="$STAGED $f"
-            fi
-          done
-
-          if [ -n "$STAGED" ]; then
-            git add $STAGED
-            if ! git diff --cached --quiet; then
-              git commit -m "chore: sequential workflow run update [skip ci]"
-              git push
-            else
-              echo "No file changes to commit."
-            fi
-          finame: Stock Workflow Modes (Sequential)
-
-on:
-  schedule:
-    # 03:30 PM IST (10:00 UTC) Mon-Fri - NSE close sequential run
-    - cron: '0 10 * * 1-5'
-  workflow_dispatch:
-    inputs:
-      mode_choice:
-        description: 'Run all modes one by one or a single mode'
-        required: false
-        default: 'all'
-        type: choice
-        options:
-          - 'all'
-          - 'watchlist'
-          - 'macro'
-          - 'news'
-          - 'screen80'
-
-permissions:
-  contents: write
-
-jobs:
-  run-modes-sequentially:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: main
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          else
-            pip install yfinance pandas numpy
-          fi
-
-      - name: Run modes one by one
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          CHOICE="${{ github.event.inputs.mode_choice || 'all' }}"
-
-          run_single_mode() {
-            local m="$1"
-            echo "========================================"
-            echo "RUNNING MODE: $m"
-            echo "========================================"
-            if [ "$m" = "screen80" ]; then
-              python stock_workflow_scorer.py --mode screen80 --min-score 80
-            else
-              python stock_workflow_scorer.py --mode "$m"
-            fi
-          }
-
-          if [ "$CHOICE" = "all" ]; then
-            for m in watchlist macro news screen80; do
-              run_single_mode "$m"
+              sleep 2
             done
           else
             run_single_mode "$CHOICE"
