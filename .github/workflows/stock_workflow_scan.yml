@@ -1,40 +1,30 @@
-name: Stock, Bank, FX & Macro Workflow Scan
+name: Stock Workflow Modes (Sequential)
 
 on:
   schedule:
-    # 10:00 AM IST (04:30 UTC) - NSE morning session
-    - cron: '30 4 * * 1-5'
-    # 03:30 PM IST (10:00 UTC) - NSE closing session
+    # 03:30 PM IST (10:00 UTC) Mon-Fri - NSE close sequential run
     - cron: '0 10 * * 1-5'
-    # 03:45 PM EST / 08:45 PM UTC - US market close check
-    - cron: '45 20 * * 1-5'
-
   workflow_dispatch:
     inputs:
-      default_market:
-        description: 'Default market for bare tickers (NS or US)'
+      mode_choice:
+        description: 'Run all modes one by one or a single mode'
         required: false
-        default: 'NS'
+        default: 'all'
         type: choice
         options:
-          - 'NS'
-          - 'US'
-      force_telegram:
-        description: 'Force Telegram alert even if scores changed by < 2 pts'
-        required: false
-        default: 'true'
-        type: choice
-        options:
-          - 'true'
-          - 'false'
+          - 'all'
+          - 'watchlist'
+          - 'macro'
+          - 'news'
+          - 'screen80'
 
 permissions:
   contents: write
 
 jobs:
-  run-workflow-scorer:
+  run-modes-sequentially:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -57,44 +47,147 @@ jobs:
             pip install yfinance pandas numpy
           fi
 
-      - name: Run stock_workflow_scorer.py
+      - name: Run modes one by one
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          MARKET_VAL="NS"
-          FORCE_FLAG=""
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            MARKET_VAL="${{ github.event.inputs.default_market || 'NS' }}"
-            if [ "${{ github.event.inputs.force_telegram }}" = "true" ]; then
-              FORCE_FLAG="--force-tg"
-            fi
-          fi
-          python stock_workflow_scorer.py \
-            --watchlist watchlist.txt \
-            --holdings holdings.txt \
-            --history score_history.csv \
-            --default-market "$MARKET_VAL" \
-            $FORCE_FLAG
+          CHOICE="${{ github.event.inputs.mode_choice || 'all' }}"
 
-      - name: Commit updated bank_metrics.json and score_history.csv
+          run_single_mode() {
+            local m="$1"
+            echo "========================================"
+            echo "RUNNING MODE: $m"
+            echo "========================================"
+            if [ "$m" = "screen80" ]; then
+              python stock_workflow_scorer.py --mode screen80 --min-score 80
+            else
+              python stock_workflow_scorer.py --mode "$m"
+            fi
+          }
+
+          if [ "$CHOICE" = "all" ]; then
+            for m in watchlist macro news screen80; do
+              run_single_mode "$m"
+            done
+          else
+            run_single_mode "$CHOICE"
+          fi
+
+      - name: Commit updated files if any
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          FILES_TO_STAGE=""
-          for f in bank_metrics.json score_history.csv; do
+          STAGED=""
+          for f in score_history.csv bank_metrics.json; do
             if [ -f "$f" ]; then
-              FILES_TO_STAGE="$FILES_TO_STAGE $f"
+              STAGED="$STAGED $f"
             fi
           done
 
-          if [ -n "$FILES_TO_STAGE" ]; then
-            git add $FILES_TO_STAGE
+          if [ -n "$STAGED" ]; then
+            git add $STAGED
             if ! git diff --cached --quiet; then
-              git commit -m "chore: update bank_metrics.json and score_history.csv [skip ci]"
+              git commit -m "chore: sequential workflow run update [skip ci]"
               git push
             else
-              echo "No changes in bank_metrics.json or score_history.csv to commit."
+              echo "No file changes to commit."
+            fi
+          finame: Stock Workflow Modes (Sequential)
+
+on:
+  schedule:
+    # 03:30 PM IST (10:00 UTC) Mon-Fri - NSE close sequential run
+    - cron: '0 10 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode_choice:
+        description: 'Run all modes one by one or a single mode'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - 'all'
+          - 'watchlist'
+          - 'macro'
+          - 'news'
+          - 'screen80'
+
+permissions:
+  contents: write
+
+jobs:
+  run-modes-sequentially:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install yfinance pandas numpy
+          fi
+
+      - name: Run modes one by one
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          CHOICE="${{ github.event.inputs.mode_choice || 'all' }}"
+
+          run_single_mode() {
+            local m="$1"
+            echo "========================================"
+            echo "RUNNING MODE: $m"
+            echo "========================================"
+            if [ "$m" = "screen80" ]; then
+              python stock_workflow_scorer.py --mode screen80 --min-score 80
+            else
+              python stock_workflow_scorer.py --mode "$m"
+            fi
+          }
+
+          if [ "$CHOICE" = "all" ]; then
+            for m in watchlist macro news screen80; do
+              run_single_mode "$m"
+            done
+          else
+            run_single_mode "$CHOICE"
+          fi
+
+      - name: Commit updated files if any
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          STAGED=""
+          for f in score_history.csv bank_metrics.json; do
+            if [ -f "$f" ]; then
+              STAGED="$STAGED $f"
+            fi
+          done
+
+          if [ -n "$STAGED" ]; then
+            git add $STAGED
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: sequential workflow run update [skip ci]"
+              git push
+            else
+              echo "No file changes to commit."
             fi
           fi
