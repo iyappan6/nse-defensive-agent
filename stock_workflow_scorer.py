@@ -1,11 +1,13 @@
 import argparse
 import csv
 import datetime as dt
+import html
 import json
 import math
 import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -43,6 +45,8 @@ MACRO_ALIASES: Dict[str, str] = {
     "DX-Y.NYB": "DX-Y.NYB",
     "GOLDBEES": "GOLDBEES.NS",
     "SILVERBEES": "SILVERBEES.NS",
+    "TATSTEEL": "TATASTEEL.NS",
+    "ZYDUSLIFGE": "ZYDUSLIFE.NS",
 }
 
 KNOWN_US_TICKERS = {
@@ -68,7 +72,7 @@ POSITIVE_NEWS_PATTERNS = [
 class AssetScoreResult:
     input_name: str
     ticker: str
-    asset_type: str          # BANK, NON_BANK, MACRO
+    asset_type: str          # BANK, NON_BANK, MACRO, INVALID
     sector_label: str
     fx_profile: str
     currency: str            # INR, USD, etc.
@@ -128,21 +132,29 @@ def yf_call_with_retry(fn: Callable[[], Any], retries: int = 3, base_delay: floa
 
 def _ticker_has_price(candidate: str) -> bool:
     try:
-        hist = yf_call_with_retry(lambda: yf.Ticker(candidate).history(period="5d", interval="1d"), retries=2, base_delay=0.5)
-        return hist is not None and not hist.empty and "Close" in hist and not hist["Close"].dropna().empty
+        hist = yf_call_with_retry(
+            lambda: yf.Ticker(candidate).history(period="5d", interval="1d"),
+            retries=2,
+            base_delay=0.5,
+        )
+        return (
+            hist is not None
+            and not hist.empty
+            and "Close" in hist
+            and not hist["Close"].dropna().empty
+        )
     except Exception:
         return False
 
 
 def _search_yahoo_symbol(query: str) -> Optional[str]:
-    """Searches Yahoo Finance autocomplete API when user types a company name instead of ticker."""
+    """Searches Yahoo Finance autocomplete API when input is a company name."""
     url = f"https://query2.finance.yahoo.com/v1/finance/search?q={urllib.parse.quote(query)}&quotesCount=5&newsCount=0"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=6) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         quotes = data.get("quotes") or []
-        # Prefer NSE (.NS) or US equity quotes
         for q in quotes:
             sym = (q.get("symbol") or "").upper()
             if sym.endswith(".NS"):
@@ -157,26 +169,17 @@ def _search_yahoo_symbol(query: str) -> Optional[str]:
 
 
 def resolve_ticker_symbol(raw_name: str, default_market: str = "NS") -> str:
-    """
-    Resolves bare stock names/symbols from watchlist.txt into valid yfinance tickers:
-      - 'TCS' -> 'TCS.NS'
-      - 'AAPL' -> 'AAPL'
-      - 'GOLD' -> 'GC=F', 'USDINR' -> 'USDINR=X'
-      - 'Bajaj Auto' -> 'BAJAJ-AUTO.NS'
-    """
+    """Resolves bare stock names or aliases into valid yfinance symbols."""
     cleaned = raw_name.strip().upper()
     if cleaned in MACRO_ALIASES:
         return MACRO_ALIASES[cleaned]
 
-    # Already has an exchange suffix or futures/FX marker
     if any(cleaned.endswith(sfx) for sfx in (".NS", ".BO", "=F", "=X")) or cleaned.startswith("^"):
         return cleaned
 
-    # Known US mega-cap symbols skip .NS probe
     if cleaned in KNOWN_US_TICKERS:
         return cleaned
 
-    # If single token without spaces, probe NSE (.NS) first, then bare US symbol
     if " " not in cleaned:
         if default_market.upper() == "NS":
             ns_candidate = f"{cleaned}.NS"
@@ -191,7 +194,6 @@ def resolve_ticker_symbol(raw_name: str, default_market: str = "NS") -> str:
             if _ticker_has_price(ns_candidate):
                 return ns_candidate
 
-    # Fallback: Yahoo symbol search (handles full names like 'DIVIS LABS' or 'TATA MOTORS')
     searched = _search_yahoo_symbol(raw_name.strip())
     if searched:
         return searched
@@ -208,7 +210,6 @@ def load_overrides_json(path: str = "bank_metrics.json") -> Dict[str, dict]:
     for k, v in data.items():
         key = k.strip().upper()
         normalized[key] = v
-        # Allow matching both 'HDFCBANK' and 'HDFCBANK.NS'
         if key.endswith(".NS"):
             normalized[key[:-3]] = v
         else:
@@ -217,7 +218,6 @@ def load_overrides_json(path: str = "bank_metrics.json") -> Dict[str, dict]:
 
 
 def load_watchlist(path: str = "watchlist.txt") -> List[str]:
-    """Reads bare stock names or tickers (one per line) from watchlist.txt."""
     if not os.path.exists(path):
         raise FileNotFoundError(f"Watchlist not found: {path}")
     items: List[str] = []
@@ -226,7 +226,6 @@ def load_watchlist(path: str = "watchlist.txt") -> List[str]:
             line = raw.split("#", 1)[0].strip()
             if not line:
                 continue
-            # Also gracefully handle if someone leaves trailing commas
             token = line.split(",")[0].strip()
             if token:
                 items.append(token)
@@ -234,7 +233,6 @@ def load_watchlist(path: str = "watchlist.txt") -> List[str]:
 
 
 def load_holdings(path: str = "holdings.txt", default_market: str = "NS") -> Dict[str, dict]:
-    """Reads STOCK_NAME,AVG_BUY_PRICE,SHARES and resolves keys to full yfinance tickers."""
     holdings: Dict[str, dict] = {}
     if not os.path.exists(path):
         return holdings
@@ -296,7 +294,11 @@ def extract_statement_fallbacks(tk: yf.Ticker, info: dict) -> dict:
                 if ocf is None:
                     ocf = _lookup_statement_row(
                         cf_df,
-                        ["Operating Cash Flow", "Total Cash From Operating Activities", "Cash Flow From Continuing Operating Activities"],
+                        [
+                            "Operating Cash Flow",
+                            "Total Cash From Operating Activities",
+                            "Cash Flow From Continuing Operating Activities",
+                        ],
                     )
                 if fcf is None:
                     fcf = _lookup_statement_row(cf_df, ["Free Cash Flow"])
@@ -315,7 +317,11 @@ def extract_statement_fallbacks(tk: yf.Ticker, info: dict) -> dict:
                 inc_df = yf_call_with_retry(getter, retries=2, base_delay=0.6)
                 net_inc = _lookup_statement_row(
                     inc_df,
-                    ["Net Income", "Net Income Common Stockholders", "Net Income From Continuing Operation Net Minority Interest"],
+                    [
+                        "Net Income",
+                        "Net Income Common Stockholders",
+                        "Net Income From Continuing Operation Net Minority Interest",
+                    ],
                 )
                 if net_inc is not None:
                     break
@@ -429,7 +435,10 @@ def detect_fx_profile(ticker: str, currency: str, info: dict, meta: dict) -> str
         return "IT_EXPORTER"
     if "drug" in industry or "pharma" in industry or "biotech" in industry or "healthcare" in sector:
         return "PHARMA_EXPORTER"
-    if any(k in industry or k in summary for k in ("airline", "aviation", "refining", "oil & gas", "electronics", "specialty chemicals", "import")):
+    if any(
+        k in industry or k in summary
+        for k in ("airline", "aviation", "refining", "oil & gas", "electronics", "specialty chemicals", "import")
+    ):
         return "IMPORTER"
     if "export" in summary and ("auto" in industry or "industrial" in sector):
         return "PHARMA_EXPORTER"
@@ -455,7 +464,11 @@ def score_fx_sensitivity(fx_profile: str, meta: dict, macro_ctx: dict) -> Tuple[
     if usdinr is None:
         return 60.0, [f"FX[{fx_profile}]: USD/INR data unavailable"]
 
-    net_fx_exposure = (export_pct or 0.0) - (import_pct or 0.0) if (export_pct is not None or import_pct is not None) else None
+    net_fx_exposure = (
+        (export_pct or 0.0) - (import_pct or 0.0)
+        if (export_pct is not None or import_pct is not None)
+        else None
+    )
 
     if fx_profile == "IT_EXPORTER":
         if usdinr_rising:
@@ -468,7 +481,7 @@ def score_fx_sensitivity(fx_profile: str, meta: dict, macro_ctx: dict) -> Tuple[
         if usdinr_rising:
             adj = 11.0 if (import_pct is None or import_pct < 35) else 6.0
             score += adj
-            notes.append(f"FX[PHARMA_EXPORTER]: Rising USD/INR ({usdinr}) lifts export realization (partial API import offset)")
+            notes.append(f"FX[PHARMA_EXPORTER]: Rising USD/INR ({usdinr}) lifts export realization")
         else:
             score -= 6.0
             notes.append(f"FX[PHARMA_EXPORTER]: Stronger INR ({usdinr}) trims export realization")
@@ -827,7 +840,9 @@ def evaluate_macro_asset(
 
         if currency == "INR":
             fx_pts = 72.0 if usdinr_rising else 54.0
-            notes.append(f"INR bullion unit: {'USD/INR rising cushions local rate' if usdinr_rising else 'Stronger INR caps local upside'}")
+            notes.append(
+                f"INR bullion unit: {'USD/INR rising cushions local rate' if usdinr_rising else 'Stronger INR caps local upside'}"
+            )
         else:
             fx_pts = 52.0 if dxy_rising else 70.0
             notes.append("USD COMEX unit (do not compare directly to INR ETFs)")
@@ -934,6 +949,40 @@ def evaluate_entry(
         if not closes.empty:
             price = _safe_float(closes.iloc[-1])
     price = price or 0.0
+
+    # Invalid / delisted / typo symbol guard
+    if price <= 0:
+        why_up, why_down = build_asset_drivers(ticker, "NON_BANK", "DOMESTIC", "Unknown")
+        return AssetScoreResult(
+            input_name=raw_name.strip().upper(),
+            ticker=ticker,
+            asset_type="INVALID",
+            sector_label="Unresolved / Delisted",
+            fx_profile="N/A",
+            currency=currency,
+            price=0.0,
+            business_core_score=0.0,
+            growth_score=0.0,
+            sector_score=0.0,
+            fx_score=0.0,
+            fundamental_score=0.0,
+            rate_score=0.0,
+            technical_score=0.0,
+            overall_score=0.0,
+            ceiling_or_target=None,
+            mos_or_edge_pct=None,
+            starter_rate=None,
+            bulk_rate=None,
+            buy_tier="INVALID_TICKER",
+            max_stock_alloc_pct=0.0,
+            initial_tranche_pct=0.0,
+            decision="INVALID",
+            holding_action=None,
+            holding_pnl_pct=None,
+            why_up=why_up,
+            why_down=why_down,
+            notes=[f"Symbol not found or delisted: {ticker}"],
+        )
 
     asset_type = detect_asset_type(ticker, info, meta)
     if asset_type == "MACRO":
@@ -1178,6 +1227,9 @@ def load_last_logged_scores(csv_path: str = "score_history.csv") -> Dict[str, di
 
 
 def append_score_history(results: List[AssetScoreResult], csv_path: str = "score_history.csv") -> None:
+    valid_results = [r for r in results if r.decision != "INVALID"]
+    if not valid_results:
+        return
     file_exists = os.path.exists(csv_path)
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     fieldnames = [
@@ -1191,7 +1243,7 @@ def append_score_history(results: List[AssetScoreResult], csv_path: str = "score
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         if not file_exists:
             writer.writeheader()
-        for r in results:
+        for r in valid_results:
             writer.writerow(
                 {
                     "timestamp": ts,
@@ -1220,9 +1272,13 @@ def append_score_history(results: List[AssetScoreResult], csv_path: str = "score
 
 
 def has_meaningful_change(results: List[AssetScoreResult], prev_scores: Dict[str, dict]) -> bool:
+    if any(r.decision == "INVALID" for r in results):
+        return True
     if not prev_scores:
         return True
     for r in results:
+        if r.decision == "INVALID":
+            continue
         prev = prev_scores.get(r.ticker)
         if not prev:
             return True
@@ -1241,40 +1297,52 @@ def format_telegram_message(
     calendar_alerts: List[str],
     fx_div_summary: str,
 ) -> str:
-    lines = ["*Workflow, FX & Macro Briefing*", ""]
+    esc = html.escape
+    lines = ["<b>Workflow, FX &amp; Macro Briefing</b>", ""]
 
     tnx_str = f"{macro_ctx['tnx']}% ({'↑' if macro_ctx['tnx_rising'] else '↓'})" if macro_ctx.get("tnx") else "N/A"
     dxy_str = f"{macro_ctx['dxy']} ({'↑' if macro_ctx['dxy_rising'] else '↓'})" if macro_ctx.get("dxy") else "N/A"
     fx_str = f"₹{macro_ctx['usdinr']} ({'↑' if macro_ctx['usdinr_rising'] else '↓'})" if macro_ctx.get("usdinr") else "N/A"
-    lines.append(f"*Macro & FX:* US 10Y: `{tnx_str}` | DXY: `{dxy_str}` | USD/INR: `{fx_str}`")
-    lines.append(f"*Portfolio FX:* {fx_div_summary}")
+    lines.append(
+        f"<b>Macro &amp; FX:</b> US 10Y: <code>{esc(tnx_str)}</code> | "
+        f"DXY: <code>{esc(dxy_str)}</code> | USD/INR: <code>{esc(fx_str)}</code>"
+    )
+    lines.append(f"<b>Portfolio FX:</b> {esc(fx_div_summary)}")
 
     if calendar_alerts:
-        lines.append("*Upcoming Catalysts (Next 10d):*")
+        lines.append("<b>Upcoming Catalysts (Next 10d):</b>")
         for alert in calendar_alerts:
-            lines.append(f"• {alert}")
+            lines.append(f"• {esc(alert)}")
     lines.append("")
 
     for r in results:
+        if r.decision == "INVALID":
+            lines.append(
+                f"<b>{esc(r.input_name)}</b> (<code>{esc(r.ticker)}</code>) | "
+                f"<b>INVALID SYMBOL</b> — check spelling in watchlist.txt"
+            )
+            lines.append("")
+            continue
+
         sym = currency_symbol(r.currency)
         mos_str = f"{r.mos_or_edge_pct:+.1f}%" if r.mos_or_edge_pct is not None else "N/A"
         tgt_str = f"{sym}{r.ceiling_or_target:.2f}" if r.ceiling_or_target is not None else "N/A"
         st_str = f"{sym}{r.starter_rate:.2f}" if r.starter_rate is not None else "N/A"
         bk_str = f"{sym}{r.bulk_rate:.2f}" if r.bulk_rate is not None else "N/A"
-        hold_badge = f" | Holding: *{r.holding_action}*" if r.holding_action else ""
+        hold_badge = f" | Holding: <b>{esc(r.holding_action)}</b>" if r.holding_action else ""
 
         lines.append(
-            f"*{r.input_name}* (`{r.ticker}` | `{r.asset_type}` | `{r.fx_profile}`) | *{r.decision}*{hold_badge}\n"
-            f"Px: `{sym}{r.price:.2f}` | Ceil: `{tgt_str}` (`{mos_str}`) | 1-2sh: `{st_str}` | Bulk: `{bk_str}`\n"
-            f"All: `{r.overall_score}` | Fund: `{r.fundamental_score}` | Core: `{r.business_core_score}` | "
-            f"Grw: `{r.growth_score}` | Sec: `{r.sector_score}` | FX: `{r.fx_score}` | Rate: `{r.rate_score}` | Tech: `{r.technical_score}`"
+            f"<b>{esc(r.input_name)}</b> (<code>{esc(r.ticker)}</code> | <code>{esc(r.asset_type)}</code> | <code>{esc(r.fx_profile)}</code>) | <b>{esc(r.decision)}</b>{hold_badge}\n"
+            f"Px: <code>{esc(sym)}{r.price:.2f}</code> | Ceil: <code>{esc(tgt_str)}</code> (<code>{esc(mos_str)}</code>) | 1-2sh: <code>{esc(st_str)}</code> | Bulk: <code>{esc(bk_str)}</code>\n"
+            f"All: <code>{r.overall_score}</code> | Fund: <code>{r.fundamental_score}</code> | Core: <code>{r.business_core_score}</code> | "
+            f"Grw: <code>{r.growth_score}</code> | Sec: <code>{r.sector_score}</code> | FX: <code>{r.fx_score}</code> | Rate: <code>{r.rate_score}</code> | Tech: <code>{r.technical_score}</code>"
         )
         if r.max_stock_alloc_pct > 0:
-            lines.append(f"  _Sizing: Max {r.max_stock_alloc_pct}% cap | Initial tranche: {r.initial_tranche_pct}%_")
-        lines.append(f"  *Why Up:* {r.why_up}")
-        lines.append(f"  *Why Down:* {r.why_down}")
+            lines.append(f"  <i>Sizing: Max {r.max_stock_alloc_pct}% cap | Initial tranche: {r.initial_tranche_pct}%</i>")
+        lines.append(f"  <b>Why Up:</b> {esc(r.why_up)}")
+        lines.append(f"  <b>Why Down:</b> {esc(r.why_down)}")
         if r.notes:
-            lines.append(f"  _{'; '.join(r.notes[:3])}_")
+            lines.append(f"  <i>{esc('; '.join(r.notes[:3]))}</i>")
         lines.append("")
 
     return "\n".join(lines).strip()
@@ -1288,13 +1356,29 @@ def send_telegram_message(text: str, bot_token: Optional[str] = None, chat_id: O
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    chunks = [text[i : i + 3900] for i in range(0, len(text), 3900)]
+    chunks: List[str] = []
+    current = ""
+    for line in text.splitlines(keepends=True):
+        if len(current) + len(line) > 3800 and current:
+            chunks.append(current.strip())
+            current = ""
+        current += line
+    if current.strip():
+        chunks.append(current.strip())
+
     for chunk in chunks:
-        payload = urllib.parse.urlencode({"chat_id": cid, "text": chunk, "parse_mode": "Markdown"}).encode("utf-8")
+        payload = urllib.parse.urlencode(
+            {"chat_id": cid, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": "true"}
+        ).encode("utf-8")
         req = urllib.request.Request(url, data=payload, method="POST")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            if resp.status != 200:
-                return False
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status != 200:
+                    return False
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            print(f"Telegram HTTP {e.code} error: {err_body}")
+            raise
     return True
 
 
