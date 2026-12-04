@@ -1217,7 +1217,8 @@ def run_nifty_scanner(send_tg: bool = True) -> Tuple[TradeRecommendation, str]:
     trade_id = log_signal_and_trade(rec)
     tg_msg = format_telegram_message(rec, trade_id=trade_id)
 
-    if send_tg:
+    # Only send Telegram entry alert when a trade is actually opened
+    if send_tg and trade_id is not None:
         send_telegram_message(tg_msg)
 
     print("=" * 66)
