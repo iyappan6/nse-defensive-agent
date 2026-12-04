@@ -45,6 +45,16 @@ NSE_GOLD_EXPORT_OIL_UNIVERSE: List[str] = [
 
 MACRO_TICKERS: List[str] = ["GOLD", "GOLDBEES", "SILVER", "SILVERBEES", "CRUDE", "USDINR", "DXY"]
 
+GOLD_PORTAL_URLS: List[Tuple[str, str]] = [
+    ("GoodReturns Chennai", "https://www.goodreturns.in/gold-rates/chennai.html"),
+    ("Groww Tamil Nadu", "https://groww.in/gold-rates/gold-rate-today-in-tamil-nadu"),
+]
+
+SILVER_PORTAL_URLS: List[Tuple[str, str]] = [
+    ("GoodReturns Chennai", "https://www.goodreturns.in/silver-rates/chennai.html"),
+    ("Groww India", "https://groww.in/silver-rates"),
+]
+
 TRUST_TICKERS = {
     "PGINVIT.NS",
     "INDIGRID.NS",
@@ -485,6 +495,140 @@ def get_macro_regime_context() -> dict:
     }
 
 
+def _extract_24k_22k_from_html(page_html: str) -> Optional[Tuple[float, float]]:
+    """Extracts 1-gram 24K and 22K INR prices from GoodReturns / Groww HTML tables."""
+    clean = re.sub(r"<[^>]+>", " ", page_html)
+    clean = re.sub(r"\s+", " ", clean)
+
+    m = re.search(
+        r"\b1(?:\s*Gram)?\s*₹\s*([0-9]{1,2},[0-9]{3}(?:\.[0-9]+)?)\s*(?:\([^)]*\))?\s*₹\s*([0-9]{1,2},[0-9]{3}(?:\.[0-9]+)?)",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        r24 = _safe_float(m.group(1).replace(",", ""))
+        r22 = _safe_float(m.group(2).replace(",", ""))
+        if r24 and r22 and 5000 <= r24 <= 50000 and 4500 <= r22 <= r24:
+            return r24, r22
+
+    m2 = re.search(
+        r"24\s*K[^₹]{0,60}₹\s*([0-9]{1,2},[0-9]{3}(?:\.[0-9]+)?)[^₹]{0,80}22\s*K[^₹]{0,60}₹\s*([0-9]{1,2},[0-9]{3}(?:\.[0-9]+)?)",
+        clean,
+        re.IGNORECASE,
+    )
+    if m2:
+        r24 = _safe_float(m2.group(1).replace(",", ""))
+        r22 = _safe_float(m2.group(2).replace(",", ""))
+        if r24 and r22 and 5000 <= r24 <= 50000 and 4500 <= r22 <= r24:
+            return r24, r22
+
+    return None
+
+
+def _extract_silver_1g_1kg_from_html(page_html: str) -> Optional[Tuple[float, float]]:
+    """Extracts 1-gram and 1-kilogram INR silver prices from GoodReturns / Groww HTML tables."""
+    clean = re.sub(r"<[^>]+>", " ", page_html)
+    clean = re.sub(r"\s+", " ", clean)
+
+    r1g: Optional[float] = None
+    r1kg: Optional[float] = None
+
+    m_1g = re.search(
+        r"(?:\b1\s*(?:Gram|gm)?\s*₹\s*([0-9]{2,4}(?:\.[0-9]+)?)|₹\s*([0-9]{2,4}(?:\.[0-9]+)?)\s*(?:/\s*1\s*gram|per\s*gram))",
+        clean,
+        re.IGNORECASE,
+    )
+    if m_1g:
+        val = _safe_float((m_1g.group(1) or m_1g.group(2) or "").replace(",", ""))
+        if val and 40.0 <= val <= 1000.0:
+            r1g = val
+
+    m_1kg = re.search(
+        r"(?:\b(?:1000|1\s*kg|1\s*kilogram)\s*₹\s*([0-9]{1,2},[0-9]{2},[0-9]{3}(?:\.[0-9]+)?)|₹\s*([0-9]{1,2},[0-9]{2},[0-9]{3}(?:\.[0-9]+)?)\s*(?:/\s*kg|per\s*kilogram))",
+        clean,
+        re.IGNORECASE,
+    )
+    if m_1kg:
+        val_kg = _safe_float((m_1kg.group(1) or m_1kg.group(2) or "").replace(",", ""))
+        if val_kg and 40000.0 <= val_kg <= 1000000.0:
+            r1kg = val_kg
+
+    if r1g is not None and r1kg is None:
+        r1kg = round(r1g * 1000.0, 0)
+    elif r1kg is not None and r1g is None:
+        r1g = round(r1kg / 1000.0, 2)
+
+    if r1g is not None and r1kg is not None:
+        return r1g, r1kg
+    return None
+
+
+def fetch_portal_bullion_rates() -> dict:
+    """
+    Scrapes live 1g 24K/22K Gold and 1g/1kg Silver prices directly from
+    GoodReturns Chennai (with Groww fallback) and computes 3% GST-inclusive prices.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-IN,en;q=0.9",
+    }
+
+    gold_data: Optional[dict] = None
+    for source_name, url in GOLD_PORTAL_URLS:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                html_text = resp.read().decode("utf-8", errors="ignore")
+            parsed = _extract_24k_22k_from_html(html_text)
+            if parsed:
+                r24, r22 = parsed
+                r24_gst = round(r24 * 1.03, 0)
+                r22_gst = round(r22 * 1.03, 0)
+                gold_data = {
+                    "source": source_name,
+                    "rate_24k_1g": round(r24, 0),
+                    "rate_24k_1g_gst": r24_gst,
+                    "rate_22k_1g": round(r22, 0),
+                    "rate_22k_1g_gst": r22_gst,
+                    "summary": (
+                        f"24K: ₹{r24:,.0f}/g (₹{r24_gst:,.0f} w/3% GST) | "
+                        f"22K: ₹{r22:,.0f}/g (₹{r22_gst:,.0f} w/3% GST) [{source_name}]"
+                    ),
+                }
+                break
+        except Exception as exc:
+            print(f"Portal gold fetch skipped ({source_name}): {exc}")
+
+    silver_data: Optional[dict] = None
+    for source_name, url in SILVER_PORTAL_URLS:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                html_text = resp.read().decode("utf-8", errors="ignore")
+            parsed_s = _extract_silver_1g_1kg_from_html(html_text)
+            if parsed_s:
+                s1g, s1kg = parsed_s
+                s1g_gst = round(s1g * 1.03, 2)
+                s1kg_gst = round(s1kg * 1.03, 0)
+                silver_data = {
+                    "source": source_name,
+                    "rate_1g": round(s1g, 2),
+                    "rate_1g_gst": s1g_gst,
+                    "rate_1kg": round(s1kg, 0),
+                    "rate_1kg_gst": s1kg_gst,
+                    "summary": (
+                        f"1g: ₹{s1g:,.2f} (₹{s1g_gst:,.2f} w/3% GST) | "
+                        f"1kg: ₹{s1kg:,.0f} (₹{s1kg_gst:,.0f} w/3% GST) [{source_name}]"
+                    ),
+                }
+                break
+        except Exception as exc:
+            print(f"Portal silver fetch skipped ({source_name}): {exc}")
+
+    return {"gold": gold_data, "silver": silver_data}
+
+
 def detect_asset_type(ticker: str, info: dict, meta: dict) -> str:
     explicit = (meta.get("type") or "").upper()
     if explicit in ("BANK", "NON_BANK", "MACRO", "TRUST"):
@@ -595,6 +739,39 @@ def score_crude(crude_exp: str, macro_ctx: dict) -> Optional[float]:
     if crude_exp == "OMC_DOWNSTREAM":
         return _clamp(46.0 if (b_up or high_oil) else 75.0)
     return 60.0
+
+
+def get_active_trust_board_window(
+    ticker: str, today: Optional[dt.date] = None
+) -> Optional[dict]:
+    """Returns active board window metadata if today is inside a Feb/May/Aug/Nov board window."""
+    cfg = TRUST_QUARTERLY_CYCLES.get(ticker)
+    if not cfg:
+        return None
+
+    ref = today or dt.date.today()
+    est_amt = _safe_float(cfg.get("est_payout_inr"), 0.0) or 0.0
+
+    for year in (ref.year - 1, ref.year, ref.year + 1):
+        for q_label, sm, sd, em, ed, rec_hint in cfg["windows"]:
+            start_dt = dt.date(year, sm, sd)
+            end_dt = dt.date(year, em, ed)
+            if start_dt <= ref <= end_dt:
+                days_into_window = (ref - start_dt).days + 1
+                return {
+                    "window_key": f"{ticker}:{year}:{q_label}",
+                    "q_label": q_label,
+                    "start_dt": start_dt.isoformat(),
+                    "end_dt": end_dt.isoformat(),
+                    "day_num": days_into_window,
+                    "est_payout_inr": est_amt,
+                    "rec_hint": rec_hint,
+                    "summary": (
+                        f"Day {days_into_window} of Board Window ({q_label}: {start_dt:%b %d}–{end_dt:%b %d}, "
+                        f"Est. ~₹{est_amt:.2f}/unit, Record: {rec_hint})"
+                    ),
+                }
+    return None
 
 
 def predict_trust_payout_window(
@@ -1336,6 +1513,7 @@ def format_mode_telegram(
     alerts: List[str],
     inr_capital: float = 500000.0,
     usd_capital: float = 10000.0,
+    bullion: Optional[dict] = None,
 ) -> str:
     esc = html.escape
     filtered = [r for r in results if _should_include_in_telegram(mode, r)]
@@ -1345,19 +1523,38 @@ def format_mode_telegram(
     lines: List[str] = []
 
     if mode == "macro":
-        lines.append("<b>Gold, USD/INR &amp; Crude Oil Briefing</b>")
+        b_rates = bullion if bullion is not None else fetch_portal_bullion_rates()
+        portal_gold = b_rates.get("gold")
+        portal_silver = b_rates.get("silver")
+
+        lines.append("<b>Gold, Silver, USD/INR &amp; Crude Oil Briefing</b>")
         lines.append(
             f"10Y: <code>{macro_ctx.get('tnx')}%</code> | DXY: <code>{macro_ctx.get('dxy')}</code> | "
             f"USD/INR: <code>₹{macro_ctx.get('usdinr')}</code> | GoldBees: <code>₹{macro_ctx.get('gold_inr')}</code> | "
             f"Brent: <code>${macro_ctx.get('brent')}</code>"
         )
+        if portal_gold:
+            lines.append(f"<b>Portal Gold (1g):</b> <code>{esc(portal_gold['summary'])}</code>")
+        if portal_silver:
+            lines.append(f"<b>Portal Silver (1g / 1kg):</b> <code>{esc(portal_silver['summary'])}</code>")
         if alerts:
             lines.append("<b>Upcoming Macro Dates:</b> " + " | ".join(esc(a) for a in alerts))
         lines.append("")
         for r in filtered:
             sym = currency_symbol(r.currency)
+            extra_eq = ""
+            if r.ticker in ("GC=F", "GOLDBEES.NS") and portal_gold:
+                extra_eq = (
+                    f" (<code>24K ₹{portal_gold['rate_24k_1g']:,.0f}/g</code> | "
+                    f"<code>22K ₹{portal_gold['rate_22k_1g']:,.0f}/g</code>)"
+                )
+            elif r.ticker in ("SI=F", "SILVERBEES.NS") and portal_silver:
+                extra_eq = (
+                    f" (<code>₹{portal_silver['rate_1g']:,.2f}/g</code> | "
+                    f"<code>₹{portal_silver['rate_1kg']:,.0f}/kg</code>)"
+                )
             lines.append(
-                f"<b>{esc(r.input_name)}</b> (<code>{esc(r.ticker)}</code>) | Px: <code>{_fmt_price(r.price, sym)}</code> "
+                f"<b>{esc(r.input_name)}</b> (<code>{esc(r.ticker)}</code>) | Px: <code>{_fmt_price(r.price, sym)}</code>{extra_eq} "
                 f"(<code>{r.day_change_pct:+.2f}%</code>) | <b>{esc(r.decision)}</b>\n"
                 f"  <i>{esc(r.move_reason)}</i>"
             )
@@ -1458,19 +1655,29 @@ def run_consider_mode(
     results = [evaluate_item(t, overrides, macro_ctx, holdings, default_market=default_market) for t in targets]
     results = [r for r in results if r.decision != "INVALID"]
 
-    today_str = dt.date.today().isoformat()
+    today_date = dt.date.today()
+    today_str = today_date.isoformat()
     state = load_alert_state()
     new_triggers: List[AssetScoreResult] = []
+    board_window_alerts: Dict[str, str] = {}
 
     for r in results:
         if r.asset_type == "MACRO" or r.decision == "AVOID":
             continue
 
+        bw = get_active_trust_board_window(r.ticker, today=today_date)
+        prev = state.get(r.ticker, {})
+
+        is_day_one_board_window = False
+        if bw is not None and prev.get("last_board_window") != bw["window_key"]:
+            is_day_one_board_window = True
+            board_window_alerts[r.ticker] = bw["summary"]
+
         in_consider_zone = r.rate_status.startswith("UNDER BULK") or r.rate_status.startswith("UNDER 1-2SH")
         urgent_holding = r.holding_action in ("SELL", "TRIM")
         has_corp_event = len(r.upcoming_events) > 0
 
-        if not (in_consider_zone or urgent_holding or has_corp_event):
+        if not (in_consider_zone or urgent_holding or has_corp_event or is_day_one_board_window):
             continue
 
         tier_rank = (
@@ -1478,21 +1685,26 @@ def run_consider_mode(
             if r.rate_status.startswith("UNDER BULK")
             else (1 if r.rate_status.startswith("UNDER 1-2SH") else 0)
         )
-        prev = state.get(r.ticker, {})
         already_sent_today = (
             prev.get("date") == today_str
             and prev.get("tier_rank", 0) >= tier_rank
             and not urgent_holding
+            and not is_day_one_board_window
         )
 
         if not already_sent_today:
             new_triggers.append(r)
-            state[r.ticker] = {
+            updated_entry = {
                 "date": today_str,
                 "tier_rank": tier_rank,
                 "rate_status": r.rate_status,
                 "price": r.price,
             }
+            if bw is not None:
+                updated_entry["last_board_window"] = bw["window_key"]
+            elif "last_board_window" in prev:
+                updated_entry["last_board_window"] = prev["last_board_window"]
+            state[r.ticker] = updated_entry
 
     save_alert_state(state)
 
@@ -1519,6 +1731,8 @@ def run_consider_mode(
                 f"<b>Order Sizing:</b> <code>{esc(sizing['order_summary'])}</code>\n"
                 f"  <i>{esc(r.move_reason)}</i>"
             )
+            if r.ticker in board_window_alerts:
+                lines.append(f"  <b>Board Window Day 1:</b> {esc(board_window_alerts[r.ticker])}")
             if r.upcoming_events:
                 lines.append(f"  <b>Dividend / Event:</b> {esc(' | '.join(r.upcoming_events))}")
             lines.append("")
@@ -1563,6 +1777,7 @@ def run_mode(
     alerts = get_upcoming_macro_alerts(window_days=10)
     overrides = load_overrides_json()
     holdings = load_holdings(holdings_path, default_market=default_market)
+    bullion = fetch_portal_bullion_rates() if mode == "macro" else None
 
     if mode == "macro":
         targets = MACRO_TICKERS + [
@@ -1588,17 +1803,26 @@ def run_mode(
         )
 
     if mode == "macro":
-        rows = [
-            {
-                "Asset": r.input_name,
-                "Ticker": r.ticker,
-                "Price": r.price,
-                "Chg%": f"{r.day_change_pct:+.2f}%",
-                "Decision": r.decision,
-                "Reason": r.move_reason,
-            }
-            for r in results
-        ]
+        portal_gold = (bullion or {}).get("gold")
+        portal_silver = (bullion or {}).get("silver")
+        rows = []
+        for r in results:
+            portal_col = "-"
+            if portal_gold and r.ticker in ("GC=F", "GOLDBEES.NS"):
+                portal_col = portal_gold["summary"]
+            elif portal_silver and r.ticker in ("SI=F", "SILVERBEES.NS"):
+                portal_col = portal_silver["summary"]
+            rows.append(
+                {
+                    "Asset": r.input_name,
+                    "Ticker": r.ticker,
+                    "Price": r.price,
+                    "Chg%": f"{r.day_change_pct:+.2f}%",
+                    "Portal_Rate": portal_col,
+                    "Decision": r.decision,
+                    "Reason": r.move_reason,
+                }
+            )
     elif mode == "news":
         rows = [
             {
@@ -1652,7 +1876,9 @@ def run_mode(
             )
 
     if send_tg and results:
-        send_telegram(format_mode_telegram(mode, results, macro_ctx, alerts, inr_capital, usd_capital))
+        send_telegram(
+            format_mode_telegram(mode, results, macro_ctx, alerts, inr_capital, usd_capital, bullion=bullion)
+        )
 
     return pd.DataFrame(rows)
 
