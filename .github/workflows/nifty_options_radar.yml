@@ -1,9 +1,10 @@
-name: Nifty Options Radar (Continuous SL Guard)
+name: Nifty Options Radar (15m Cron + Continuous SL Guard)
 
 on:
   schedule:
-    # Triggers every 5 minutes during 03:45-10:00 UTC (09:15-15:30 IST), Mon-Fri
-    - cron: "*/5 3-10 * * 1-5"
+    - cron: "45 3 * * 1-5"
+    - cron: "0,15,30,45 4-9 * * 1-5"
+    - cron: "0,15 10 * * 1-5"
   workflow_dispatch:
     inputs:
       force_run:
@@ -15,13 +16,13 @@ permissions:
   contents: write
 
 concurrency:
-  group: nifty-options-radar-5m
+  group: nifty-options-radar-15m
   cancel-in-progress: false
 
 jobs:
   scan-and-guard:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -40,6 +41,7 @@ jobs:
           import sys
 
           if os.getenv("FORCE_RUN", "false").lower() == "true":
+              print("FORCE_RUN enabled; bypassing IST market-hours gate.")
               sys.exit(0)
 
           ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -53,6 +55,8 @@ jobs:
           if not (dt.time(9, 15) <= t <= dt.time(15, 30)):
               print(f"Outside NSE hours ({now_ist.strftime('%H:%M IST')}); skipping.")
               sys.exit(2)
+
+          print(f"Inside NSE hours ({now_ist.strftime('%Y-%m-%d %H:%M IST')}); proceeding.")
           EOF
         continue-on-error: true
 
@@ -81,8 +85,10 @@ jobs:
           python nifty_options_radar.py
 
       - name: Commit updated nifty_trades.db
+        if: always() && steps.market_gate.outcome == 'success'
         run: |
           if [ ! -f "nifty_trades.db" ]; then
+            echo "No nifty_trades.db found; skipping commit."
             exit 0
           fi
 
