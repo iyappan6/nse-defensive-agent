@@ -749,7 +749,7 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
 
         stats = get_win_stats()
         msg = (
-            f"<b>[CLOSED #{trade_id}] {html.escape(strategy)}</b> — <code>{html.escape(exit_reason)}</code>\n"
+            f"<b>[CLOSED by multilleg #{trade_id}] {html.escape(strategy)}</b> — <code>{html.escape(exit_reason)}</code>\n"
             f"Spot: {trade['spot_entry']:.2f} -> <b>{spot:.2f}</b> | Price: ${entry_price:.2f} -> <b>${current_price:.2f}</b>\n"
             f"Net P&amp;L: <b>${pnl_usd:+.2f}</b> (Fees: ${fees_usd:.2f})\n"
             f"Win Stats: <b>{stats['wins']}W / {stats['losses']}L</b> ({stats['win_rate']}%) | Cum P&amp;L: <b>${stats['net_pnl']:+.2f}</b>"
@@ -809,7 +809,7 @@ def open_new_trade(signal: SPXSignal, today_str: str, now_est: datetime):
 
     # Stage 2 Alert: Open Confirmation
     stage2_msg = (
-        f"<b>[Stage 2 OPEN #{trade_id}] {html.escape(signal.strategy)}</b>\n"
+        f"<b>[Stage 2 OPEN multileg #{trade_id}] {html.escape(signal.strategy)}</b>\n"
         f"Contract: <code>{html.escape(signal.contract_symbol)}</code> ({signal.dte} DTE) | Qty: <b>{FIXED_CONTRACTS}</b>\n"
         f"Puts: <code>{signal.long_put}/{signal.short_put}</code> | Calls: <code>{signal.short_call}/{signal.long_call}</code>\n"
         f"Entry {'Debit' if signal.is_debit else 'Credit'}: <b>${signal.entry_price:.2f}</b> | Stop: <b>${stop_price:.2f}</b> | Max Risk: <b>${signal.max_risk_usd:.2f}</b>"
