@@ -1,29 +1,46 @@
-name: Stock Workflow Modes (Sequential)
+name: NSE Market Hours Monitor & Live Holiday Check
 
 on:
   schedule:
-    - cron: '0 10 * * 1-5'
+    # NSE Hourly window: 09:45, 10:45, 11:45, 12:45, 13:45, 14:45, 15:45 UTC (~15:15 IST; adjust UTC hours for IST)
+    # 09:15 AM - 03:30 PM IST is 03:45 - 10:00 UTC (Mon-Fri)
+    - cron: '45 3-10 * * 1-5'
+
   workflow_dispatch:
     inputs:
       mode_choice:
-        description: 'Run all modes one by one or a single mode'
+        description: 'Mode to run'
         required: false
-        default: 'all'
+        default: 'consider'
         type: choice
         options:
+          - 'consider'
           - 'all'
           - 'watchlist'
           - 'macro'
           - 'news'
           - 'screen80'
+      bypass_market_hours:
+        description: 'Force scan even if NSE is currently closed'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      inr_capital:
+        description: 'Total INR Capital'
+        required: false
+        default: '500000'
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  run-modes-sequentially:
+  nse-market-monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -31,13 +48,188 @@ jobs:
         with:
           ref: main
 
+      - name: Check NSE market status (Live Holiday JSON + Fallback)
+        id: nse_gate
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BYPASS_MARKET_HOURS: ${{ github.event.inputs.bypass_market_hours || 'false' }}
+        run: |
+          python - <<'EOF'
+          import datetime as dt
+          import html
+          import http.cookiejar
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+          from zoneinfo import ZoneInfo
+
+          FALLBACK_NSE_HOLIDAYS = {
+              "2026-01-26": "Republic Day",
+              "2026-03-03": "Holi",
+              "2026-03-26": "Shri Ram Navami",
+              "2026-03-31": "Shri Mahavir Jayanti",
+              "2026-04-03": "Good Friday",
+              "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+              "2026-05-01": "Maharashtra Day",
+              "2026-05-28": "Bakri Id",
+              "2026-06-26": "Muharram",
+              "2026-09-14": "Ganesh Chaturthi",
+              "2026-10-02": "Mahatma Gandhi Jayanti",
+              "2026-10-20": "Dussehra",
+              "2026-11-10": "Diwali-Balipratipada",
+              "2026-11-24": "Guru Nanak Jayanti",
+              "2026-12-25": "Christmas",
+              "2027-01-26": "Republic Day",
+          }
+
+          SPECIAL_SESSIONS = {
+              "2026-11-08": ("Diwali Laxmi Pujan Muhurat Trading", dt.time(18, 0), dt.time(19, 15)),
+          }
+
+          def _parse_holiday_date(raw_val: str) -> str | None:
+              text = (raw_val or "").strip()
+              if not text:
+                  return None
+              for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%Y-%m-%d", "%d/%m/%Y", "%b %d, %Y"):
+                  try:
+                      return dt.datetime.strptime(text, fmt).date().isoformat()
+                  except ValueError:
+                      continue
+              return None
+
+          def fetch_live_nse_holidays() -> tuple[dict[str, str], str]:
+              holidays = dict(FALLBACK_NSE_HOLIDAYS)
+              url = "https://www.nseindia.com/api/holiday-master?type=trading"
+              cj = http.cookiejar.CookieJar()
+              opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+              headers = {
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                  "Accept": "application/json, text/plain, */*",
+                  "Accept-Language": "en-US,en;q=0.9",
+                  "Referer": "https://www.nseindia.com/resources/calendar-holiday-list",
+              }
+              try:
+                  home_req = urllib.request.Request("https://www.nseindia.com/", headers=headers)
+                  with opener.open(home_req, timeout=8):
+                      pass
+
+                  api_req = urllib.request.Request(url, headers=headers)
+                  with opener.open(api_req, timeout=10) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+
+                  live_count = 0
+                  segments = payload if isinstance(payload, list) else [
+                      entry for v in (payload or {}).values() if isinstance(v, list) for entry in v
+                  ]
+                  for row in segments:
+                      if not isinstance(row, dict):
+                          continue
+                      raw_dt = row.get("tradingDate") or row.get("TrdDate") or row.get("date") or ""
+                      reason = (
+                          row.get("description")
+                          or row.get("holidayDesc")
+                          or row.get("purpose")
+                          or "NSE Trading Holiday"
+                      ).strip()
+                      iso_date = _parse_holiday_date(str(raw_dt))
+                      if iso_date:
+                          holidays[iso_date] = reason
+                          live_count += 1
+
+                  if live_count > 0:
+                      return holidays, f"live NSE JSON ({live_count} entries)"
+              except Exception as exc:
+                  print(f"Live NSE holiday fetch fallback triggered: {exc}")
+
+              return holidays, "hardcoded fallback dictionary"
+
+          def send_tg(msg: str) -> None:
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              cid = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              if not token or not cid:
+                  print("Telegram secrets missing; skipping status alert.")
+                  return
+              url = f"https://api.telegram.org/bot{token}/sendMessage"
+              payload = urllib.parse.urlencode(
+                  {"chat_id": cid, "text": msg, "parse_mode": "HTML"}
+              ).encode("utf-8")
+              urllib.request.urlopen(urllib.request.Request(url, data=payload, method="POST"), timeout=10)
+
+          nse_holidays, source_used = fetch_live_nse_holidays()
+          print(f"Holiday calendar source: {source_used}")
+
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          bypass = os.environ.get("BYPASS_MARKET_HOURS", "false").lower() == "true"
+
+          now_ist = dt.datetime.now(dt.timezone.utc).astimezone(ZoneInfo("Asia/Kolkata"))
+          today_str = now_ist.date().isoformat()
+          cur_time = now_ist.time()
+          weekday = now_ist.weekday()
+
+          is_open = False
+          status_msg = ""
+
+          if today_str in SPECIAL_SESSIONS:
+              reason, sp_start, sp_end = SPECIAL_SESSIONS[today_str]
+              if sp_start <= cur_time <= sp_end:
+                  is_open = True
+                  status_msg = (
+                      f"<b>NSE Market OPEN (Special Session)</b>\n"
+                      f"Date: <code>{today_str}</code> ({now_ist:%H:%M} IST)\n"
+                      f"Reason: <b>{html.escape(reason)}</b> ({sp_start:%H:%M}–{sp_end:%H:%M} IST)"
+                  )
+              else:
+                  status_msg = (
+                      f"<b>NSE Market CLOSED</b>\n"
+                      f"Date: <code>{today_str}</code> ({now_ist:%H:%M} IST)\n"
+                      f"Reason: Outside special session window for <b>{html.escape(reason)}</b>"
+                  )
+          elif today_str in nse_holidays:
+              holiday_reason = nse_holidays[today_str]
+              status_msg = (
+                  f"<b>NSE Market CLOSED (Holiday)</b>\n"
+                  f"Date: <code>{today_str}</code>\n"
+                  f"Reason: <b>{html.escape(holiday_reason)}</b>"
+              )
+          elif weekday >= 5:
+              day_name = "Saturday" if weekday == 5 else "Sunday"
+              status_msg = (
+                  f"<b>NSE Market CLOSED (Weekend)</b>\n"
+                  f"Date: <code>{today_str}</code> ({day_name})"
+              )
+          elif dt.time(9, 15) <= cur_time <= dt.time(15, 35):
+              is_open = True
+          else:
+              status_msg = (
+                  f"<b>NSE Market CLOSED (Outside Trading Hours)</b>\n"
+                  f"Current IST: <code>{now_ist:%Y-%m-%d %H:%M}</code>\n"
+                  f"Reason: Regular NSE hours are <b>09:15–15:30 IST</b> (Mon–Fri)"
+              )
+
+          print(f"NSE Status -> is_open={is_open} | IST={now_ist:%Y-%m-%d %H:%M}")
+
+          if is_open and today_str in SPECIAL_SESSIONS:
+              send_tg(status_msg)
+          elif not is_open:
+              if event_name == "workflow_dispatch" or now_ist.hour == 9:
+                  send_tg(status_msg)
+
+          run_scan = is_open or (event_name == "workflow_dispatch" and bypass)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"run_scan={'true' if run_scan else 'false'}\n")
+          EOF
+
       - name: Set up Python 3.11
+        if: steps.nse_gate.outputs.run_scan == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
       - name: Install dependencies
+        if: steps.nse_gate.outputs.run_scan == 'true'
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then
@@ -46,41 +238,38 @@ jobs:
             pip install yfinance pandas numpy
           fi
 
-      - name: Run modes one by one
+      - name: Run NSE stock workflow
+        if: steps.nse_gate.outputs.run_scan == 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          CHOICE="${{ github.event.inputs.mode_choice || 'all' }}"
-
-          run_single_mode() {
-            local m="$1"
-            echo "========================================"
-            echo "RUNNING MODE: $m"
-            echo "========================================"
-            if [ "$m" = "screen80" ]; then
-              python stock_workflow_scorer.py --mode screen80 --min-score 80
-            else
-              python stock_workflow_scorer.py --mode "$m"
-            fi
-          }
+          CHOICE="${{ github.event.inputs.mode_choice || 'consider' }}"
+          INR_CAP="${{ github.event.inputs.inr_capital || vars.INR_CAPITAL || '500000' }}"
 
           if [ "$CHOICE" = "all" ]; then
-            for m in watchlist macro news screen80; do
-              run_single_mode "$m"
+            for m in consider macro news screen80; do
+              python stock_workflow_scorer.py \
+                --mode "$m" \
+                --default-market NS \
+                --inr-capital "$INR_CAP"
               sleep 2
             done
           else
-            run_single_mode "$CHOICE"
+            python stock_workflow_scorer.py \
+              --mode "$CHOICE" \
+              --default-market NS \
+              --inr-capital "$INR_CAP"
           fi
 
-      - name: Commit updated files if any
+      - name: Commit alert state if updated
+        if: steps.nse_gate.outputs.run_scan == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           STAGED=""
-          for f in score_history.csv bank_metrics.json; do
+          for f in consider_alert_state.json score_history.csv; do
             if [ -f "$f" ]; then
               STAGED="$STAGED $f"
             fi
@@ -89,9 +278,7 @@ jobs:
           if [ -n "$STAGED" ]; then
             git add $STAGED
             if ! git diff --cached --quiet; then
-              git commit -m "chore: sequential workflow run update [skip ci]"
+              git commit -m "chore: NSE market-hours scan state update [skip ci]"
               git push
-            else
-              echo "No file changes to commit."
             fi
           fi
