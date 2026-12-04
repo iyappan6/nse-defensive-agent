@@ -124,5 +124,41 @@
     "tier_rank": 2,
     "rate_status": "UNDER BULK (<= 269.09)",
     "price": 263.49
+  },
+  "TCS.NS": {
+    "date": "2026-12-04",
+    "tier_rank": 1,
+    "rate_status": "UNDER 1-2SH (<= 3200.00)",
+    "price": 2533.8
+  },
+  "INFY.NS": {
+    "date": "2026-12-04",
+    "tier_rank": 1,
+    "rate_status": "UNDER 1-2SH (<= 1457.14)",
+    "price": 1165.6
+  },
+  "CIPLA.NS": {
+    "date": "2026-12-04",
+    "tier_rank": 0,
+    "rate_status": "NO_TARGET",
+    "price": 1453.9
+  },
+  "JYOTHYLAB.NS": {
+    "date": "2026-12-04",
+    "tier_rank": 0,
+    "rate_status": "NO_TARGET",
+    "price": 202.46
+  },
+  "HCLTECH.NS": {
+    "date": "2026-12-04",
+    "tier_rank": 1,
+    "rate_status": "UNDER 1-2SH (<= 1714.29)",
+    "price": 1428.6
+  },
+  "HINDPETRO.NS": {
+    "date": "2026-12-04",
+    "tier_rank": 2,
+    "rate_status": "UNDER BULK (<= 427.78)",
+    "price": 378.0
   }
 }
