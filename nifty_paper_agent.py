@@ -27,28 +27,28 @@ TELEGRAM_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
 SEND_HOLD_ALERTS = os.getenv("SEND_HOLD_ALERTS", "false").lower() == "true"
 
 IST = ZoneInfo("Asia/Kolkata")
-STARTING_CAPITAL = 100000.0     # ₹1,00,000 virtual capital
-LOT_SIZE = 65                   # Nifty 50 F&O lot size
+STARTING_CAPITAL = 100000.0      # ₹1,00,000 virtual capital
+LOT_SIZE = 65                    # Nifty 50 F&O lot size
 NUM_LOTS = 1
-RISK_FREE_RATE = 0.065          # 6.5% interest rate proxy
+RISK_FREE_RATE = 0.065           # 6.5% interest rate proxy
 
-# Profit Lock, Daily Win-Lock, Daily Cap & RCA Cooldown Rules
-TARGET_PROFIT_PCT = 0.15        # +15% target on option premium
-INITIAL_SL_PCT = 0.12           # -12% initial hard stop-loss
-MIN_ENTRY_CONFIDENCE = 68       # Minimum deterministic technical score (0-100)
+# Risk-Reward, Profit Lock, Daily Win-Lock & RCA Cooldown Rules
+TARGET_PROFIT_PCT = 0.20         # +20% target on option premium
+INITIAL_SL_PCT = 0.09            # -9% initial hard stop-loss
+MIN_ENTRY_CONFIDENCE = 76        # Higher deterministic technical score cutoff (0-100)
+MIN_ENTRY_ADX = 22.0             # Minimum ADX(14) required for directional entries
 
-WIN_LOCK_BE_TRIGGER_PCT = 0.06   # +6% peak -> lock +2.0% floor
-WIN_LOCK_BE_FLOOR_PCT = 0.02
-WIN_LOCK_MID_TRIGGER_PCT = 0.10  # +10% peak -> lock +6.0% floor
-WIN_LOCK_MID_FLOOR_PCT = 0.06
-WIN_LOCK_HIGH_TRIGGER_PCT = 0.14 # +14% peak -> lock +10.5% floor
-WIN_LOCK_HIGH_FLOOR_PCT = 0.105
+WIN_LOCK_BE_TRIGGER_PCT = 0.08   # +8% peak -> lock +3.0% floor
+WIN_LOCK_BE_FLOOR_PCT = 0.03
+WIN_LOCK_MID_TRIGGER_PCT = 0.13  # +13% peak -> lock +8.0% floor
+WIN_LOCK_MID_FLOOR_PCT = 0.08
+WIN_LOCK_HIGH_TRIGGER_PCT = 0.17 # +17% peak -> lock +13.0% floor
+WIN_LOCK_HIGH_FLOOR_PCT = 0.13
 
-GIVEBACK_MIN_PEAK_PCT = 0.10     # Activate giveback guard once peak >= +10%
-GIVEBACK_RETAIN_RATIO = 0.60     # Exit if gain drops below 60% of peak gain
+GIVEBACK_MIN_PEAK_PCT = 0.13     # Activate giveback guard once peak >= +13%
+GIVEBACK_RETAIN_RATIO = 0.65     # Exit if gain drops below 65% of peak gain
 
 DAILY_WIN_LOCK_INR = 3000.0      # Lock session win & pause new entries once realized PnL >= ₹3,000
-MAX_TRADES_PER_DAY = 2           # Hard daily trade cap
 POST_SL_COOLDOWN_MINS = 30       # Global cooldown after any losing stop-loss exit
 RCA_COOLDOWN_MINS = 45           # Per-strategy/direction RCA cooldown after a loss
 
@@ -66,6 +66,14 @@ class TradeSignal:
     market_regime: str        # "TRENDING_UP", "TRENDING_DOWN", "RANGING", or "VOLATILE"
     chart_pattern_read: str
     reasoning: str
+
+
+@dataclass
+class DynamicTradePlan:
+    allowed: bool
+    required_confidence: int
+    strike_preference: str
+    plan_notes: str
 
 
 # ==========================================
@@ -203,7 +211,7 @@ def get_open_trade() -> dict | None:
 
 
 def check_daily_guardrails() -> tuple[bool, str]:
-    """Enforces daily profit lock, max 2 trades/day, and 30-minute cooldown after a stop-loss exit."""
+    """Enforces daily profit lock and 30-minute cooldown after a stop-loss exit (no daily trade count cap)."""
     today_realized = get_today_realized_pnl()
     if today_realized >= DAILY_WIN_LOCK_INR:
         return False, f"Daily win lock active (realized PnL ₹{today_realized:+,.2f} >= ₹{DAILY_WIN_LOCK_INR:,.2f})."
@@ -212,12 +220,6 @@ def check_daily_guardrails() -> tuple[bool, str]:
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
-
-    c.execute("SELECT COUNT(*) AS cnt FROM trades WHERE timestamp LIKE ?", (f"{today_prefix}%",))
-    trades_today = c.fetchone()["cnt"]
-    if trades_today >= MAX_TRADES_PER_DAY:
-        conn.close()
-        return False, f"Daily trade limit reached ({trades_today}/{MAX_TRADES_PER_DAY} trades used today)."
 
     c.execute("""
         SELECT exit_timestamp, exit_reason, pnl
@@ -255,11 +257,11 @@ def record_rca_mistake(trade: dict, snapshot: dict, exit_reason: str, pnl: float
     trend_15m = snapshot.get("trend_15m", "NEUTRAL_OR_CHOPPY")
     st_sig = snapshot.get("supertrend_signal", "BULLISH")
 
-    if (opt_type == "CE" and trend_15m == "BEARISH") or (opt_type == "PE" and trend_15m == "BULLISH"):
-        rca_code = "COUNTER_15M_TREND"
-        summary = f"{trade.get('symbol')} {opt_type} ({strategy}) fought 15m trend ({trend_15m}) and lost ₹{abs(pnl):.2f}."
+    if (opt_type == "CE" and trend_15m != "BULLISH") or (opt_type == "PE" and trend_15m != "BEARISH"):
+        rca_code = "WEAK_OR_COUNTER_15M_TREND"
+        summary = f"{trade.get('symbol')} {opt_type} ({strategy}) lacked aligned 15m trend ({trend_15m}) and lost ₹{abs(pnl):.2f}."
         cooldown = 60
-    elif adx < 20.0 or trend_15m == "NEUTRAL_OR_CHOPPY":
+    elif adx < MIN_ENTRY_ADX or trend_15m == "NEUTRAL_OR_CHOPPY":
         rca_code = "CHOP_LOW_ADX"
         summary = f"{trade.get('symbol')} {opt_type} ({strategy}) lost in chop/low ADX ({adx:.1f}, {exit_reason})."
         cooldown = RCA_COOLDOWN_MINS
@@ -295,8 +297,8 @@ def record_rca_mistake(trade: dict, snapshot: dict, exit_reason: str, pnl: float
     return rca_code, summary
 
 
-def check_entry_rca_block(opt_type: str, strategy: str, market_regime: str) -> tuple[bool, str]:
-    """Returns (allowed, reason) by checking active RCA cooldowns for today."""
+def get_today_rca_lessons() -> list[dict]:
+    """Reads today's RCA lessons from SQLite with cooldown status."""
     init_rca_table(DB_PATH)
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
@@ -305,7 +307,7 @@ def check_entry_rca_block(opt_type: str, strategy: str, market_regime: str) -> t
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
     c.execute("""
-        SELECT opt_type, strategy, market_regime, rca_code, rca_summary, avoid_until
+        SELECT id, opt_type, strategy, market_regime, rca_code, rca_summary, avoid_until, created_at
         FROM rca_lessons
         WHERE session_date = ?
         ORDER BY id DESC
@@ -313,25 +315,101 @@ def check_entry_rca_block(opt_type: str, strategy: str, market_regime: str) -> t
     rows = c.fetchall()
     conn.close()
 
+    lessons = []
     for row in rows:
         avoid_dt = datetime.fromisoformat(row["avoid_until"])
         if avoid_dt.tzinfo is None:
             avoid_dt = avoid_dt.replace(tzinfo=IST)
-        if now_ist < avoid_dt:
-            same_side_strat = (row["opt_type"] == opt_type and row["strategy"] == strategy)
-            same_counter_regime = (
-                row["rca_code"] == "COUNTER_15M_TREND"
-                and row["opt_type"] == opt_type
-                and row["market_regime"] == market_regime
-            )
-            if same_side_strat or same_counter_regime:
-                mins_left = max(1, int(np.ceil((avoid_dt - now_ist).total_seconds() / 60.0)))
-                return (
-                    False,
-                    f"RCA block [{row['rca_code']}] on {opt_type}/{strategy} ({mins_left}m left): {row['rca_summary']}",
+        secs_left = (avoid_dt - now_ist).total_seconds()
+        lessons.append({
+            "id": row["id"],
+            "opt_type": row["opt_type"],
+            "strategy": row["strategy"],
+            "market_regime": row["market_regime"],
+            "rca_code": row["rca_code"],
+            "rca_summary": row["rca_summary"],
+            "cooldown_active": secs_left > 0,
+            "mins_left": max(1, int(np.ceil(secs_left / 60.0))) if secs_left > 0 else 0,
+        })
+    return lessons
+
+
+def plan_trade_with_rca(
+    opt_type: str,
+    strategy: str,
+    market_regime: str,
+    strike_preference: str,
+    snapshot: dict,
+) -> DynamicTradePlan:
+    """
+    Reads today's RCA lessons and dynamically plans entry gating, required score,
+    and strike preference before placing a trade.
+    """
+    lessons = get_today_rca_lessons()
+    if not lessons:
+        return DynamicTradePlan(
+            allowed=True,
+            required_confidence=MIN_ENTRY_CONFIDENCE,
+            strike_preference=strike_preference,
+            plan_notes="No prior RCA losses today; baseline plan active.",
+        )
+
+    required_conf = MIN_ENTRY_CONFIDENCE
+    chosen_strike_pref = strike_preference
+    notes = []
+    adx = float(snapshot.get("adx_trend_strength", {}).get("adx_14", 0.0))
+
+    for lesson in lessons:
+        same_side = lesson["opt_type"] == opt_type
+        same_strat = lesson["strategy"] == strategy
+        same_regime = lesson["market_regime"] == market_regime
+        code = lesson["rca_code"]
+
+        if lesson["cooldown_active"]:
+            if code in ("COUNTER_15M_TREND", "WEAK_OR_COUNTER_15M_TREND") and same_side and same_regime:
+                return DynamicTradePlan(
+                    allowed=False,
+                    required_confidence=required_conf,
+                    strike_preference=chosen_strike_pref,
+                    plan_notes=f"Blocked by active [{code}] ({lesson['mins_left']}m left): {lesson['rca_summary']}",
+                )
+            if code == "CHOP_LOW_ADX" and adx < 25.0:
+                return DynamicTradePlan(
+                    allowed=False,
+                    required_confidence=required_conf,
+                    strike_preference=chosen_strike_pref,
+                    plan_notes=f"Blocked by active [{code}] ({lesson['mins_left']}m left) while ADX={adx:.1f} < 25: {lesson['rca_summary']}",
+                )
+            if same_side and same_strat:
+                return DynamicTradePlan(
+                    allowed=False,
+                    required_confidence=required_conf,
+                    strike_preference=chosen_strike_pref,
+                    plan_notes=f"Blocked by active [{code}] on {opt_type}/{strategy} ({lesson['mins_left']}m left): {lesson['rca_summary']}",
                 )
 
-    return True, "RCA_CLEAR"
+        # Even after cooldown (or for related same-day mistakes), tighten dynamically
+        if same_side and same_strat:
+            required_conf = max(required_conf, MIN_ENTRY_CONFIDENCE + 6)
+            chosen_strike_pref = "ITM"
+            notes.append(f"Prior {opt_type}/{strategy} loss [{code}] -> require score>={required_conf}, prefer ITM.")
+        elif same_side and same_regime:
+            required_conf = max(required_conf, MIN_ENTRY_CONFIDENCE + 4)
+            chosen_strike_pref = "ITM"
+            notes.append(f"Prior {opt_type} loss in {market_regime} [{code}] -> require score>={required_conf}, prefer ITM.")
+        elif code == "CHOP_LOW_ADX":
+            required_conf = max(required_conf, MIN_ENTRY_CONFIDENCE + 4)
+            notes.append(f"Prior chop loss today -> require score>={required_conf}.")
+
+    if not notes:
+        notes.append(f"Reviewed {len(lessons)} RCA lesson(s); no conflict with {opt_type}/{strategy}.")
+
+    return DynamicTradePlan(
+        allowed=True,
+        required_confidence=min(required_conf, 95),
+        strike_preference=chosen_strike_pref,
+        plan_notes=" | ".join(notes),
+    )
 
 
 def log_open_trade(
@@ -385,7 +463,7 @@ def log_close_trade(trade_id: int, exit_price: float, pnl: float, reason: str):
 # 4. SYNTHETIC OPTION PRICER (BLACK-SCHOLES)
 # ==========================================
 def get_days_to_weekly_expiry() -> float:
-    """Calculates fractional days until next Tuesday 15:30 IST."""
+    """Calculates fractional years until next Tuesday 15:30 IST (Nifty weekly expiry day)."""
     now = datetime.now(IST)
     days_ahead = (1 - now.weekday()) % 7  # Tuesday = 1
     if days_ahead == 0 and (now.hour > 15 or (now.hour == 15 and now.minute >= 30)):
@@ -881,7 +959,8 @@ def generate_chart_image(
 # ==========================================
 def compute_technical_score(snapshot: dict) -> tuple[int, str, str, str]:
     """
-    Computes a deterministic 0-100 technical score for Nifty 5m/15m CE/PE setups.
+    Computes a deterministic 0-100 technical score for Nifty 5m/15m CE/PE setups
+    with strict 15m trend alignment, ADX strength >= MIN_ENTRY_ADX, and threshold MIN_ENTRY_CONFIDENCE.
     Returns (score_0_to_100, action, strategy, strike_preference).
     """
     spot = float(snapshot["spot_price"])
@@ -906,10 +985,15 @@ def compute_technical_score(snapshot: dict) -> tuple[int, str, str, str]:
     candle = snapshot.get("latest_candle_structure") or {}
     c_dir = candle.get("direction", "GREEN")
 
-    if vix < 10.0 or adx < 16.0:
+    if vix < 10.0 or adx < MIN_ENTRY_ADX:
         return 35, "HOLD", "NONE", "ATM"
 
-    if st_sig == "BULLISH" and trend_15m != "BEARISH" and spot > ema9 > ema21:
+    if (
+        st_sig == "BULLISH"
+        and trend_15m == "BULLISH"
+        and plus_di > minus_di
+        and spot > ema9 > ema21
+    ):
         score = 54
         strategy = "MTF_TREND_PULLBACK"
         strike_pref = "ITM"
@@ -929,7 +1013,7 @@ def compute_technical_score(snapshot: dict) -> tuple[int, str, str, str]:
 
         if macd_hist > 0:
             score += 6
-        if plus_di > minus_di and adx >= 25:
+        if adx >= 25.0:
             score += 6
         if c_dir == "GREEN":
             score += 5
@@ -938,7 +1022,12 @@ def compute_technical_score(snapshot: dict) -> tuple[int, str, str, str]:
         action = "BUY_CE" if final_score >= MIN_ENTRY_CONFIDENCE else "HOLD"
         return final_score, action, strategy, strike_pref
 
-    if st_sig == "BEARISH" and trend_15m != "BULLISH" and spot < ema9 < ema21:
+    if (
+        st_sig == "BEARISH"
+        and trend_15m == "BEARISH"
+        and minus_di > plus_di
+        and spot < ema9 < ema21
+    ):
         score = 54
         strategy = "MTF_TREND_PULLBACK"
         strike_pref = "ITM"
@@ -958,7 +1047,7 @@ def compute_technical_score(snapshot: dict) -> tuple[int, str, str, str]:
 
         if macd_hist < 0:
             score += 6
-        if minus_di > plus_di and adx >= 25:
+        if adx >= 25.0:
             score += 6
         if c_dir == "RED":
             score += 5
@@ -987,9 +1076,9 @@ def evaluate_deterministic_signal(snapshot: dict) -> TradeSignal:
     c_pat = candle.get("pattern", "STANDARD_CANDLE")
     c_dir = candle.get("direction", "GREEN")
 
-    if spot > ema9 > ema21 and st_sig == "BULLISH" and adx >= 20:
+    if spot > ema9 > ema21 and st_sig == "BULLISH" and trend_15m == "BULLISH" and adx >= MIN_ENTRY_ADX:
         regime = "TRENDING_UP"
-    elif spot < ema9 < ema21 and st_sig == "BEARISH" and adx >= 20:
+    elif spot < ema9 < ema21 and st_sig == "BEARISH" and trend_15m == "BEARISH" and adx >= MIN_ENTRY_ADX:
         regime = "TRENDING_DOWN"
     elif vix >= 18.0:
         regime = "VOLATILE"
@@ -1001,16 +1090,18 @@ def evaluate_deterministic_signal(snapshot: dict) -> TradeSignal:
 
     if action == "BUY_CE":
         reasoning = (
-            f"TechScore={tech_score}/100: Bullish alignment above EMA9/EMA21 and ST "
-            f"with RSI={rsi:.1f}, +DI={plus_di:.1f}, MACD_HIST={macd_hist:+.2f}."
+            f"TechScore={tech_score}/100: Bullish 15m & 5m alignment above EMA9/EMA21 and ST "
+            f"with RSI={rsi:.1f}, ADX={adx:.1f} (+DI={plus_di:.1f}), MACD_HIST={macd_hist:+.2f}."
         )
     elif action == "BUY_PE":
         reasoning = (
-            f"TechScore={tech_score}/100: Bearish alignment below EMA9/EMA21 and ST "
-            f"with RSI={rsi:.1f}, -DI={minus_di:.1f}, MACD_HIST={macd_hist:+.2f}."
+            f"TechScore={tech_score}/100: Bearish 15m & 5m alignment below EMA9/EMA21 and ST "
+            f"with RSI={rsi:.1f}, ADX={adx:.1f} (-DI={minus_di:.1f}), MACD_HIST={macd_hist:+.2f}."
         )
     else:
-        reasoning = f"TechScore={tech_score}/100 (< {MIN_ENTRY_CONFIDENCE}); holding flat."
+        reasoning = (
+            f"TechScore={tech_score}/100 (< {MIN_ENTRY_CONFIDENCE}) or 15m/ADX<{MIN_ENTRY_ADX:.0f} filter not met; holding flat."
+        )
 
     return TradeSignal(
         action=action,
@@ -1040,19 +1131,19 @@ def compute_tiered_win_lock_stop(
         floor_be = round(entry_price * (1.0 + WIN_LOCK_BE_FLOOR_PCT), 2)
         if floor_be > stop:
             stop = floor_be
-            stage = "WIN_LOCK_BE_PLUS_2PCT"
+            stage = "WIN_LOCK_BE_PLUS_3PCT"
 
     if peak_pct >= WIN_LOCK_MID_TRIGGER_PCT:
         floor_mid = round(entry_price * (1.0 + WIN_LOCK_MID_FLOOR_PCT), 2)
         if floor_mid > stop:
             stop = floor_mid
-            stage = "WIN_LOCK_MID_PLUS_6PCT"
+            stage = "WIN_LOCK_MID_PLUS_8PCT"
 
     if peak_pct >= WIN_LOCK_HIGH_TRIGGER_PCT:
         floor_high = round(entry_price * (1.0 + WIN_LOCK_HIGH_FLOOR_PCT), 2)
         if floor_high > stop:
             stop = floor_high
-            stage = "WIN_LOCK_HIGH_PLUS_10_5PCT"
+            stage = "WIN_LOCK_HIGH_PLUS_13PCT"
 
     return round(stop, 2), stage
 
@@ -1091,7 +1182,7 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
     exit_reason = None
 
     if current_premium >= target_price:
-        exit_reason = "TARGET PROFIT HIT (+15%) 🎯"
+        exit_reason = f"TARGET PROFIT HIT (+{int(TARGET_PROFIT_PCT*100)}%) 🎯"
     elif giveback_triggered:
         exit_reason = f"PEAK GIVEBACK WIN-LOCK ({lock_stage}) 🔒"
     elif current_premium <= stop_loss:
@@ -1146,7 +1237,7 @@ def select_option_strike(spot: float, opt_type: str, strike_preference: str) -> 
 
 
 def run_single_cycle(test_mode: bool = False) -> bool:
-    """Runs one deterministic CE/PE check cycle with technical score & RCA avoidance."""
+    """Runs one deterministic CE/PE check cycle with dynamic RCA planning before entry."""
     init_db()
     now_ist = datetime.now(IST)
     print(f"\n[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] Running Nifty CE/PE Check (test_mode={test_mode})...", flush=True)
@@ -1192,7 +1283,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 
     print(
         f"Spot: {snapshot['spot_price']} | Gap: {snapshot['opening_gap_pts']} | ST: {snapshot['supertrend_signal']} | "
-        f"ADX: {snapshot['adx_trend_strength']['adx_14']} | MACD: {snapshot['macd']['momentum_state']} | "
+        f"15m: {snapshot['trend_15m']} | ADX: {snapshot['adx_trend_strength']['adx_14']} | "
         f"Strategy: {signal.strategy} -> {signal.action} (TechScore={signal.confidence}/100)",
         flush=True,
     )
@@ -1211,15 +1302,30 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         send_telegram(test_msg, photo_bytes=chart_bytes)
         return False
 
-    if signal.action in ("BUY_CE", "BUY_PE") and signal.strategy != "NONE" and signal.confidence >= MIN_ENTRY_CONFIDENCE:
+    if signal.action in ("BUY_CE", "BUY_PE") and signal.strategy != "NONE":
         opt_type = "CE" if signal.action == "BUY_CE" else "PE"
 
-        rca_allowed, rca_msg = check_entry_rca_block(opt_type, signal.strategy, signal.market_regime)
-        if not rca_allowed:
-            print(f"Entry blocked by RCA mistake avoidance: {rca_msg}", flush=True)
+        plan = plan_trade_with_rca(
+            opt_type=opt_type,
+            strategy=signal.strategy,
+            market_regime=signal.market_regime,
+            strike_preference=signal.strike_preference,
+            snapshot=snapshot,
+        )
+        print(f"[RCA PLAN] {plan.plan_notes}", flush=True)
+
+        if not plan.allowed:
+            print(f"Entry blocked by RCA plan: {plan.plan_notes}", flush=True)
             return True
 
-        selected_strike = select_option_strike(snapshot["spot_price"], opt_type, signal.strike_preference)
+        if signal.confidence < plan.required_confidence:
+            print(
+                f"Entry skipped: TechScore {signal.confidence}/100 < RCA-adjusted required score {plan.required_confidence}/100.",
+                flush=True,
+            )
+            return True
+
+        selected_strike = select_option_strike(snapshot["spot_price"], opt_type, plan.strike_preference)
         symbol = f"NIFTY_{int(selected_strike)}_{opt_type}"
         qty = LOT_SIZE * NUM_LOTS
 
@@ -1247,20 +1353,21 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             stop_loss=stop_loss,
             target_price=target_price,
             strategy=signal.strategy,
-            reasoning=f"{signal.chart_pattern_read} | {signal.reasoning}",
+            reasoning=f"{signal.chart_pattern_read} | {signal.reasoning} | RCA Plan: {plan.plan_notes}",
         )
 
         buy_msg = (
             f"🟢 <b>[PAPER ORDER - {signal.action} PLACED]</b>\n"
-            f"<b>Strategy:</b> {signal.strategy} ({signal.strike_preference})\n"
+            f"<b>Strategy:</b> {signal.strategy} ({plan.strike_preference})\n"
             f"<b>Contract:</b> {symbol}\n"
             f"<b>Buy Price:</b> ₹{entry_price:.2f} | <b>Qty:</b> {qty}\n"
             f"<b>Order Value:</b> ₹{total_cost:,.2f}\n"
             f"<b>Target (+{int(TARGET_PROFIT_PCT*100)}%):</b> ₹{target_price:.2f}\n"
             f"<b>Initial SL (-{int(INITIAL_SL_PCT*100)}%):</b> ₹{stop_loss:.2f}\n"
-            f"<b>Win-Lock Tiers:</b> +6%→+2% | +10%→+6% | +14%→+10.5%\n"
+            f"<b>Win-Lock Tiers:</b> +8%→+3% | +13%→+8% | +17%→+13%\n"
             f"<b>Spot:</b> {snapshot['spot_price']} | <b>15m:</b> {snapshot['trend_15m']} | <b>ST:</b> {snapshot['supertrend_signal']}\n"
-            f"<b>RSI:</b> {snapshot['rsi_14_5m']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']} | <b>TechScore:</b> {signal.confidence}/100\n"
+            f"<b>RSI:</b> {snapshot['rsi_14_5m']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']} | <b>TechScore:</b> {signal.confidence}/{plan.required_confidence}\n"
+            f"<b>RCA Plan:</b> {plan.plan_notes}\n"
             f"<b>Chart Read:</b> {signal.chart_pattern_read}\n"
             f"<b>Setup:</b> {signal.reasoning}"
         )
@@ -1283,8 +1390,8 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 def run_burst_loop(burst_minutes: int = 15):
     """
     Runs inside a `burst_minutes` window before exiting to commit paper_trades.db:
-    - When an OPEN trade exists: polls every 60 seconds so win-lock & target exits trigger fast.
-    - When flat (no open trade): sleeps until the next 5-minute candle boundary (+3s buffer).
+- When an OPEN trade exists: polls every 60 seconds so win-lock & target exits trigger fast.
+- When flat (no open trade): sleeps until the next 5-minute candle boundary (+3s buffer).
     """
     deadline = time.monotonic() + (burst_minutes * 60) - 20
     check_num = 0
