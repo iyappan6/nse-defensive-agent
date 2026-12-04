@@ -87,7 +87,6 @@ class TradeRecommendation:
 # 0. SQLITE STORE, LOSS CAP & SL COOLDOWN
 # ==========================================
 def _ensure_trades_rate_columns(conn: sqlite3.Connection) -> None:
-    """Ensure buy_rate and close_rate columns exist on trades table."""
     cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
     if "buy_rate" not in cols:
         conn.execute("ALTER TABLE trades ADD COLUMN buy_rate REAL DEFAULT 0.0")
@@ -162,7 +161,6 @@ def check_daily_cap_and_sl_cooldown(
     cooldown_minutes: int = COOLDOWN_MINUTES_AFTER_SL,
     max_daily_loss_inr: float = CAPITAL_INR * MAX_DAILY_LOSS_PCT,
 ) -> Optional[str]:
-    """Daily trade cap removed; enforces daily loss cap and post-SL cooldown."""
     init_db(db_path)
     trade_date = now_ist.strftime("%Y-%m-%d")
 
@@ -287,7 +285,6 @@ def _estimate_option_rates(
     buy_rate: float = EST_OPTION_BUY_RATE,
     delta: float = EST_OPTION_DELTA,
 ) -> Tuple[float, float]:
-    """Return (buy_rate, close_rate) per share/unit."""
     effective_buy = buy_rate if buy_rate and buy_rate > 0 else EST_OPTION_BUY_RATE
     if action == "BUY_CE":
         opt_move = (exit_spot - entry_spot) * delta
@@ -450,7 +447,6 @@ def _fetch_nse_live_spot_and_vix() -> Tuple[Optional[float], Optional[float]]:
 
 
 def fetch_nifty_and_vix() -> Tuple[pd.DataFrame, pd.DataFrame, float]:
-    """Fetch 5m candles & daily history via yfinance, overlaying live NSE spot/VIX before indicators."""
     df_5m = yf.download("^NSEI", period="5d", interval="5m", progress=False, auto_adjust=False)
     df_1d = yf.download("^NSEI", period="30d", interval="1d", progress=False, auto_adjust=False)
     vix_df = yf.download("^INDIAVIX", period="5d", interval="15m", progress=False, auto_adjust=False)
