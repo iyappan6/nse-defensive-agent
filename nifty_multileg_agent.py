@@ -54,7 +54,6 @@ MAX_RANGE_ADX = 24.5
 MAX_VWAP_ATR_STRETCH = 1.50
 MAX_EMA21_ATR_STRETCH = 1.65
 
-MAX_TRADES_PER_DAY = 2
 POST_SL_COOLDOWN_MINS = 30
 MIN_BASE_CONFIDENCE = 66
 
@@ -229,13 +228,6 @@ def check_daily_guardrails() -> tuple[bool, str]:
     today_prefix = datetime.now(IST).strftime("%Y-%m-%d")
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
-        trades_today = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM trades WHERE timestamp LIKE ?",
-            (f"{today_prefix}%",),
-        ).fetchone()["cnt"]
-        if trades_today >= MAX_TRADES_PER_DAY:
-            return False, f"Daily trade limit reached ({trades_today}/{MAX_TRADES_PER_DAY})."
-
         last_closed = conn.execute("""
             SELECT exit_timestamp, exit_reason, pnl
             FROM trades
@@ -303,6 +295,7 @@ def log_close_trade(trade_id: int, exit_price: float, pnl: float, reason: str):
 # ==========================================
 def get_days_to_weekly_expiry() -> float:
     now = datetime.now(IST)
+    # Nifty 50 weekly options expire every Tuesday
     days_ahead = (1 - now.weekday()) % 7
     if days_ahead == 0 and (now.hour > 15 or (now.hour == 15 and now.minute >= 30)):
         days_ahead = 7
@@ -488,7 +481,6 @@ def compute_adx(df: pd.DataFrame, period: int = 14) -> tuple[pd.Series, pd.Serie
 def compute_session_vwap(df: pd.DataFrame) -> pd.Series:
     tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
     vol = df["Volume"].fillna(0) if "Volume" in df.columns else pd.Series(0.0, index=df.index)
-    # ^NSEI often returns 0 volume on Yahoo Finance; fallback to range-weighted proxy
     eff_vol = np.where(vol > 0, vol, (df["High"] - df["Low"]).clip(lower=1.0))
     eff_vol_series = pd.Series(eff_vol, index=df.index)
     pv = tp * eff_vol_series
@@ -1027,7 +1019,6 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
         {"side": "BUY", "strike": trade["strike"], "opt_type": trade["opt_type"]}
     ]
     is_credit = bool(trade.get("is_credit", 0))
-    # Use live spot for real-time SL/target monitoring
     mark_spot = float(snapshot.get("live_spot_price", snapshot["spot_price"]))
     current_val = price_multi_leg_structure(mark_spot, snapshot["india_vix"], legs, is_credit)
 
