@@ -21,22 +21,27 @@ import yfinance as yf
 
 # --- Paths & Session Configuration ---
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "single_leg_trades.db"
+DB_PATH = BASE_DIR / "single_leg_stock_options.db"
 
 SESSION_TZ = ZoneInfo("America/New_York")
 EOD_NO_NEW_ENTRY_TIME = time(15, 30)
 EOD_FORCE_CLOSE_TIME = time(15, 50)
 MARKET_CLOSE_TIME = time(16, 0)
 
-# --- Market, Chart, AI & Risk Constants ---
-UNDERLYING_TICKER = "^GSPC"
+# --- Stock Option, Chart, AI & Risk Constants ---
+DEFAULT_STOCK_TICKERS = ["AAPL", "MSFT", "NVDA", "AMD", "META"]
 MIN_SIGNAL_CONFIDENCE = 74.0
 MIN_AI_CONFIDENCE = 80.0
 MIN_ADX_TREND = 20.0
 MAX_EMA9_ATR_EXTENSION = 1.2
 MAX_VWAP_ATR_EXTENSION = 1.6
+MIN_VOLUME_RATIO = 1.5
+MAX_REJECTION_WICK_RATIO = 0.45
+RSI_DIVERGENCE_LOOKBACK = 12
+RSI_DIVERGENCE_TOLERANCE = 1.0
+
 RISK_FREE_RATE = 0.045
-IMPLIED_VOL_DEFAULT = 0.16
+IMPLIED_VOL_DEFAULT = 0.35
 
 BASE_STOP_LOSS_PCT = -20.0
 PROFIT_TARGET_PCT = 50.0
@@ -68,7 +73,7 @@ class TradeSignal:
 
 class DynamicTradeAssessment(BaseModel):
     action: Literal["ENTER", "HOLD"] = Field(
-        description="ENTER only when momentum, structure, and trend align cleanly; otherwise HOLD."
+        description="ENTER only when stock momentum, structure, and trend align cleanly; otherwise HOLD."
     )
     side: Literal["CALL", "PUT", "NONE"] = Field(
         description="CALL for bullish trend continuation, PUT for bearish trend continuation, NONE if HOLD."
@@ -136,9 +141,9 @@ def _parse_iso_dt(raw_ts: str | None) -> datetime | None:
 
 def normalize_side(side: str) -> str:
     s = (side or "").strip().upper()
-    if s in {"CALL", "CE", "C"}:
+    if s in {"CALL", "CE", "C", "LONG", "BUY"}:
         return "CALL"
-    if s in {"PUT", "PE", "P"}:
+    if s in {"PUT", "PE", "P", "SHORT", "SELL"}:
         return "PUT"
     return s
 
@@ -167,9 +172,17 @@ def black_scholes_option_price(
     return round(max(price, 0.05), 2)
 
 
-def _extract_strike_from_symbol(symbol: str, fallback_spot: float) -> float:
-    digits = "".join(ch for ch in symbol if ch.isdigit())
-    return float(digits) if digits else round(fallback_spot / 5.0) * 5
+def _strike_step(spot: float) -> float:
+    return 5.0 if spot >= 200.0 else 2.5 if spot >= 50.0 else 1.0
+
+
+def _parse_option_symbol(symbol: str, fallback_spot: float) -> tuple[str, float]:
+    parts = str(symbol).split("_", 1)
+    underlying = parts[0].strip().upper()
+    tail = parts[1] if len(parts) > 1 else ""
+    digits = "".join(ch for ch in tail if ch.isdigit() or ch == ".")
+    strike = float(digits) if digits else round(fallback_spot / _strike_step(fallback_spot)) * _strike_step(fallback_spot)
+    return underlying, strike
 
 
 def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
@@ -277,7 +290,7 @@ def is_past_eod_entry_cutoff(now: datetime) -> tuple[bool, str | None]:
     return False, None
 
 
-def can_enter_single_leg(
+def can_enter_option_trade(
     conn: sqlite3.Connection,
     candidate_side: str,
     now: datetime,
@@ -384,7 +397,7 @@ def classify_failed_trade_rca(
     if ema9_dist_atr > 1.35 or (side == "CALL" and rsi > 68.0) or (side == "PUT" and rsi < 32.0):
         return (
             "OVEREXTENDED_CHASE",
-            f"Chased extended candle (dist_ema9={ema9_dist_atr:.2f} ATR, RSI={rsi:.1f}).",
+            f"Chased extended stock candle (dist_ema9={ema9_dist_atr:.2f} ATR, RSI={rsi:.1f}).",
             45,
             None,
             None,
@@ -397,15 +410,6 @@ def classify_failed_trade_rca(
             60,
             None,
             min(92.0, ai_conf + 5.0),
-        )
-
-    if opened_dt.time() >= time(14, 30):
-        return (
-            "LATE_SESSION_THETA_DECAY",
-            f"Late entry at {opened_dt.strftime('%H:%M')} suffered 0-DTE decay ({exit_reason}).",
-            120,
-            None,
-            None,
         )
 
     return (
@@ -481,6 +485,76 @@ def check_atr_extension_cap(
             f"ATR_EXTENSION_CAP (vwap_dist={vwap_dist_atr:.2f} ATR > {MAX_VWAP_ATR_EXTENSION:.2f})",
         )
     return True, None
+
+
+def check_wick_rejection_trap(
+    side: str,
+    open_px: float,
+    high_px: float,
+    low_px: float,
+    close_px: float,
+) -> tuple[bool, str | None, float, float]:
+    candle_range = max(high_px - low_px, 1e-6)
+    upper_wick = max(0.0, high_px - max(open_px, close_px))
+    lower_wick = max(0.0, min(open_px, close_px) - low_px)
+    upper_wick_ratio = upper_wick / candle_range
+    lower_wick_ratio = lower_wick / candle_range
+
+    norm_side = normalize_side(side)
+    if norm_side == "CALL" and upper_wick_ratio > MAX_REJECTION_WICK_RATIO:
+        return (
+            False,
+            f"WICK_REJECTION_TRAP (CALL upper_wick={upper_wick_ratio:.2f} > {MAX_REJECTION_WICK_RATIO:.2f})",
+            upper_wick_ratio,
+            lower_wick_ratio,
+        )
+    if norm_side == "PUT" and lower_wick_ratio > MAX_REJECTION_WICK_RATIO:
+        return (
+            False,
+            f"WICK_REJECTION_TRAP (PUT lower_wick={lower_wick_ratio:.2f} > {MAX_REJECTION_WICK_RATIO:.2f})",
+            upper_wick_ratio,
+            lower_wick_ratio,
+        )
+    return True, None, upper_wick_ratio, lower_wick_ratio
+
+
+def check_rsi_divergence(
+    side: str,
+    lookback_df: pd.DataFrame,
+    current_high: float,
+    current_low: float,
+    current_rsi: float,
+) -> tuple[bool, str | None, str]:
+    if lookback_df.empty or "rsi" not in lookback_df.columns:
+        return True, None, "NONE"
+
+    valid = lookback_df.dropna(subset=["rsi"])
+    if valid.empty:
+        return True, None, "NONE"
+
+    norm_side = normalize_side(side)
+    if norm_side == "CALL":
+        prior_high_idx = valid["High"].astype(float).idxmax()
+        prior_high = float(valid.loc[prior_high_idx, "High"])
+        prior_rsi_at_high = float(valid.loc[prior_high_idx, "rsi"])
+        if current_high > prior_high and current_rsi < (prior_rsi_at_high - RSI_DIVERGENCE_TOLERANCE):
+            return (
+                False,
+                f"RSI_DIVERGENCE_TRAP (BEARISH: high {current_high:.2f} > {prior_high:.2f}, RSI {current_rsi:.1f} < {prior_rsi_at_high:.1f})",
+                "BEARISH_DIVERGENCE",
+            )
+    elif norm_side == "PUT":
+        prior_low_idx = valid["Low"].astype(float).idxmin()
+        prior_low = float(valid.loc[prior_low_idx, "Low"])
+        prior_rsi_at_low = float(valid.loc[prior_low_idx, "rsi"])
+        if current_low < prior_low and current_rsi > (prior_rsi_at_low + RSI_DIVERGENCE_TOLERANCE):
+            return (
+                False,
+                f"RSI_DIVERGENCE_TRAP (BULLISH: low {current_low:.2f} < {prior_low:.2f}, RSI {current_rsi:.1f} > {prior_rsi_at_low:.1f})",
+                "BULLISH_DIVERGENCE",
+            )
+
+    return True, None, "NONE"
 
 
 def check_rca_avoidance_rules(
@@ -577,10 +651,10 @@ def analyze_setup_dynamically(
         return False, 0.0, "SDK_UNAVAILABLE", f"GenAI SDK import error ({exc}); fail-closed HOLD"
 
     prompt = (
-        "You are a strict intraday options setup evaluator. "
-        "Evaluate only the provided JSON market data and recent failure lessons. "
+        "You are a strict intraday single-leg stock options setup evaluator. "
+        "Evaluate only the provided JSON stock market data and recent failure lessons. "
         f"The deterministic trend filter only permits side='{norm_allowed}'. "
-        "Penalize extended candles, choppy whipsaws, weak follow-through, or patterns matching today's RCA lessons. "
+        "Penalize extended candles, RSI divergence, wick rejections, choppy whipsaws, weak follow-through, or patterns matching today's RCA lessons. "
         "Set action='HOLD' and side='NONE' whenever setup quality is not high conviction."
     )
     user_payload = json.dumps(
@@ -704,7 +778,7 @@ def persist_lock_state(
     conn.commit()
 
 
-def open_single_leg_trade(
+def open_option_trade(
     conn: sqlite3.Connection,
     signal: TradeSignal,
     now: datetime,
@@ -737,7 +811,7 @@ def open_single_leg_trade(
     return int(cur.lastrowid)
 
 
-def close_single_leg_trade(
+def close_option_trade(
     conn: sqlite3.Connection,
     trade: dict,
     exit_price: float,
@@ -747,7 +821,7 @@ def close_single_leg_trade(
 ) -> tuple[float, str | None, str | None]:
     entry_price = float(trade["entry_price"])
     qty = int(trade.get("qty") or 1)
-    realized_pnl = (float(exit_price) - entry_price) * qty
+    realized_pnl = (float(exit_price) - entry_price) * qty * 100.0
 
     conn.execute(
         """
@@ -788,11 +862,13 @@ def format_open_telegram_alert(trade_id: int, signal: TradeSignal, now: datetime
     adx = ctx.get("adx", 0.0)
     ema9_ext = ctx.get("ema9_dist_atr", 0.0)
     vwap_ext = ctx.get("vwap_dist_atr", 0.0)
+    vol_ratio = ctx.get("vol_ratio", 0.0)
     side = normalize_side(signal.side)
     return (
         f"🟢 [OPEN] #{trade_id} | {signal.symbol} ({side})\n"
         f"Entry: ${signal.entry_price:.2f} | Qty: {signal.qty} | Setup: {signal.setup_type}\n"
-        f"AI Conf: {signal.confidence:.1f}% | ADX: {adx:.1f} | ATR Ext: {ema9_ext:.2f} EMA9 / {vwap_ext:.2f} VWAP\n"
+        f"AI Conf: {signal.confidence:.1f}% | ADX: {adx:.1f} | Vol: {vol_ratio:.2f}x\n"
+        f"ATR Ext: {ema9_ext:.2f} EMA9 / {vwap_ext:.2f} VWAP\n"
         f"SL: {BASE_STOP_LOSS_PCT:+.1f}% | Target: {PROFIT_TARGET_PCT:+.1f}% | Time: {now.strftime('%H:%M:%S %Z')}"
     )
 
@@ -850,7 +926,7 @@ def compute_chart_indicators(df: pd.DataFrame) -> pd.DataFrame:
         [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
         axis=1,
     ).max(axis=1)
-    atr = tr.ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan).fillna(0.5)
+    atr = tr.ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan).fillna(0.05)
     out["atr"] = atr
 
     up_move = high.diff()
@@ -869,8 +945,24 @@ def compute_chart_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def detect_moving_signal(
+def fetch_5m_bars(ticker: str) -> pd.DataFrame | None:
+    df = yf.download(
+        ticker,
+        period="5d",
+        interval="5m",
+        progress=False,
+        auto_adjust=False,
+    )
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df
+
+
+def detect_stock_option_signal(
     conn: sqlite3.Connection,
+    ticker: str,
     df: pd.DataFrame,
     now: datetime,
 ) -> TradeSignal | None:
@@ -885,14 +977,23 @@ def detect_moving_signal(
     last = closed.iloc[-1]
     prev = closed.iloc[-2]
     recent = closed.iloc[-13:-1]
+    div_lookback = closed.iloc[-(RSI_DIVERGENCE_LOOKBACK + 1):-1]
+    vol_lookback = closed.iloc[-21:-1] if len(closed) >= 22 else closed.iloc[:-1]
 
+    open_px = float(last["Open"])
+    high_px = float(last["High"])
+    low_px = float(last["Low"])
     spot = float(last["Close"])
+    vol_last = max(float(last["Volume"] or 0.0), 0.0)
+    avg_vol_20 = max(float(vol_lookback["Volume"].replace(0, np.nan).mean() or 1.0), 1.0)
+    vol_ratio = vol_last / avg_vol_20
+
     ema9 = float(last["ema9"])
     ema21 = float(last["ema21"])
     ema50 = float(last["ema50"])
     vwap = float(last["vwap"])
     rsi = float(last["rsi"])
-    atr = max(float(last["atr"]), 0.1)
+    atr = max(float(last["atr"]), 0.01)
     plus_di = float(last["plus_di"])
     minus_di = float(last["minus_di"])
     adx = float(last["adx"])
@@ -923,19 +1024,41 @@ def detect_moving_signal(
     )
 
     if not bullish_regime and not bearish_regime:
-        print(
-            f"[TREND FILTER] Mixed/counter-trend regime on closed 5m candle "
-            f"(spot={spot:.2f}, open={session_open:.2f}, ema50={ema50:.2f}, "
-            f"vwap={vwap:.2f}, +DI={plus_di:.1f}, -DI={minus_di:.1f}, ADX={adx:.1f}); skipping."
-        )
+        return None
+
+    allowed_side = "CALL" if bullish_regime else "PUT"
+
+    div_ok, div_reason, divergence_tag = check_rsi_divergence(
+        side=allowed_side,
+        lookback_df=div_lookback,
+        current_high=high_px,
+        current_low=low_px,
+        current_rsi=rsi,
+    )
+    if not div_ok and div_reason:
+        print(f"[SKIP ENTRY] {ticker} {div_reason}")
+        return None
+
+    wick_ok, wick_reason, upper_wick_ratio, lower_wick_ratio = check_wick_rejection_trap(
+        side=allowed_side,
+        open_px=open_px,
+        high_px=high_px,
+        low_px=low_px,
+        close_px=spot,
+    )
+    if not wick_ok and wick_reason:
+        print(f"[SKIP ENTRY] {ticker} {wick_reason}")
         return None
 
     ext_ok, ext_reason = check_atr_extension_cap(ema9_dist_atr=ema9_dist_atr, vwap_dist_atr=vwap_dist_atr)
     if not ext_ok and ext_reason:
-        print(f"[SKIP ENTRY] {ext_reason}")
+        print(f"[SKIP ENTRY] {ticker} {ext_reason}")
         return None
 
-    allowed_side = "CALL" if bullish_regime else "PUT"
+    if vol_ratio < MIN_VOLUME_RATIO:
+        print(f"[SKIP ENTRY] {ticker} LOW_VOLUME ({vol_ratio:.2f}x < {MIN_VOLUME_RATIO:.2f}x)")
+        return None
+
     recent_high = float(recent["High"].max())
     recent_low = float(recent["Low"].min())
 
@@ -943,32 +1066,35 @@ def detect_moving_signal(
     tech_setup = "TREND_CONTINUATION"
     if bullish_regime:
         if ema9 > ema21 and ema9 > float(prev["ema9"]):
-            tech_score += 28.0
+            tech_score += 24.0
             tech_setup = "EMA_TREND"
         if spot > vwap and float(prev["Close"]) >= float(prev["vwap"]):
-            tech_score += 22.0
+            tech_score += 18.0
             tech_setup = "VWAP_HOLD"
         if spot > recent_high:
-            tech_score += 25.0
+            tech_score += 22.0
             tech_setup = "BREAKOUT_1H"
         if 55.0 <= rsi <= 72.0:
-            tech_score += 15.0
+            tech_score += 12.0
         if adx >= 25.0:
             tech_score += 10.0
     else:
         if ema9 < ema21 and ema9 < float(prev["ema9"]):
-            tech_score += 28.0
+            tech_score += 24.0
             tech_setup = "EMA_TREND"
         if spot < vwap and float(prev["Close"]) <= float(prev["vwap"]):
-            tech_score += 22.0
+            tech_score += 18.0
             tech_setup = "VWAP_REJECT"
         if spot < recent_low:
-            tech_score += 25.0
+            tech_score += 22.0
             tech_setup = "BREAKDOWN_1H"
         if 28.0 <= rsi <= 45.0:
-            tech_score += 15.0
+            tech_score += 12.0
         if adx >= 25.0:
             tech_score += 10.0
+
+    if vol_ratio >= MIN_VOLUME_RATIO:
+        tech_score += 14.0
 
     if tech_score < MIN_SIGNAL_CONFIDENCE:
         return None
@@ -983,7 +1109,7 @@ def detect_moving_signal(
         now=now,
     )
     if not allowed_rca:
-        print(f"[SKIP ENTRY] {rca_reason}")
+        print(f"[SKIP ENTRY] {ticker} {rca_reason}")
         return None
 
     recent_bars = [
@@ -1004,9 +1130,13 @@ def detect_moving_signal(
         "ema50": round(ema50, 2),
         "vwap": round(vwap, 2),
         "rsi": round(rsi, 1),
+        "rsi_divergence": divergence_tag,
         "adx": round(adx, 1),
         "plus_di": round(plus_di, 1),
         "minus_di": round(minus_di, 1),
+        "vol_ratio": round(vol_ratio, 2),
+        "upper_wick_ratio": round(upper_wick_ratio, 2),
+        "lower_wick_ratio": round(lower_wick_ratio, 2),
         "ema9_dist_atr": round(ema9_dist_atr, 2),
         "vwap_dist_atr": round(vwap_dist_atr, 2),
         "tech_score": tech_score,
@@ -1014,7 +1144,7 @@ def detect_moving_signal(
     }
 
     ai_ok, ai_conf, ai_setup, ai_reason = analyze_setup_dynamically(
-        ticker=UNDERLYING_TICKER,
+        ticker=ticker,
         allowed_side=allowed_side,
         now_iso=now.isoformat(),
         recent_bars=recent_bars,
@@ -1022,7 +1152,7 @@ def detect_moving_signal(
         rca_warnings=rca_warnings,
     )
     if not ai_ok:
-        print(f"[AI GATE SKIP] {allowed_side} conf={ai_conf:.1f} setup={ai_setup} -> {ai_reason}")
+        print(f"[AI GATE SKIP] {ticker} {allowed_side} conf={ai_conf:.1f} setup={ai_setup} -> {ai_reason}")
         return None
 
     final_setup = ai_setup or tech_setup
@@ -1036,10 +1166,11 @@ def detect_moving_signal(
         now=now,
     )
     if not allowed_rca_final:
-        print(f"[SKIP ENTRY] {rca_reason_final}")
+        print(f"[SKIP ENTRY] {ticker} {rca_reason_final}")
         return None
 
-    atm_strike = round(spot / 5.0) * 5
+    step = _strike_step(spot)
+    atm_strike = round(spot / step) * step
     close_dt = now.replace(
         hour=MARKET_CLOSE_TIME.hour,
         minute=MARKET_CLOSE_TIME.minute,
@@ -1048,10 +1179,11 @@ def detect_moving_signal(
     )
     dte_mins = max((close_dt - now).total_seconds() / 60.0, 5.0)
     suffix = "C" if allowed_side == "CALL" else "P"
+    strike_fmt = f"{atm_strike:g}"
     premium = black_scholes_option_price(spot, atm_strike, dte_mins, allowed_side)
 
     return TradeSignal(
-        symbol=f"SPX_{atm_strike}{suffix}",
+        symbol=f"{ticker.upper()}_{strike_fmt}{suffix}",
         side=allowed_side,
         entry_price=premium,
         qty=1,
@@ -1063,48 +1195,6 @@ def detect_moving_signal(
     )
 
 
-def fetch_mark_and_signal(
-    conn: sqlite3.Connection,
-    open_trade: dict | None,
-    now: datetime,
-    test_mode: bool = False,
-) -> tuple[float | None, TradeSignal | None]:
-    _ = test_mode
-    df = yf.download(
-        UNDERLYING_TICKER,
-        period="5d",
-        interval="5m",
-        progress=False,
-        auto_adjust=False,
-    )
-    if df is None or df.empty:
-        print("[WARN] Empty 5m candle data returned from yfinance.")
-        return None, None
-
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-
-    if open_trade is not None:
-        spot = float(df["Close"].iloc[-1])
-        strike = _extract_strike_from_symbol(str(open_trade["symbol"]), spot)
-        close_dt = now.replace(
-            hour=MARKET_CLOSE_TIME.hour,
-            minute=MARKET_CLOSE_TIME.minute,
-            second=0,
-            microsecond=0,
-        )
-        dte_mins = max((close_dt - now).total_seconds() / 60.0, 1.0)
-        mark_price = black_scholes_option_price(
-            spot=spot,
-            strike=strike,
-            dte_minutes=dte_mins,
-            side=open_trade["side"],
-        )
-        return mark_price, None
-
-    return None, detect_moving_signal(conn=conn, df=df, now=now)
-
-
 def compute_pnl_pct(trade: dict, current_mark_price: float) -> float:
     entry_price = float(trade["entry_price"])
     if entry_price <= 0:
@@ -1112,69 +1202,93 @@ def compute_pnl_pct(trade: dict, current_mark_price: float) -> float:
     return ((float(current_mark_price) - entry_price) / entry_price) * 100.0
 
 
-def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mode: bool = False) -> None:
+def run_cycle(
+    conn: sqlite3.Connection,
+    tickers: list[str] | None = None,
+    now_dt: datetime | None = None,
+    test_mode: bool = False,
+) -> None:
     now = _session_now(now_dt)
+    watchlist = [t.strip().upper() for t in (tickers or DEFAULT_STOCK_TICKERS) if t.strip()]
     open_trade = get_open_trade(conn)
-    mark_price, _ = fetch_mark_and_signal(conn=conn, open_trade=open_trade, now=now, test_mode=test_mode)
 
-    if open_trade is not None and mark_price is not None:
-        pnl_pct = compute_pnl_pct(open_trade, mark_price)
-        exit_reason: str | None = None
-
-        eod_close, eod_reason = should_force_close_eod(now)
-        if eod_close and eod_reason:
-            exit_reason = eod_reason
-        else:
-            active_stop_pct, unlocked_event = update_profit_lock(
-                open_trade,
-                current_pnl_pct=pnl_pct,
-                base_stop_pct=BASE_STOP_LOSS_PCT,
+    if open_trade is not None:
+        sym = str(open_trade["symbol"]).upper()
+        underlying, strike = _parse_option_symbol(sym, fallback_spot=0.0)
+        df = fetch_5m_bars(underlying) if underlying else None
+        if df is not None and not df.empty:
+            spot = float(df["Close"].iloc[-1])
+            effective_strike = strike if strike > 0 else round(spot / _strike_step(spot)) * _strike_step(spot)
+            close_dt = now.replace(
+                hour=MARKET_CLOSE_TIME.hour,
+                minute=MARKET_CLOSE_TIME.minute,
+                second=0,
+                microsecond=0,
             )
-            if unlocked_event:
-                persist_lock_state(
-                    conn,
-                    trade_id=int(open_trade["id"]),
-                    lock_stage=int(open_trade["lock_stage"]),
-                    active_stop_pct=active_stop_pct,
-                )
-                print(f"[LOCK] id={open_trade['id']} {unlocked_event} stop={active_stop_pct:+.1f}%")
-
-            stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
-
-            if pnl_pct >= PROFIT_TARGET_PCT:
-                exit_reason = "TARGET_HIT"
-            elif pnl_pct <= active_stop_pct:
-                exit_reason = (
-                    "PROFIT_LOCK_EXIT"
-                    if active_stop_pct > 0
-                    else "BREAKEVEN_EXIT"
-                    if active_stop_pct == 0
-                    else "STOP_LOSS_EXIT"
-                )
-            elif stall_exit and stall_reason:
-                exit_reason = stall_reason
-
-        if exit_reason:
-            realized_pnl, rca_code, rca_summary = close_single_leg_trade(
-                conn, open_trade, mark_price, pnl_pct, exit_reason, now
+            dte_mins = max((close_dt - now).total_seconds() / 60.0, 1.0)
+            mark_price = black_scholes_option_price(
+                spot=spot,
+                strike=effective_strike,
+                dte_minutes=dte_mins,
+                side=open_trade["side"],
             )
-            print(f"[CLOSE] id={open_trade['id']} reason={exit_reason} pnl={pnl_pct:+.1f}%")
-            if rca_code:
-                print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-            if not test_mode:
-                send_telegram(
-                    format_close_telegram_alert(
-                        trade=open_trade,
-                        exit_price=mark_price,
-                        realized_pnl=realized_pnl,
-                        pnl_pct=pnl_pct,
-                        exit_reason=exit_reason,
-                        now=now,
-                        rca_code=rca_code,
-                        rca_summary=rca_summary,
+            pnl_pct = compute_pnl_pct(open_trade, mark_price)
+            exit_reason: str | None = None
+
+            eod_close, eod_reason = should_force_close_eod(now)
+            if eod_close and eod_reason:
+                exit_reason = eod_reason
+            else:
+                active_stop_pct, unlocked_event = update_profit_lock(
+                    open_trade,
+                    current_pnl_pct=pnl_pct,
+                    base_stop_pct=BASE_STOP_LOSS_PCT,
+                )
+                if unlocked_event:
+                    persist_lock_state(
+                        conn,
+                        trade_id=int(open_trade["id"]),
+                        lock_stage=int(open_trade["lock_stage"]),
+                        active_stop_pct=active_stop_pct,
                     )
+                    print(f"[LOCK] id={open_trade['id']} {sym} {unlocked_event} stop={active_stop_pct:+.1f}%")
+
+                stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
+
+                if pnl_pct >= PROFIT_TARGET_PCT:
+                    exit_reason = "TARGET_HIT"
+                elif pnl_pct <= active_stop_pct:
+                    exit_reason = (
+                        "PROFIT_LOCK_EXIT"
+                        if active_stop_pct > 0
+                        else "BREAKEVEN_EXIT"
+                        if active_stop_pct == 0
+                        else "STOP_LOSS_EXIT"
+                    )
+                elif stall_exit and stall_reason:
+                    exit_reason = stall_reason
+
+            if exit_reason:
+                realized_pnl, rca_code, rca_summary = close_option_trade(
+                    conn, open_trade, mark_price, pnl_pct, exit_reason, now
                 )
-            open_trade = None
+                print(f"[CLOSE] id={open_trade['id']} {sym} reason={exit_reason} pnl={pnl_pct:+.1f}%")
+                if rca_code:
+                    print(f"[RCA] id={open_trade['id']} {sym} {rca_code}: {rca_summary}")
+                if not test_mode:
+                    send_telegram(
+                        format_close_telegram_alert(
+                            trade=open_trade,
+                            exit_price=mark_price,
+                            realized_pnl=realized_pnl,
+                            pnl_pct=pnl_pct,
+                            exit_reason=exit_reason,
+                            now=now,
+                            rca_code=rca_code,
+                            rca_summary=rca_summary,
+                        )
+                    )
+                open_trade = None
 
     if open_trade is not None:
         return
@@ -1184,35 +1298,46 @@ def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mod
         print(f"[SKIP ENTRY] {cutoff_reason}")
         return
 
-    _, signal = fetch_mark_and_signal(conn=conn, open_trade=None, now=now, test_mode=test_mode)
-    if signal is None:
-        return
+    for ticker in watchlist:
+        df = fetch_5m_bars(ticker)
+        if df is None or df.empty:
+            continue
 
-    allowed, guard_reason = can_enter_single_leg(conn, candidate_side=signal.side, now=now)
-    if not allowed:
-        print(f"[SKIP ENTRY] {normalize_side(signal.side)} blocked: {guard_reason}")
-        return
+        signal = detect_stock_option_signal(conn=conn, ticker=ticker, df=df, now=now)
+        if signal is None:
+            continue
 
-    if not test_mode:
-        trade_id = open_single_leg_trade(conn, signal=signal, now=now)
-        print(
-            f"[OPEN] id={trade_id} {signal.symbol} {normalize_side(signal.side)} "
-            f"@ {signal.entry_price} (conf={signal.confidence:.1f}, setup={signal.setup_type})"
-        )
-        send_telegram(format_open_telegram_alert(trade_id=trade_id, signal=signal, now=now))
-    else:
-        print(
-            f"[TEST SIGNAL] {signal.symbol} {normalize_side(signal.side)} "
-            f"@ {signal.entry_price} (conf={signal.confidence:.1f}, setup={signal.setup_type})"
-        )
+        allowed, guard_reason = can_enter_option_trade(conn, candidate_side=signal.side, now=now)
+        if not allowed:
+            print(f"[SKIP ENTRY] {ticker} {normalize_side(signal.side)} blocked: {guard_reason}")
+            continue
+
+        if not test_mode:
+            trade_id = open_option_trade(conn, signal=signal, now=now)
+            print(
+                f"[OPEN] id={trade_id} {signal.symbol} {normalize_side(signal.side)} "
+                f"@ {signal.entry_price:.2f} (conf={signal.confidence:.1f}, setup={signal.setup_type})"
+            )
+            send_telegram(format_open_telegram_alert(trade_id=trade_id, signal=signal, now=now))
+        else:
+            print(
+                f"[TEST SIGNAL] {signal.symbol} {normalize_side(signal.side)} "
+                f"@ {signal.entry_price:.2f} (conf={signal.confidence:.1f}, setup={signal.setup_type})"
+            )
+        break
 
 
-def run_burst_loop(burst_minutes: int = 15, interval_seconds: int = 300, test_mode: bool = False) -> None:
+def run_burst_loop(
+    tickers: list[str],
+    burst_minutes: int = 15,
+    interval_seconds: int = 300,
+    test_mode: bool = False,
+) -> None:
     conn = init_db(DB_PATH)
     try:
         cycles = max(1, burst_minutes * 60 // max(1, interval_seconds))
         for idx in range(cycles):
-            run_cycle(conn, test_mode=test_mode)
+            run_cycle(conn, tickers=tickers, test_mode=test_mode)
             if idx < cycles - 1 and not test_mode:
                 pytime.sleep(interval_seconds)
     finally:
@@ -1220,7 +1345,13 @@ def run_burst_loop(burst_minutes: int = 15, interval_seconds: int = 300, test_mo
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Single-leg trend paper trading agent")
+    parser = argparse.ArgumentParser(description="Single-leg stock option trend paper trading agent")
+    parser.add_argument(
+        "--tickers",
+        type=str,
+        default=",".join(DEFAULT_STOCK_TICKERS),
+        help="Comma-separated stock symbols to scan for single-leg CALL/PUT options",
+    )
     parser.add_argument("--burst-minutes", type=int, default=15)
     parser.add_argument("--interval-seconds", type=int, default=300)
     parser.add_argument("--test", action="store_true")
@@ -1229,7 +1360,9 @@ def main() -> None:
     if os.environ.get("DRY_RUN") == "true":
         args.test = True
 
+    tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()] or DEFAULT_STOCK_TICKERS
     run_burst_loop(
+        tickers=tickers,
         burst_minutes=args.burst_minutes,
         interval_seconds=args.interval_seconds,
         test_mode=args.test,
