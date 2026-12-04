@@ -1,47 +1,52 @@
-name: Nifty Options Radar (15m Cron + Continuous SL Guard)
+name: Nifty Options Radar
 
 on:
   schedule:
+    # Starts at 09:15 AM IST (03:45 UTC) + 15-min staggered backup triggers during NSE market hours
     - cron: "45 3 * * 1-5"
     - cron: "0,15,30,45 4-9 * * 1-5"
     - cron: "0,15 10 * * 1-5"
   workflow_dispatch:
     inputs:
-      force_run:
-        description: "Bypass IST market-hours check for manual testing"
-        type: boolean
+      test_mode:
+        description: "Force single test scan and send Telegram alert now"
+        required: false
         default: false
+        type: boolean
+      chain_next:
+        description: "Automatically trigger next 15m guard burst during market hours"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
-
-concurrency:
-  group: nifty-options-radar-15m
-  cancel-in-progress: false
+  actions: write
 
 jobs:
-  scan-and-guard:
+  run-nifty-options-radar:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: nifty-options-radar-chain
+      cancel-in-progress: false
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Guard NSE market hours (09:15 - 15:30 IST)
         id: market_gate
         env:
-          FORCE_RUN: ${{ inputs.force_run }}
+          TEST_MODE: ${{ inputs.test_mode }}
         run: |
           python3 - <<'EOF'
           import datetime as dt
           import os
           import sys
 
-          if os.getenv("FORCE_RUN", "false").lower() == "true":
-              print("FORCE_RUN enabled; bypassing IST market-hours gate.")
+          if os.getenv("TEST_MODE", "false").lower() == "true":
+              print("TEST_MODE enabled; bypassing IST market-hours gate.")
               sys.exit(0)
 
           ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -64,27 +69,36 @@ jobs:
         if: steps.market_gate.outcome == 'failure'
         run: exit 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.11"
           cache: "pip"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy pandas requests yfinance
-          pip install nsepython || true
+          if [ -f "requirements.txt" ]; then
+            pip install -r requirements.txt
+          else
+            pip install numpy pandas requests yfinance
+            pip install nsepython || true
+          fi
 
-      - name: Run entry scan & continuous open-trade SL guard
+      - name: Run Nifty Options Radar 15m Burst
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_MODE: ${{ inputs.test_mode }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python nifty_options_radar.py
+          if [ "$TEST_MODE" == "true" ]; then
+            python -u -c "import nifty_options_radar as r; r.run_nifty_scanner(send_tg=True)"
+          else
+            python -u nifty_options_radar.py
+          fi
 
-      - name: Commit updated nifty_trades.db
+      - name: Commit updated nifty_trades.db safely
         if: always() && steps.market_gate.outcome == 'success'
         run: |
           if [ ! -f "nifty_trades.db" ]; then
@@ -92,14 +106,32 @@ jobs:
             exit 0
           fi
 
-          if git diff --quiet -- nifty_trades.db && [ -z "$(git ls-files --others --exclude-standard -- nifty_trades.db)" ]; then
-            echo "No changes in nifty_trades.db; skipping commit."
-            exit 0
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add nifty_trades.db
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update nifty_trades.db [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase --autostash origin "${{ github.ref_name }}" && git push && break
+              echo "Push conflict on nifty_trades.db, retrying ($i/3)..."
+              sleep 3
+            done
+          else
+            echo "No changes to nifty_trades.db."
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
-          git add nifty_trades.db
-          git commit -m "chore(nifty): update nifty_trades.db [$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M IST')]"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+      - name: Chain next 15m burst if NSE market is still open
+        if: always() && steps.market_gate.outcome == 'success' && github.event.inputs.test_mode != 'true' && github.event.inputs.chain_next != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_WORKFLOW_PAT || github.token }}
+        run: |
+          IST_DAY=$(TZ="Asia/Kolkata" date +%u)
+          IST_HHMM=$(TZ="Asia/Kolkata" date +%H%M)
+          WORKFLOW_FILE=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          echo "IST Day: $IST_DAY | Time: $IST_HHMM | Workflow: $WORKFLOW_FILE"
+          if [ "$IST_DAY" -le 5 ] && [ "$IST_HHMM" -ge "0915" ] && [ "$IST_HHMM" -lt "1530" ]; then
+            echo "NSE market is open. Dispatching next Nifty Options Radar burst..."
+            gh workflow run "$WORKFLOW_FILE" --ref "${{ github.ref_name }}" -f chain_next=true -f test_mode=false
+          else
+            echo "NSE market is closed. Ending Nifty Options Radar chain for today."
+          fi
