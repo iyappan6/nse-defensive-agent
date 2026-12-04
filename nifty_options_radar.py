@@ -3,6 +3,7 @@ import html
 import math
 import os
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -43,11 +44,11 @@ NIFTY_LOT_SIZE = 65                 # Update whenever NSE revises lot size
 MIN_TRADE_SCORE = 72                # Minimum score (0-100) to trigger trade signal
 ATR_EXTENSION_CAP = 1.75            # Max ATR multiple distance from VWAP
 
-MAX_TRADES_PER_DAY = 2              # Daily entry cap
 COOLDOWN_MINUTES_AFTER_SL = 30      # Mandatory cooldown after a stop-loss exit
 TIME_STOP_MINUTES = 20              # Exit stagnant open trades after 20 minutes
 EOD_SQUAREOFF_TIME = dt.time(15, 15)  # 3:15 PM IST mandatory intraday square-off
 EST_OPTION_DELTA = 0.60             # Approximate Delta for 1-strike ITM options
+EST_OPTION_BUY_RATE = 150.0         # Fallback per-share/unit buy rate (INR)
 
 
 @dataclass
@@ -74,6 +75,7 @@ class TradeRecommendation:
     sl_index_level: Optional[float] = None
     target_index_level: Optional[float] = None
     est_option_sl_pts: Optional[float] = None
+    est_buy_rate: float = EST_OPTION_BUY_RATE
     max_risk_inr: float = 0.0
     suggested_lots: int = 0
     blocked_by: Optional[str] = None
@@ -82,8 +84,17 @@ class TradeRecommendation:
 
 
 # ==========================================
-# 0. SQLITE STORE, DAILY CAP & SL COOLDOWN
+# 0. SQLITE STORE, LOSS CAP & SL COOLDOWN
 # ==========================================
+def _ensure_trades_rate_columns(conn: sqlite3.Connection) -> None:
+    """Ensure buy_rate and close_rate columns exist on trades table."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+    if "buy_rate" not in cols:
+        conn.execute("ALTER TABLE trades ADD COLUMN buy_rate REAL DEFAULT 0.0")
+    if "close_rate" not in cols:
+        conn.execute("ALTER TABLE trades ADD COLUMN close_rate REAL")
+
+
 def init_db(db_path: Path = DB_PATH) -> None:
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -121,12 +132,15 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 lots INTEGER NOT NULL,
                 entry_spot REAL NOT NULL,
                 exit_spot REAL,
+                buy_rate REAL DEFAULT 0.0,
+                close_rate REAL,
                 sl_index_level REAL,
                 target_index_level REAL,
                 pnl_inr REAL DEFAULT 0.0
             )
             """
         )
+        _ensure_trades_rate_columns(conn)
         conn.commit()
 
 
@@ -145,21 +159,14 @@ def _parse_ist_timestamp(ts_str: str) -> Optional[dt.datetime]:
 def check_daily_cap_and_sl_cooldown(
     now_ist: dt.datetime,
     db_path: Path = DB_PATH,
-    max_trades_per_day: int = MAX_TRADES_PER_DAY,
     cooldown_minutes: int = COOLDOWN_MINUTES_AFTER_SL,
     max_daily_loss_inr: float = CAPITAL_INR * MAX_DAILY_LOSS_PCT,
 ) -> Optional[str]:
+    """Daily trade cap removed; enforces daily loss cap and post-SL cooldown."""
     init_db(db_path)
     trade_date = now_ist.strftime("%Y-%m-%d")
 
     with sqlite3.connect(db_path) as conn:
-        today_count = conn.execute(
-            "SELECT COUNT(*) FROM trades WHERE trade_date = ?",
-            (trade_date,),
-        ).fetchone()[0]
-        if today_count >= max_trades_per_day:
-            return f"Daily trade cap reached ({today_count}/{max_trades_per_day} trades today)."
-
         realized_pnl = conn.execute(
             "SELECT COALESCE(SUM(pnl_inr), 0.0) FROM trades WHERE trade_date = ? AND status = 'CLOSED'",
             (trade_date,),
@@ -223,8 +230,8 @@ def log_signal_and_trade(rec: TradeRecommendation, db_path: Path = DB_PATH) -> O
                 """
                 INSERT INTO trades (
                     trade_date, opened_at, status, action, strategy, strike,
-                    lots, entry_spot, sl_index_level, target_index_level, pnl_inr
-                ) VALUES (?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, 0.0)
+                    lots, entry_spot, buy_rate, sl_index_level, target_index_level, pnl_inr
+                ) VALUES (?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, 0.0)
                 """,
                 (
                     trade_date,
@@ -234,6 +241,7 @@ def log_signal_and_trade(rec: TradeRecommendation, db_path: Path = DB_PATH) -> O
                     rec.strike,
                     rec.suggested_lots,
                     rec.spot,
+                    rec.est_buy_rate,
                     rec.sl_index_level,
                     rec.target_index_level,
                 ),
@@ -248,6 +256,8 @@ def close_trade(
     exit_spot: float,
     exit_reason: str,
     pnl_inr: float,
+    buy_rate: Optional[float] = None,
+    close_rate: Optional[float] = None,
     closed_at_ist: Optional[dt.datetime] = None,
     db_path: Path = DB_PATH,
 ) -> None:
@@ -257,10 +267,12 @@ def close_trade(
         conn.execute(
             """
             UPDATE trades
-            SET status = 'CLOSED', closed_at = ?, exit_spot = ?, exit_reason = ?, pnl_inr = ?
+            SET status = 'CLOSED', closed_at = ?, exit_spot = ?,
+                buy_rate = COALESCE(?, buy_rate), close_rate = COALESCE(?, close_rate),
+                exit_reason = ?, pnl_inr = ?
             WHERE id = ?
             """,
-            (ts, exit_spot, exit_reason, pnl_inr, trade_id),
+            (ts, exit_spot, buy_rate, close_rate, exit_reason, pnl_inr, trade_id),
         )
         conn.commit()
 
@@ -268,29 +280,31 @@ def close_trade(
 # ==========================================
 # 1. POSITION MONITOR (SL, TARGET, TIME, EOD)
 # ==========================================
-def _estimate_trade_pnl_inr(
+def _estimate_option_rates(
     action: str,
     entry_spot: float,
     exit_spot: float,
-    lots: int,
-    lot_size: int = NIFTY_LOT_SIZE,
+    buy_rate: float = EST_OPTION_BUY_RATE,
     delta: float = EST_OPTION_DELTA,
-) -> float:
+) -> Tuple[float, float]:
+    """Return (buy_rate, close_rate) per share/unit."""
+    effective_buy = buy_rate if buy_rate and buy_rate > 0 else EST_OPTION_BUY_RATE
     if action == "BUY_CE":
-        spot_delta = exit_spot - entry_spot
+        opt_move = (exit_spot - entry_spot) * delta
     elif action == "BUY_PE":
-        spot_delta = entry_spot - exit_spot
+        opt_move = (entry_spot - exit_spot) * delta
     else:
-        return 0.0
-
-    est_opt_pts = spot_delta * delta
-    return round(est_opt_pts * lots * lot_size, 2)
+        opt_move = 0.0
+    close_rate = max(0.05, round(effective_buy + opt_move, 2))
+    return round(effective_buy, 2), close_rate
 
 
 def format_close_telegram_message(
     trade_row: Dict,
     exit_spot: float,
     exit_reason: str,
+    buy_rate: float,
+    close_rate: float,
     pnl_inr: float,
     closed_at_str: str,
 ) -> str:
@@ -307,7 +321,8 @@ def format_close_telegram_message(
         f"🕒 <code>{esc(closed_at_str)}</code>",
         f"🎯 Action: <b>{esc(trade_row['action'])}</b> {esc(strike_label)} ({trade_row['lots']} lot(s))",
         f"📌 Exit Reason: <b>{esc(exit_reason)}</b>",
-        f"📈 Entry Spot: <code>{float(trade_row['entry_spot']):.2f}</code> -&gt; Exit Spot: <code>{exit_spot:.2f}</code>",
+        f"💵 Buy Rate: <b>₹{buy_rate:.2f}</b> | Closing Rate: <b>₹{close_rate:.2f}</b>",
+        f"📈 Spot: <code>{float(trade_row['entry_spot']):.2f}</code> -&gt; <code>{exit_spot:.2f}</code>",
         f"💰 Est. P&amp;L: <b>₹{pnl_inr:+,.0f}</b>",
     ]
     return "\n".join(lines)
@@ -327,7 +342,6 @@ def monitor_open_trades(
     now_dt = now_dt.replace(tzinfo=ist_tz) if now_dt.tzinfo is None else now_dt.astimezone(ist_tz)
 
     closed_summaries: List[Dict] = []
-
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         open_trades = conn.execute(
@@ -338,53 +352,48 @@ def monitor_open_trades(
         trade = dict(row)
         action = trade["action"]
         entry_spot = float(trade["entry_spot"])
+        raw_buy_rate = float(trade.get("buy_rate") or EST_OPTION_BUY_RATE)
         sl_lvl = trade["sl_index_level"]
         tgt_lvl = trade["target_index_level"]
         lots = int(trade["lots"])
 
         exit_reason: Optional[str] = None
 
-        # 1. Stop-Loss check
         if sl_lvl is not None:
             sl_val = float(sl_lvl)
-            if action == "BUY_CE" and spot <= sl_val:
-                exit_reason = "SL"
-            elif action == "BUY_PE" and spot >= sl_val:
+            if (action == "BUY_CE" and spot <= sl_val) or (action == "BUY_PE" and spot >= sl_val):
                 exit_reason = "SL"
 
-        # 2. Target check
         if exit_reason is None and tgt_lvl is not None:
             tgt_val = float(tgt_lvl)
-            if action == "BUY_CE" and spot >= tgt_val:
-                exit_reason = "TARGET"
-            elif action == "BUY_PE" and spot <= tgt_val:
+            if (action == "BUY_CE" and spot >= tgt_val) or (action == "BUY_PE" and spot <= tgt_val):
                 exit_reason = "TARGET"
 
-        # 3. 3:15 PM IST Square-Off check
         if exit_reason is None and now_dt.time() >= squareoff_time:
             exit_reason = "EOD_SQUARE_OFF"
 
-        # 4. Time Stop check
         if exit_reason is None:
             opened_dt = _parse_ist_timestamp(trade["opened_at"])
-            if opened_dt is not None:
-                elapsed_mins = (now_dt - opened_dt).total_seconds() / 60.0
-                if elapsed_mins >= time_stop_minutes:
-                    exit_reason = "TIME_STOP"
+            if opened_dt is not None and (now_dt - opened_dt).total_seconds() / 60.0 >= time_stop_minutes:
+                exit_reason = "TIME_STOP"
 
         if exit_reason is not None:
-            pnl_inr = _estimate_trade_pnl_inr(
+            b_rate, c_rate = _estimate_option_rates(
                 action=action,
                 entry_spot=entry_spot,
                 exit_spot=spot,
-                lots=lots,
+                buy_rate=raw_buy_rate,
             )
+            pnl_inr = round((c_rate - b_rate) * lots * NIFTY_LOT_SIZE, 2)
             closed_at_iso = now_dt.isoformat()
+
             close_trade(
                 trade_id=int(trade["id"]),
                 exit_spot=round(spot, 2),
                 exit_reason=exit_reason,
                 pnl_inr=pnl_inr,
+                buy_rate=b_rate,
+                close_rate=c_rate,
                 closed_at_ist=now_dt,
                 db_path=db_path,
             )
@@ -393,6 +402,8 @@ def monitor_open_trades(
                 trade_row=trade,
                 exit_spot=round(spot, 2),
                 exit_reason=exit_reason,
+                buy_rate=b_rate,
+                close_rate=c_rate,
                 pnl_inr=pnl_inr,
                 closed_at_str=closed_at_iso,
             )
@@ -403,6 +414,8 @@ def monitor_open_trades(
                 "trade_id": int(trade["id"]),
                 "exit_reason": exit_reason,
                 "exit_spot": round(spot, 2),
+                "buy_rate": b_rate,
+                "close_rate": c_rate,
                 "pnl_inr": pnl_inr,
                 "closed_at": closed_at_iso,
                 "telegram_message": msg,
@@ -952,6 +965,7 @@ def evaluate_and_score_trade(
             entry_note=entry_note,
             sl_index_level=round(call_wall if bull_bias else put_wall, 2),
             target_index_level=round(vwap, 2),
+            est_buy_rate=EST_OPTION_BUY_RATE,
             max_risk_inr=max_risk_inr,
             suggested_lots=lots,
             reasons=reasons,
@@ -1055,13 +1069,13 @@ def evaluate_and_score_trade(
         index_risk_pts = max(ind["atr5_now"] * 1.2, 20.0)
         sl_level = round(spot - index_risk_pts if is_bull else spot + index_risk_pts, 2)
         target_level = round(spot + (2.0 * index_risk_pts) if is_bull else spot - (2.0 * index_risk_pts), 2)
-        est_option_sl_pts = max(12.0, round(index_risk_pts * 0.60, 1))
+        est_option_sl_pts = max(12.0, round(index_risk_pts * EST_OPTION_DELTA, 1))
         suggested_lots = int(math.floor(max_risk_inr / (est_option_sl_pts * lot_size)))
 
         if score >= MIN_TRADE_SCORE and suggested_lots >= 1:
             action = "BUY_CE" if is_bull else "BUY_PE"
             entry_note = (
-                f"Limit near mid | Est. Option SL ~{est_option_sl_pts} pts (SL-L +4pt buffer) | "
+                f"Buy Rate ~₹{EST_OPTION_BUY_RATE:.2f} | Limit near mid | Est. SL ~{est_option_sl_pts} pts | "
                 f"1:2 Target | Time stop {TIME_STOP_MINUTES}m | Square off by 3:15 PM IST."
             )
         else:
@@ -1082,6 +1096,7 @@ def evaluate_and_score_trade(
             sl_index_level=sl_level,
             target_index_level=target_level,
             est_option_sl_pts=est_option_sl_pts,
+            est_buy_rate=EST_OPTION_BUY_RATE,
             max_risk_inr=max_risk_inr,
             suggested_lots=suggested_lots,
             reasons=reasons,
@@ -1102,7 +1117,7 @@ def evaluate_and_score_trade(
 
 
 # ==========================================
-# 5. TELEGRAM & MAIN RUNNER
+# 5. TELEGRAM, CONTINUOUS GUARD & RUNNER
 # ==========================================
 def format_telegram_message(rec: TradeRecommendation, trade_id: Optional[int] = None) -> str:
     esc = html.escape
@@ -1121,7 +1136,10 @@ def format_telegram_message(rec: TradeRecommendation, trade_id: Optional[int] = 
         lines.append(f"📍 Strike: <b>{rec.strike}{esc(opt_suffix)}</b>")
     if rec.suggested_lots > 0:
         qty = rec.suggested_lots * NIFTY_LOT_SIZE
-        lines.append(f"📦 Size: <b>{rec.suggested_lots} lot(s)</b> ({qty} qty) | Max Risk: <b>₹{rec.max_risk_inr:,.0f}</b>")
+        lines.append(
+            f"📦 Size: <b>{rec.suggested_lots} lot(s)</b> ({qty} qty) | Buy Rate: <b>₹{rec.est_buy_rate:.2f}</b> | "
+            f"Max Risk: <b>₹{rec.max_risk_inr:,.0f}</b>"
+        )
         lines.append(f"🛑 Index SL: <code>{rec.sl_index_level}</code> | 🎯 Target: <code>{rec.target_index_level}</code>")
 
     lines.append(f"📝 {esc(rec.entry_note)}")
@@ -1157,6 +1175,28 @@ def send_telegram_message(text: str) -> bool:
         return False
 
 
+def has_open_trades(db_path: Path = DB_PATH) -> bool:
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM trades WHERE status = 'OPEN'").fetchone()[0]
+    return count > 0
+
+
+def fetch_fast_live_spot(fallback_spot: float) -> float:
+    nse_spot, _ = _fetch_nse_live_spot_and_vix()
+    if nse_spot is not None and nse_spot > 0:
+        return float(nse_spot)
+    try:
+        fast_df = yf.download("^NSEI", period="1d", interval="1m", progress=False, auto_adjust=False)
+        if isinstance(fast_df.columns, pd.MultiIndex):
+            fast_df.columns = fast_df.columns.get_level_values(0)
+        if not fast_df.empty:
+            return float(fast_df["Close"].dropna().iloc[-1])
+    except Exception:
+        pass
+    return fallback_spot
+
+
 def run_nifty_scanner(send_tg: bool = True) -> Tuple[TradeRecommendation, str]:
     df_5m, df_1d, vix = fetch_nifty_and_vix()
     ind = compute_indicators(df_5m, df_1d)
@@ -1172,7 +1212,8 @@ def run_nifty_scanner(send_tg: bool = True) -> Tuple[TradeRecommendation, str]:
     for item in closed_trades:
         print(
             f"[CLOSED] Trade #{item['trade_id']} | Reason: {item['exit_reason']} | "
-            f"Exit Spot: {item['exit_spot']} | Est. P&L: ₹{item['pnl_inr']:+,.0f}"
+            f"Buy: ₹{item['buy_rate']:.2f} -> Close: ₹{item['close_rate']:.2f} | "
+            f"Est. P&L: ₹{item['pnl_inr']:+,.0f}"
         )
 
     oc = fetch_nse_option_chain(ind["spot"])
@@ -1199,23 +1240,11 @@ def run_nifty_scanner(send_tg: bool = True) -> Tuple[TradeRecommendation, str]:
     return rec, tg_msg
 
 
-#if __name__ == "__main__":
-    #run_nifty_scanner(send_tg=True)
-
-
-
 def run_continuous_trade_guard(
     poll_interval_sec: int = 15,
     max_watch_seconds: int = 750,
     send_tg: bool = True,
 ) -> None:
-    """
-    1. Run full 15-minute entry/exit scan.
-    2. If an OPEN trade exists in SQLite, poll live spot every `poll_interval_sec`
-       for up to `max_watch_seconds` (12.5 min) so SL, Target, Time-Stop, or
-       3:15 PM IST square-off triggers immediately while leaving ~90s buffer
-       before the next 15-minute cron slot.
-    """
     run_started = time.monotonic()
     rec, _ = run_nifty_scanner(send_tg=send_tg)
     last_spot = rec.spot
@@ -1225,7 +1254,6 @@ def run_continuous_trade_guard(
         return
 
     ist_tz = dt.timezone(dt.timedelta(hours=5, minutes=30))
-    # Anchor deadline from job start so total Python runtime stays <= max_watch_seconds
     deadline = run_started + max_watch_seconds
     print(
         f"OPEN trade detected — starting continuous SL/Target guard "
@@ -1256,7 +1284,8 @@ def run_continuous_trade_guard(
         for item in closed_items:
             print(
                 f"[FAST-GUARD CLOSED] Trade #{item['trade_id']} | Reason: {item['exit_reason']} | "
-                f"Exit Spot: {item['exit_spot']} | Est. P&L: ₹{item['pnl_inr']:+,.0f}"
+                f"Buy: ₹{item['buy_rate']:.2f} -> Close: ₹{item['close_rate']:.2f} | "
+                f"Est. P&L: ₹{item['pnl_inr']:+,.0f}"
             )
 
 
