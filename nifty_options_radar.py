@@ -1199,8 +1199,8 @@ def run_nifty_scanner(send_tg: bool = True) -> Tuple[TradeRecommendation, str]:
     return rec, tg_msg
 
 
-if __name__ == "__main__":
-    run_nifty_scanner(send_tg=True)
+#if __name__ == "__main__":
+    #run_nifty_scanner(send_tg=True)
 
 
 
