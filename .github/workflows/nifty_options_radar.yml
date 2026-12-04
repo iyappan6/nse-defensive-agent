@@ -1,8 +1,8 @@
-name: Nifty Options Radar (5m NSE)
+name: Nifty Options Radar (Continuous SL Guard)
 
 on:
   schedule:
-    # Every 5 minutes during 03:45-10:00 UTC (09:15-15:30 IST), Mon-Fri
+    # Triggers every 5 minutes during 03:45-10:00 UTC (09:15-15:30 IST), Mon-Fri
     - cron: "*/5 3-10 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -19,9 +19,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  scan-and-log:
+  scan-and-guard:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 7
 
     steps:
       - name: Check out repository
@@ -40,33 +40,25 @@ jobs:
           import sys
 
           if os.getenv("FORCE_RUN", "false").lower() == "true":
-              print("FORCE_RUN enabled; bypassing IST market-hours gate.")
               sys.exit(0)
 
           ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
           now_ist = dt.datetime.now(ist)
 
-          # Monday=0 .. Friday=4
           if now_ist.weekday() > 4:
               print(f"Weekend in IST ({now_ist.strftime('%A %H:%M')}); skipping.")
               sys.exit(2)
 
           t = now_ist.time()
-          start_t = dt.time(9, 15)
-          end_t = dt.time(15, 30)
-          if not (start_t <= t <= end_t):
+          if not (dt.time(9, 15) <= t <= dt.time(15, 30)):
               print(f"Outside NSE hours ({now_ist.strftime('%H:%M IST')}); skipping.")
               sys.exit(2)
-
-          print(f"Inside NSE hours ({now_ist.strftime('%Y-%m-%d %H:%M IST')}); proceeding.")
           EOF
         continue-on-error: true
 
       - name: Exit cleanly when outside market hours
         if: steps.market_gate.outcome == 'failure'
-        run: |
-          echo "Skipped scan outside NSE market hours."
-          exit 0
+        run: exit 0
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -80,7 +72,7 @@ jobs:
           pip install numpy pandas requests yfinance
           pip install nsepython || true
 
-      - name: Run Nifty options radar
+      - name: Run entry scan & continuous open-trade SL guard
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -91,7 +83,6 @@ jobs:
       - name: Commit updated nifty_trades.db
         run: |
           if [ ! -f "nifty_trades.db" ]; then
-            echo "No nifty_trades.db generated; nothing to commit."
             exit 0
           fi
 
