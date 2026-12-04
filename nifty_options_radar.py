@@ -1201,3 +1201,64 @@ def run_nifty_scanner(send_tg: bool = True) -> Tuple[TradeRecommendation, str]:
 
 if __name__ == "__main__":
     run_nifty_scanner(send_tg=True)
+
+
+
+def run_continuous_trade_guard(
+    poll_interval_sec: int = 15,
+    max_watch_seconds: int = 750,
+    send_tg: bool = True,
+) -> None:
+    """
+    1. Run full 15-minute entry/exit scan.
+    2. If an OPEN trade exists in SQLite, poll live spot every `poll_interval_sec`
+       for up to `max_watch_seconds` (12.5 min) so SL, Target, Time-Stop, or
+       3:15 PM IST square-off triggers immediately while leaving ~90s buffer
+       before the next 15-minute cron slot.
+    """
+    run_started = time.monotonic()
+    rec, _ = run_nifty_scanner(send_tg=send_tg)
+    last_spot = rec.spot
+
+    if not has_open_trades():
+        print("No OPEN trades in SQLite; exiting fast-watch loop immediately.")
+        return
+
+    ist_tz = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    # Anchor deadline from job start so total Python runtime stays <= max_watch_seconds
+    deadline = run_started + max_watch_seconds
+    print(
+        f"OPEN trade detected — starting continuous SL/Target guard "
+        f"(every {poll_interval_sec}s, max total runtime {max_watch_seconds}s)..."
+    )
+
+    while time.monotonic() < deadline:
+        if not has_open_trades():
+            print("All OPEN trades closed; stopping fast-watch loop.")
+            break
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 2.0:
+            break
+        time.sleep(min(poll_interval_sec, remaining))
+
+        now_ist = dt.datetime.now(ist_tz)
+        if now_ist.time() > dt.time(15, 30):
+            break
+
+        live_spot = fetch_fast_live_spot(last_spot)
+        last_spot = live_spot
+        closed_items = monitor_open_trades(
+            spot=live_spot,
+            now_ist=now_ist,
+            send_tg=send_tg,
+        )
+        for item in closed_items:
+            print(
+                f"[FAST-GUARD CLOSED] Trade #{item['trade_id']} | Reason: {item['exit_reason']} | "
+                f"Exit Spot: {item['exit_spot']} | Est. P&L: ₹{item['pnl_inr']:+,.0f}"
+            )
+
+
+if __name__ == "__main__":
+    run_continuous_trade_guard(poll_interval_sec=15, max_watch_seconds=750, send_tg=True)
