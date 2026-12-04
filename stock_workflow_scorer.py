@@ -45,6 +45,55 @@ NSE_GOLD_EXPORT_OIL_UNIVERSE: List[str] = [
 
 MACRO_TICKERS: List[str] = ["GOLD", "GOLDBEES", "SILVER", "SILVERBEES", "CRUDE", "USDINR", "DXY"]
 
+TRUST_TICKERS = {
+    "PGINVIT.NS",
+    "INDIGRID.NS",
+    "BIRET.NS",
+    "EMBASSY.NS",
+    "MINDSPACE.NS",
+    "NXST.NS",
+}
+
+TRUST_SEARCH_NAMES: Dict[str, str] = {
+    "PGINVIT.NS": "Powergrid Infrastructure Investment Trust PGINVIT",
+    "BIRET.NS": "Brookfield India Real Estate Trust BIRET",
+    "INDIGRID.NS": "IndiGrid Infrastructure Trust INDIGRID",
+    "EMBASSY.NS": "Embassy Office Parks REIT EMBASSY",
+    "MINDSPACE.NS": "Mindspace Business Parks REIT MINDSPACE",
+    "NXST.NS": "Nexus Select Trust NXST",
+}
+
+# Quarterly distribution cadence (Feb, May, Aug, Nov) for key InvITs & REITs
+TRUST_QUARTERLY_CYCLES: Dict[str, dict] = {
+    "PGINVIT.NS": {
+        "months": (2, 5, 8, 11),
+        "est_payout_inr": 3.00,
+        "windows": [
+            ("Q3 Distribution", 1, 24, 2, 12, "early-to-mid Feb"),
+            ("Q4 Distribution", 5, 8, 5, 22, "mid-to-late May"),
+            ("Q1 Distribution", 7, 22, 8, 8, "late Jul / early Aug"),
+            ("Q2 Distribution", 11, 1, 11, 18, "mid-Nov"),
+        ],
+    },
+    "BIRET.NS": {
+        "months": (2, 5, 8, 11),
+        "est_payout_inr": 5.70,
+        "windows": [
+            ("Q3 Distribution", 1, 28, 2, 18, "early-to-mid Feb"),
+            ("Q4 Distribution", 5, 4, 5, 22, "mid-May"),
+            ("Q1 Distribution", 8, 3, 8, 20, "mid-Aug"),
+            ("Q2 Distribution", 11, 1, 11, 14, "early-to-mid Nov"),
+        ],
+    },
+}
+
+# Target yield thresholds: (starter_target_yield_pct, bulk_target_yield_pct)
+YIELD_TARGETS: Dict[str, Tuple[float, float]] = {
+    "INVIT": (11.5, 13.0),
+    "REIT": (7.25, 8.25),
+    "EQUITY": (3.5, 4.5),
+}
+
 MACRO_ALIASES: Dict[str, str] = {
     "GOLD": "GC=F",
     "GC=F": "GC=F",
@@ -112,6 +161,11 @@ POSITIVE_NEWS_PATTERNS = [
     (r"\b(order win|contract win|new patent|usfda approval|rbi nod)\b", 8, "order/regulatory win"),
 ]
 
+DISTRIBUTION_PATTERN = re.compile(
+    r"\b(dividend|ex-dividend|record date|distribution|unitholder|repayment of capital|bonus share|bonus issue|stock split|ndcf)\b",
+    re.IGNORECASE,
+)
+
 ALERT_STATE_FILE = "consider_alert_state.json"
 
 
@@ -119,11 +173,11 @@ ALERT_STATE_FILE = "consider_alert_state.json"
 class AssetScoreResult:
     input_name: str
     ticker: str
-    asset_type: str          # BANK, NON_BANK, MACRO, INVALID
+    asset_type: str          # BANK, NON_BANK, MACRO, TRUST, INVALID
     theme_bucket: str        # GOLD, EXPORT, OIL, OTHER
-    fx_profile: str          # IT_EXPORTER, PHARMA_EXPORTER, IMPORTER, USD_NATIVE, MACRO_FX, NO
-    gold_business: str       # GOLD_LOAN_NBFC, JEWELLERY, BULLION, NO
-    crude_exposure: str      # CRUDE_PRODUCER, CRUDE_CONSUMER, OMC_DOWNSTREAM, COMMODITY, NO
+    fx_profile: str
+    gold_business: str
+    crude_exposure: str
     currency: str
     price: float
     day_change_pct: float
@@ -139,6 +193,7 @@ class AssetScoreResult:
     starter_rate: Optional[float]
     bulk_rate: Optional[float]
     rate_status: str
+    yield_summary: str
     decision: str
     holding_action: Optional[str]
     holding_pnl_pct: Optional[float]
@@ -424,14 +479,18 @@ def get_macro_regime_context() -> dict:
 
 def detect_asset_type(ticker: str, info: dict, meta: dict) -> str:
     explicit = (meta.get("type") or "").upper()
-    if explicit in ("BANK", "NON_BANK", "MACRO"):
+    if explicit in ("BANK", "NON_BANK", "MACRO", "TRUST"):
         return explicit
+    if ticker in TRUST_TICKERS or "invit" in ticker.lower() or "reit" in ticker.lower():
+        return "TRUST"
     if ticker.endswith(("=F", "=X")) or ticker.startswith(
         ("GC=F", "SI=F", "BZ=F", "CL=F", "USDINR", "DX-Y", "GOLDBEES", "SILVERBEES")
     ):
         return "MACRO"
     sec = (info.get("sector") or "").lower()
     ind = (info.get("industry") or "").lower()
+    if "reit" in ind or "invit" in ind or "real estate investment trust" in ind:
+        return "TRUST"
     return (
         "BANK"
         if any(k in sec or k in ind for k in ("bank", "financial", "insurance", "credit", "nbfc"))
@@ -530,9 +589,62 @@ def score_crude(crude_exp: str, macro_ctx: dict) -> Optional[float]:
     return 60.0
 
 
-def fetch_news_and_events(ticker: str, company_name: str, tk: yf.Ticker) -> Tuple[int, List[str], List[str], List[str]]:
+def predict_trust_payout_window(
+    ticker: str, today: Optional[dt.date] = None, lookahead_days: int = 45
+) -> Optional[str]:
+    """Predicts upcoming quarterly board meeting & distribution windows (Feb, May, Aug, Nov) for InvITs/REITs."""
+    cfg = TRUST_QUARTERLY_CYCLES.get(ticker)
+    if not cfg:
+        return None
+
+    ref = today or dt.date.today()
+    est_amt = cfg["est_payout_inr"]
+    candidates: List[Tuple[int, str]] = []
+
+    for year in (ref.year, ref.year + 1):
+        for q_label, sm, sd, em, ed, rec_hint in cfg["windows"]:
+            start_dt = dt.date(year, sm, sd)
+            end_dt = dt.date(year, em, ed)
+            if start_dt <= ref <= end_dt:
+                return (
+                    f"BOARD WINDOW ACTIVE ({q_label}): Expected {start_dt:%b %d}–{end_dt:%b %d} "
+                    f"(Est. ~₹{est_amt:.2f}/unit, Record: {rec_hint})"
+                )
+            if start_dt > ref:
+                days_away = (start_dt - ref).days
+                if days_away <= lookahead_days:
+                    candidates.append(
+                        (
+                            days_away,
+                            f"Next Board Window in {days_away}d ({q_label}): {start_dt:%b %d}–{end_dt:%b %d} "
+                            f"(Est. ~₹{est_amt:.2f}/unit, Record: {rec_hint})",
+                        )
+                    )
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]
+
+    next_months = [m for m in cfg["months"] if m >= ref.month]
+    nxt_m = next_months[0] if next_months else cfg["months"][0]
+    nxt_y = ref.year if next_months else ref.year + 1
+    nxt_name = dt.date(nxt_y, nxt_m, 1).strftime("%b %Y")
+    return f"Quarterly Cycle (Feb/May/Aug/Nov) — Next payout window: {nxt_name} (Est. ~₹{est_amt:.2f}/unit)"
+
+
+def fetch_news_and_events(
+    ticker: str,
+    company_name: str,
+    tk: yf.Ticker,
+    is_trust: bool = False,
+) -> Tuple[int, List[str], List[str], List[str]]:
     clean_sym = ticker.replace(".NS", "").replace(".BO", "")
-    query = f"{company_name} OR {clean_sym} stock share"
+    if is_trust or ticker in TRUST_SEARCH_NAMES:
+        trust_label = TRUST_SEARCH_NAMES.get(ticker, f"{company_name} {clean_sym}")
+        query = f"{trust_label} distribution OR record date OR unitholder"
+    else:
+        query = f"{company_name} OR {clean_sym} stock share"
+
     url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=en-IN&gl=IN&ceid=IN:en"
 
     penalty = bonus = 0
@@ -544,8 +656,9 @@ def fetch_news_and_events(ticker: str, company_name: str, tk: yf.Ticker) -> Tupl
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=8) as resp:
             root = ET.fromstring(resp.read())
-        for item in root.findall(".//item")[:8]:
+        for item in root.findall(".//item")[:10]:
             title = (item.findtext("title") or "").strip()
+            pub_date = (item.findtext("pubDate") or "").strip()
             if not title:
                 continue
             short = title.rsplit(" - ", 1)[0].strip()
@@ -559,8 +672,10 @@ def fetch_news_and_events(ticker: str, company_name: str, tk: yf.Ticker) -> Tupl
                 if re.search(pat, low) and lbl not in tags:
                     bonus += pts
                     tags.append(lbl)
-            if re.search(r"\b(dividend|ex-dividend|record date|bonus share|bonus issue|stock split)\b", low):
-                events.append(f"News: {short[:90]}")
+            if DISTRIBUTION_PATTERN.search(low):
+                date_tag = f" [{pub_date[:16]}]" if pub_date else ""
+                prefix = "Quarterly Distribution / Record Date" if is_trust else "Corporate Event"
+                events.append(f"{prefix}: {short[:95]}{date_tag}")
     except Exception:
         pass
 
@@ -568,7 +683,7 @@ def fetch_news_and_events(ticker: str, company_name: str, tk: yf.Ticker) -> Tupl
     try:
         cal = yf_call_with_retry(lambda: tk.calendar, retries=2, base_delay=0.5)
         if isinstance(cal, dict):
-            for key, prefix in [("Ex-Dividend Date", "Ex-Div"), ("Dividend Date", "Div Pay")]:
+            for key, prefix in [("Ex-Dividend Date", "Ex-Date / Record"), ("Dividend Date", "Payout Date")]:
                 val = cal.get(key)
                 if isinstance(val, (dt.date, dt.datetime)):
                     d = val.date() if isinstance(val, dt.datetime) else val
@@ -578,12 +693,102 @@ def fetch_news_and_events(ticker: str, company_name: str, tk: yf.Ticker) -> Tupl
             if isinstance(earn, list) and earn and isinstance(earn[0], (dt.date, dt.datetime)):
                 ed = earn[0].date() if isinstance(earn[0], dt.datetime) else earn[0]
                 if ed >= today:
-                    events.append(f"Earnings: {ed.isoformat()}")
+                    events.append(f"Earnings / Board Meet: {ed.isoformat()}")
     except Exception:
         pass
 
-    unique_events = list(dict.fromkeys(events))[:3]
+    if is_trust:
+        try:
+            divs = yf_call_with_retry(lambda: tk.dividends, retries=2, base_delay=0.5)
+            if divs is not None and not divs.empty:
+                last_dt = divs.index[-1].date()
+                last_amt = float(divs.iloc[-1])
+                if (today - last_dt).days <= 60:
+                    events.append(f"Latest Declared Distribution: ₹{last_amt:.2f}/unit (Ex/Record: {last_dt.isoformat()})")
+        except Exception:
+            pass
+
+        pred = predict_trust_payout_window(ticker, today=today, lookahead_days=45)
+        if pred:
+            events.append(pred)
+
+    unique_events = list(dict.fromkeys(events))[:4]
     return max(0, min(60, penalty - bonus)), headlines[:3], tags, unique_events
+
+
+def compute_dividend_consider_rates(
+    ticker: str,
+    asset_type: str,
+    price: float,
+    tk: yf.Ticker,
+    meta: dict,
+    base_starter: Optional[float],
+    base_bulk: Optional[float],
+) -> dict:
+    """Computes TTM dividend/distribution yield % and yield-based 1-2sh starter & bulk consider rates."""
+    if price <= 0:
+        return {
+            "starter_rate": base_starter,
+            "bulk_rate": base_bulk,
+            "yield_summary": "N/A",
+        }
+
+    annual_div = _safe_float(meta.get("annual_div_inr"), 0.0) or 0.0
+    if annual_div <= 0:
+        try:
+            divs = yf_call_with_retry(lambda: tk.dividends, retries=2, base_delay=0.5)
+            if divs is not None and not divs.empty:
+                cutoff = pd.Timestamp.now(tz=divs.index.tz) - pd.Timedelta(days=370)
+                recent = divs[divs.index >= cutoff]
+                if not recent.empty:
+                    annual_div = round(float(recent.sum()), 2)
+        except Exception:
+            pass
+
+    if annual_div <= 0 and ticker in TRUST_QUARTERLY_CYCLES:
+        annual_div = round(TRUST_QUARTERLY_CYCLES[ticker]["est_payout_inr"] * 4.0, 2)
+
+    if annual_div <= 0:
+        return {
+            "starter_rate": base_starter,
+            "bulk_rate": base_bulk,
+            "yield_summary": "No dividend yield anchor",
+        }
+
+    curr_yld = round((annual_div / price) * 100.0, 2)
+
+    if asset_type == "TRUST":
+        sub = "REIT" if any(k in ticker for k in ("BIRET", "EMBASSY", "MINDSPACE", "NXST")) else "INVIT"
+        st_yld, bk_yld = YIELD_TARGETS[sub]
+    else:
+        st_yld, bk_yld = YIELD_TARGETS["EQUITY"]
+
+    div_starter = round(annual_div / (st_yld / 100.0), 2)
+    div_bulk = round(annual_div / (bk_yld / 100.0), 2)
+
+    if asset_type == "TRUST":
+        starter_rate = div_starter
+        bulk_rate = div_bulk
+    elif curr_yld >= 2.5:
+        starter_rate = max(base_starter, div_starter) if base_starter else div_starter
+        bulk_rate = max(base_bulk, div_bulk) if base_bulk else div_bulk
+    else:
+        starter_rate = base_starter
+        bulk_rate = base_bulk
+
+    st_real_yld = round((annual_div / starter_rate) * 100.0, 2) if starter_rate else st_yld
+    bk_real_yld = round((annual_div / bulk_rate) * 100.0, 2) if bulk_rate else bk_yld
+
+    summary = (
+        f"Div/Dist ₹{annual_div:.2f}/yr ({curr_yld:.2f}% now) | "
+        f"1-2sh <= ₹{starter_rate:.2f} ({st_real_yld:.2f}% yld) | "
+        f"Bulk <= ₹{bulk_rate:.2f} ({bk_real_yld:.2f}% yld)"
+    )
+    return {
+        "starter_rate": starter_rate,
+        "bulk_rate": bulk_rate,
+        "yield_summary": summary,
+    }
 
 
 def compute_rsi_14(closes: pd.Series) -> Optional[float]:
@@ -694,10 +899,9 @@ def compute_exact_shares(
     inr_capital: float,
     usd_capital: float,
 ) -> dict:
-    """Computes exact share quantities for 1-2 share starter orders vs. initial bulk tranches."""
     capital = inr_capital if currency == "INR" else usd_capital
     if capital <= 0 or price <= 0:
-        return {"max_cap_pct": 0.0, "starter_shares": 0, "bulk_shares": 0, "order_summary": "Set capital"}
+        return {"starter_shares": 0, "bulk_shares": 0, "order_summary": "Set capital"}
 
     if overall_score >= 80:
         max_cap_pct = 8.0
@@ -706,28 +910,25 @@ def compute_exact_shares(
     elif overall_score >= 60:
         max_cap_pct = 5.0
     else:
-        return {"max_cap_pct": 0.0, "starter_shares": 0, "bulk_shares": 0, "order_summary": "0 sh (Score < 60)"}
+        return {"starter_shares": 0, "bulk_shares": 0, "order_summary": "0 sh (Score < 60)"}
 
-    # Starter order: 1% pilot allocation clamped to 1-2 shares (or 1 share if within max stock cap)
     pilot_budget = capital * 0.01
     raw_starter = int(pilot_budget // price)
     starter_shares = max(1, min(2, raw_starter)) if (price <= capital * (max_cap_pct / 100.0)) else 0
 
-    # Initial bulk tranche: 50% of max single-stock cap
     bulk_tranche_budget = capital * ((max_cap_pct * 0.50) / 100.0)
     bulk_shares = int(bulk_tranche_budget // price)
 
     sym = currency_symbol(currency)
     if rate_status.startswith("UNDER BULK"):
         active_sh = max(starter_shares, bulk_shares)
-        order_summary = f"BUY {active_sh} sh (~{sym}{active_sh * price:,.0f}) [Initial Bulk | Max Cap {max_cap_pct}%]"
+        order_summary = f"BUY {active_sh} sh (~{sym}{active_sh * price:,.0f}) [Initial Bulk | Cap {max_cap_pct}%]"
     elif rate_status.startswith("UNDER 1-2SH"):
         order_summary = f"BUY {starter_shares} sh (~{sym}{starter_shares * price:,.0f}) [Starter | Bulk ready: {bulk_shares} sh]"
     else:
         order_summary = f"0 sh (Wait) [Planned: {starter_shares} starter / {bulk_shares} bulk]"
 
     return {
-        "max_cap_pct": max_cap_pct,
         "starter_shares": starter_shares,
         "bulk_shares": bulk_shares,
         "order_summary": order_summary,
@@ -746,7 +947,11 @@ def evaluate_item(
     holding = holdings.get(ticker)
 
     tk = yf.Ticker(ticker)
-    info = yf_call_with_retry(lambda: tk.info or {}, retries=3, base_delay=0.7)
+    try:
+        info = yf_call_with_retry(lambda: tk.info or {}, retries=2, base_delay=0.5)
+    except Exception:
+        info = {}
+
     hist = yf_call_with_retry(lambda: tk.history(period="1y", interval="1d"), retries=3, base_delay=0.7)
 
     currency = detect_currency(ticker, info)
@@ -781,6 +986,7 @@ def evaluate_item(
             starter_rate=None,
             bulk_rate=None,
             rate_status="INVALID",
+            yield_summary="N/A",
             decision="INVALID",
             holding_action=None,
             holding_pnl_pct=None,
@@ -792,7 +998,11 @@ def evaluate_item(
     asset_type = detect_asset_type(ticker, info, meta)
     fx_app, fx_prof, gold_biz, crude_exp, theme = detect_relevance(ticker, currency, info, meta)
     company_name = info.get("shortName") or info.get("longName") or raw_name
-    news_pen, headlines, tags, corp_events = fetch_news_and_events(ticker, company_name, tk)
+    is_trust = asset_type == "TRUST"
+
+    news_pen, headlines, tags, corp_events = fetch_news_and_events(
+        ticker, company_name, tk, is_trust=is_trust
+    )
     tech_score, t_metrics = score_technical(hist, price)
 
     if asset_type == "MACRO":
@@ -809,19 +1019,9 @@ def evaluate_item(
         st_r = round(sma200 * 0.99, 2) if sma200 else None
         bk_r = round(sma200 * 0.95, 2) if sma200 else None
         reason = build_move_reason(
-            ticker,
-            "MACRO",
-            t_metrics["day_chg_pct"],
-            t_metrics["vol_ratio"],
-            is_usd,
-            "MACRO_FX" if is_usd else "NO",
-            "BULLION" if is_gold else "NO",
-            "COMMODITY" if is_crude else "NO",
-            macro_ctx,
-            tags,
-            headlines,
-            t_metrics,
-            price,
+            ticker, "MACRO", t_metrics["day_chg_pct"], t_metrics["vol_ratio"],
+            is_usd, "MACRO_FX" if is_usd else "NO", "BULLION" if is_gold else "NO",
+            "COMMODITY" if is_crude else "NO", macro_ctx, tags, headlines, t_metrics, price,
         )
         return AssetScoreResult(
             input_name=raw_name.strip().upper(),
@@ -848,9 +1048,83 @@ def evaluate_item(
             starter_rate=st_r,
             bulk_rate=bk_r,
             rate_status="MACRO_TRACK",
+            yield_summary="Macro instrument",
             decision="TIME TO BUY" if (tech_score >= 60 and rate_s >= 55) else "WAIT AND SEE",
             holding_action=None,
             holding_pnl_pct=None,
+            move_reason=reason,
+            upcoming_events=corp_events,
+            news_headlines=headlines,
+        )
+
+    if is_trust:
+        sma200 = t_metrics["sma200"]
+        nav_book = _safe_float(meta.get("nav_or_book")) or _safe_float(info.get("bookValue"))
+        dist_yld = _safe_float(meta.get("dist_yield_pct"), 7.0) or 7.0
+        base_ceil = (
+            round(nav_book * 1.25, 2)
+            if (nav_book and nav_book > 0)
+            else (round(sma200 * 1.04, 2) if sma200 else None)
+        )
+        base_st = round(base_ceil * 0.90, 2) if base_ceil else None
+        base_bk = round(base_ceil * 0.75, 2) if base_ceil else None
+
+        yld_info = compute_dividend_consider_rates(
+            ticker, "TRUST", price, tk, meta, base_st, base_bk
+        )
+        st_r = yld_info["starter_rate"]
+        bk_r = yld_info["bulk_rate"]
+        ceiling = round(st_r / 0.90, 2) if st_r else base_ceil
+        mos = round((1.0 - (price / ceiling)) * 100.0, 1) if (ceiling and ceiling > 0 and price > 0) else None
+
+        fund_s = _clamp(62.0 + min(18.0, dist_yld * 1.3) - news_pen)
+        rate_s = _clamp(82.0 if (mos is not None and mos >= 10) else (66.0 if (mos is not None and mos >= 0) else 45.0))
+        ov_s = _clamp(0.35 * fund_s + 0.35 * tech_score + 0.30 * rate_s)
+
+        if bk_r and price <= bk_r:
+            rate_status = f"UNDER BULK (<= {bk_r:.2f})"
+        elif st_r and price <= st_r:
+            rate_status = f"UNDER 1-2SH (<= {st_r:.2f})"
+        else:
+            rate_status = f"ABOVE RATE (<= {st_r:.2f})" if st_r else "TRUST_TRACK"
+
+        hold_act = hold_pnl = None
+        if holding and price > 0:
+            avg_p = holding["avg_price"]
+            hold_pnl = round(((price - avg_p) / avg_p) * 100.0, 1)
+            hold_act = "SELL" if (fund_s < 45 or news_pen >= 30) else "HOLD"
+
+        reason = build_move_reason(
+            ticker, "TRUST", t_metrics["day_chg_pct"], t_metrics["vol_ratio"],
+            False, "NO", "NO", "NO", macro_ctx, tags, headlines, t_metrics, price,
+        )
+        return AssetScoreResult(
+            input_name=raw_name.strip().upper(),
+            ticker=ticker,
+            asset_type="TRUST",
+            theme_bucket="OTHER",
+            fx_profile="NO",
+            gold_business="NO",
+            crude_exposure="NO",
+            currency=currency,
+            price=round(price, 2),
+            day_change_pct=t_metrics["day_chg_pct"],
+            fundamental_score=fund_s,
+            fx_score=None,
+            gold_score=None,
+            crude_score=None,
+            rate_score=rate_s,
+            technical_score=tech_score,
+            overall_score=ov_s,
+            ceiling_or_target=ceiling,
+            mos_or_edge_pct=mos,
+            starter_rate=st_r,
+            bulk_rate=bk_r,
+            rate_status=rate_status,
+            yield_summary=yld_info["yield_summary"],
+            decision="TIME TO BUY" if (mos is not None and mos >= 10 and tech_score >= 55) else "WAIT AND SEE",
+            holding_action=hold_act,
+            holding_pnl_pct=hold_pnl,
             move_reason=reason,
             upcoming_events=corp_events,
             news_headlines=headlines,
@@ -925,6 +1199,17 @@ def evaluate_item(
         fair_pb = 2.2 if (roe or 12.0) >= 16 else (1.5 if (roe or 12.0) >= 12 else 1.0)
         ceiling = adj_bv * fair_pb
 
+    mkt_cap = _safe_float(info.get("marketCap"), 0.0) or 0.0
+    is_mid_small = 0 < mkt_cap < (400_000_000_000 if currency == "INR" else 5_000_000_000)
+    base_st = round(ceiling * 0.90, 2) if ceiling else None
+    base_bk = round(ceiling * (0.65 if is_mid_small else 0.75), 2) if ceiling else None
+
+    yld_info = compute_dividend_consider_rates(
+        ticker, asset_type, price, tk, meta, base_st, base_bk
+    )
+    st_r = yld_info["starter_rate"]
+    bk_r = yld_info["bulk_rate"]
+
     mos: Optional[float] = None
     rate_s = 50.0
     if ceiling and ceiling > 0 and price > 0:
@@ -937,11 +1222,6 @@ def evaluate_item(
     rate_s = _clamp(rate_s)
 
     ov_s = _clamp(0.40 * fund_s + 0.25 * sec_s + 0.20 * rate_s + 0.15 * tech_score)
-
-    mkt_cap = _safe_float(info.get("marketCap"), 0.0) or 0.0
-    is_mid_small = 0 < mkt_cap < (400_000_000_000 if currency == "INR" else 5_000_000_000)
-    st_r = round(ceiling * 0.90, 2) if ceiling else None
-    bk_r = round(ceiling * (0.65 if is_mid_small else 0.75), 2) if ceiling else None
 
     if bk_r and price <= bk_r:
         rate_status = f"UNDER BULK (<= {bk_r:.2f})"
@@ -974,19 +1254,8 @@ def evaluate_item(
             hold_act = "HOLD"
 
     reason = build_move_reason(
-        ticker,
-        asset_type,
-        t_metrics["day_chg_pct"],
-        t_metrics["vol_ratio"],
-        fx_app,
-        fx_prof,
-        gold_biz,
-        crude_exp,
-        macro_ctx,
-        tags,
-        headlines,
-        t_metrics,
-        price,
+        ticker, asset_type, t_metrics["day_chg_pct"], t_metrics["vol_ratio"],
+        fx_app, fx_prof, gold_biz, crude_exp, macro_ctx, tags, headlines, t_metrics, price,
     )
 
     return AssetScoreResult(
@@ -1012,6 +1281,7 @@ def evaluate_item(
         starter_rate=st_r,
         bulk_rate=bk_r,
         rate_status=rate_status,
+        yield_summary=yld_info["yield_summary"],
         decision=decision,
         holding_action=hold_act,
         holding_pnl_pct=hold_pnl,
@@ -1069,16 +1339,20 @@ def format_mode_telegram(
             )
 
     elif mode == "news":
-        lines.append("<b>Buy / Wait Stocks, Dividend &amp; Event Alerts</b>\n")
+        lines.append("<b>Buy / Wait Stocks, InvIT/REIT Distributions &amp; Event Alerts</b>\n")
         for r in filtered:
             sym = currency_symbol(r.currency)
+            trust_badge = " | <code>InvIT/REIT</code>" if r.asset_type == "TRUST" else ""
             lines.append(
-                f"<b>{esc(r.input_name)}</b> (<code>{sym}{r.price:.2f}</code> | <b>{esc(r.decision)}</b>) — {esc(r.move_reason)}"
+                f"<b>{esc(r.input_name)}</b> (<code>{sym}{r.price:.2f}</code> | <b>{esc(r.decision)}</b>{trust_badge}) — {esc(r.move_reason)}"
             )
             if r.upcoming_events:
-                lines.append(f"  <b>Dividend / Bonus / Event:</b> {esc(' | '.join(r.upcoming_events))}")
+                label = "Distribution / Record / Window" if r.asset_type == "TRUST" else "Dividend / Bonus / Event"
+                for ev in r.upcoming_events:
+                    lines.append(f"  <b>{label}:</b> {esc(ev)}")
             if r.news_headlines:
-                lines.append(f"  <b>News:</b> {esc(r.news_headlines[0])}")
+                lines.append(f"  <b>Latest News:</b> {esc(r.news_headlines[0])}")
+            lines.append("")
 
     elif mode == "screen80":
         lines.append("<b>NSE Gold / Export / Oil Picks (Score &gt;= 80)</b>\n")
@@ -1088,6 +1362,7 @@ def format_mode_telegram(
             lines.append(
                 f"<b>{esc(r.input_name)}</b> [<code>{esc(r.theme_bucket)}</code>] | Score: <code>{r.overall_score}</code> | <b>{esc(r.decision)}</b>\n"
                 f"Px: <code>{sym}{r.price:.2f}</code> | 1-2sh: <code>{sym}{r.starter_rate}</code> | Bulk: <code>{sym}{r.bulk_rate}</code> | <b>{esc(r.rate_status)}</b>\n"
+                f"  <b>Yield Math:</b> <code>{esc(r.yield_summary)}</code>\n"
                 f"  <b>Sizing:</b> <code>{esc(sizing['order_summary'])}</code>"
             )
 
@@ -1097,14 +1372,11 @@ def format_mode_telegram(
             sym = currency_symbol(r.currency)
             sizing = compute_exact_shares(r.price, r.currency, r.overall_score, r.rate_status, inr_capital, usd_capital)
             hold_str = f" | Hold: <b>{esc(r.holding_action)}</b> ({r.holding_pnl_pct:+.1f}%)" if r.holding_action else ""
-            fx_str = f"FX:{r.fx_profile}({r.fx_score})" if r.fx_score is not None else "FX:No"
-            g_str = f"Gold:{r.gold_business}({r.gold_score})" if r.gold_score is not None else "Gold:No"
-            c_str = f"Crude:{r.crude_exposure}({r.crude_score})" if r.crude_score is not None else "Crude:No"
             lines.append(
-                f"<b>{esc(r.input_name)}</b> | <b>{esc(r.decision)}</b>{hold_str} | Score: <code>{r.overall_score}</code>\n"
+                f"<b>{esc(r.input_name)}</b> [<code>{esc(r.asset_type)}</code>] | <b>{esc(r.decision)}</b>{hold_str} | Score: <code>{r.overall_score}</code>\n"
                 f"Px: <code>{sym}{r.price:.2f}</code> | 1-2sh: <code>{sym}{r.starter_rate}</code> | Bulk: <code>{sym}{r.bulk_rate}</code> | {esc(r.rate_status)}\n"
-                f"  <b>Sizing:</b> <code>{esc(sizing['order_summary'])}</code>\n"
-                f"<code>{esc(fx_str)} | {esc(g_str)} | {esc(c_str)}</code>"
+                f"  <b>Yield Math:</b> <code>{esc(r.yield_summary)}</code>\n"
+                f"  <b>Sizing:</b> <code>{esc(sizing['order_summary'])}</code>"
             )
             if r.upcoming_events:
                 lines.append(f"  <b>Events:</b> {esc(' | '.join(r.upcoming_events))}")
@@ -1148,14 +1420,6 @@ def run_consider_mode(
     usd_capital: float = 10000.0,
     send_tg: bool = True,
 ) -> pd.DataFrame:
-    """
-    Hourly market-hours scanner:
-      - Evaluates watchlist + Gold/Export/Oil quality universe.
-      - Alerts via Telegram ONLY when a fundamentally sound stock enters or upgrades into
-        UNDER 1-2SH RATE (<= 10% MoS) or UNDER BULK RATE (<= 25-35% MoS) today,
-        or has an upcoming Dividend/Bonus event or Holding SELL/TRIM trigger.
-      - Uses consider_alert_state.json to prevent duplicate hourly alerts on the same day.
-    """
     macro_ctx = get_macro_regime_context()
     overrides = load_overrides_json()
     holdings = load_holdings(holdings_path, default_market=default_market)
@@ -1218,9 +1482,10 @@ def run_consider_mode(
             hold_txt = f" | Hold: <b>{esc(r.holding_action)}</b>" if r.holding_action in ("SELL", "TRIM") else ""
 
             lines.append(
-                f"<b>{esc(r.input_name)}</b> [<code>{esc(r.theme_bucket)}</code>] | <b>{esc(r.decision)}</b>{hold_txt} | Score: <code>{r.overall_score}</code>\n"
+                f"<b>{esc(r.input_name)}</b> [<code>{esc(r.asset_type)}</code>] | <b>{esc(r.decision)}</b>{hold_txt} | Score: <code>{r.overall_score}</code>\n"
                 f"Current: <code>{sym}{r.price:.2f}</code> (<code>{r.day_change_pct:+.2f}%</code>) | <b>{esc(r.rate_status)}</b>\n"
                 f"1-2sh Rate: <code>{sym}{r.starter_rate}</code> | Bulk Rate: <code>{sym}{r.bulk_rate}</code>\n"
+                f"<b>Yield Math:</b> <code>{esc(r.yield_summary)}</code>\n"
                 f"<b>Order Sizing:</b> <code>{esc(sizing['order_summary'])}</code>\n"
                 f"  <i>{esc(r.move_reason)}</i>"
             )
@@ -1240,13 +1505,12 @@ def run_consider_mode(
         rows.append(
             {
                 "Stock": r.input_name,
-                "Category": r.theme_bucket,
+                "Type": r.asset_type,
                 "Price": r.price,
                 "1-2Sh": r.starter_rate,
                 "Bulk": r.bulk_rate,
                 "Status": r.rate_status,
-                "Starter_Sh": sizing["starter_shares"],
-                "Bulk_Sh": sizing["bulk_shares"],
+                "Yield_Math": r.yield_summary,
                 "Order_Action": sizing["order_summary"],
                 "Decision": r.decision,
                 "Score": r.overall_score,
@@ -1309,6 +1573,7 @@ def run_mode(
         rows = [
             {
                 "Stock": r.input_name,
+                "Type": r.asset_type,
                 "Price": r.price,
                 "Chg%": f"{r.day_change_pct:+.2f}%",
                 "Decision": r.decision,
@@ -1330,6 +1595,7 @@ def run_mode(
                     "1-2Sh": r.starter_rate,
                     "Bulk": r.bulk_rate,
                     "Rate_Advice": r.rate_status,
+                    "Yield_Math": r.yield_summary,
                     "Sizing": sz["order_summary"],
                     "Decision": r.decision,
                 }
@@ -1341,15 +1607,13 @@ def run_mode(
             rows.append(
                 {
                     "Stock": r.input_name,
-                    "Category": r.theme_bucket,
+                    "Type": r.asset_type,
                     "Price": r.price,
                     "Chg%": f"{r.day_change_pct:+.2f}%",
-                    "FX": f"{r.fx_profile}({r.fx_score})" if r.fx_score is not None else "No",
-                    "Gold": f"{r.gold_business}({r.gold_score})" if r.gold_score is not None else "No",
-                    "Crude": f"{r.crude_exposure}({r.crude_score})" if r.crude_score is not None else "No",
                     "1-2Sh": r.starter_rate,
                     "Bulk": r.bulk_rate,
                     "Rate_Advice": r.rate_status,
+                    "Yield_Math": r.yield_summary,
                     "Sizing": sz["order_summary"],
                     "Decision": r.decision,
                     "Hold": r.holding_action or "-",
@@ -1364,7 +1628,7 @@ def run_mode(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Multi-Mode Stock, Gold, Crude, FX & Consider-Rate Monitor")
+    parser = argparse.ArgumentParser(description="Multi-Mode Stock, InvIT/REIT, Gold, Crude, FX & Consider-Rate Monitor")
     parser.add_argument(
         "--mode",
         choices=["consider", "watchlist", "macro", "news", "screen80"],
@@ -1375,9 +1639,9 @@ if __name__ == "__main__":
     parser.add_argument("--holdings", default="holdings.txt")
     parser.add_argument("--default-market", choices=["NS", "US"], default="NS")
     parser.add_argument("--min-score", type=float, default=80.0)
-    parser.add_argument("--inr-capital", type=float, default=500000.0, help="Total INR portfolio capital")
-    parser.add_argument("--usd-capital", type=float, default=10000.0, help="Total USD portfolio capital")
-    parser.add_argument("--no-tg", action="store_true", help="Disable Telegram output")
+    parser.add_argument("--inr-capital", type=float, default=500000.0)
+    parser.add_argument("--usd-capital", type=float, default=10000.0)
+    parser.add_argument("--no-tg", action="store_true")
     args = parser.parse_args()
 
     if args.mode == "consider":
@@ -1402,7 +1666,7 @@ if __name__ == "__main__":
         )
 
     pd.set_option("display.max_columns", None)
-    pd.set_option("display.width", 300)
+    pd.set_option("display.width", 320)
     if out.empty:
         print(f"[{args.mode}] No qualifying rows matched the filter criteria.")
     else:
