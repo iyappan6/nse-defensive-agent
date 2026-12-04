@@ -7,7 +7,7 @@ import os
 import sqlite3
 import time as pytime
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import mplfinance as mpf
@@ -30,7 +30,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
 STARTING_CAPITAL = 5000.0
-MAX_RISK_PER_TRADE_PCT = 0.30      # Max 30% ($1,500 on $5,000)
+MAX_RISK_PER_TRADE_PCT = 0.30
 MAX_RISK_PER_TRADE_USD = STARTING_CAPITAL * MAX_RISK_PER_TRADE_PCT
 SPX_WING_WIDTH = 10.0
 CONTRACT_MULTIPLIER = 100.0
@@ -45,15 +45,18 @@ ENTRY_START = time(9, 40)
 ENTRY_CUTOFF = time(15, 50)
 FORCE_EXIT_TIME = time(15, 50)
 
-DEBIT_TARGET_PCT = 0.35             # +35% profit target
-DEBIT_SL_PCT = 0.22                 # -22% initial stop
-BREAKEVEN_LOCK_PCT = 0.12           # Move stop to breakeven at +12%
-TRAIL_TRIGGER_PCT = 0.20            # Start trailing off peak at +20%
-TRAIL_STEP_PCT = 0.06               # Trail by 6% below peak profit
+DEBIT_TARGET_PCT = 0.35
+DEBIT_SL_PCT = 0.22
+BREAKEVEN_LOCK_PCT = 0.12
+TRAIL_TRIGGER_PCT = 0.20
+TRAIL_STEP_PCT = 0.06
 
-CREDIT_TARGET_DECAY_PCT = 0.50      # 50% credit decay target (close at <= 50% of entry credit)
-CREDIT_SL_MULT = 2.0                # Initial stop at 2.0x entry credit
-CREDIT_BE_DECAY_PCT = 0.25          # Breakeven once credit drops >= 25% from entry
+CREDIT_TARGET_DECAY_PCT = 0.50
+CREDIT_SL_MULT = 2.0
+CREDIT_BE_DECAY_PCT = 0.25
+CREDIT_BE_LOCK_DECAY_PCT = 0.05
+
+STOP_OUT_REASONS = ("DEBIT_STOP_OR_TRAIL", "CREDIT_STOP_OR_BE")
 
 
 @dataclass
@@ -66,6 +69,7 @@ class SPXSignal:
     spot: float
     vix: float
     dte: int
+    exp_date: str | None
     contract_symbol: str
     short_put: float | None
     long_put: float | None
@@ -81,6 +85,7 @@ class SPXSignal:
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
+    cur.execute("PRAGMA foreign_keys = ON")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS paper_trades (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,6 +98,7 @@ def init_db():
             confidence INTEGER NOT NULL,
             rationale TEXT,
             dte INTEGER NOT NULL,
+            exp_date TEXT,
             contract_symbol TEXT NOT NULL,
             spot_entry REAL NOT NULL,
             spot_exit REAL,
@@ -108,15 +114,115 @@ def init_db():
             peak_debit_price REAL,
             peak_profit_pct REAL DEFAULT 0.0,
             stop_price REAL NOT NULL,
+            be_locked INTEGER DEFAULT 0,
             max_risk_usd REAL NOT NULL,
             fees_usd REAL DEFAULT 0.0,
             pnl_usd REAL DEFAULT 0.0,
+            equity_after REAL,
             status TEXT NOT NULL,
             exit_reason TEXT
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS trade_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_id INTEGER NOT NULL,
+            event_time TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            spot REAL NOT NULL,
+            option_price REAL NOT NULL,
+            stop_price REAL NOT NULL,
+            pnl_usd REAL NOT NULL,
+            equity_snapshot REAL NOT NULL,
+            note TEXT,
+            FOREIGN KEY (trade_id) REFERENCES paper_trades(id)
+        )
+    """)
+    cur.execute("PRAGMA table_info(paper_trades)")
+    cols = {row[1] for row in cur.fetchall()}
+    if "exp_date" not in cols:
+        cur.execute("ALTER TABLE paper_trades ADD COLUMN exp_date TEXT")
+    if "equity_after" not in cols:
+        cur.execute("ALTER TABLE paper_trades ADD COLUMN equity_after REAL")
+    if "be_locked" not in cols:
+        cur.execute("ALTER TABLE paper_trades ADD COLUMN be_locked INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
+
+
+def get_capital_snapshot(unrealized_pnl: float = 0.0) -> dict:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+
+    cur.execute("SELECT COALESCE(SUM(pnl_usd), 0.0) AS realized_pnl FROM paper_trades WHERE status = 'CLOSED'")
+    realized_pnl = float(cur.fetchone()["realized_pnl"])
+
+    cur.execute("SELECT COALESCE(SUM(max_risk_usd), 0.0) AS open_risk, COUNT(*) AS open_cnt FROM paper_trades WHERE status = 'OPEN'")
+    open_row = cur.fetchone()
+    open_risk = float(open_row["open_risk"])
+    open_cnt = int(open_row["open_cnt"])
+    conn.close()
+
+    equity = round(STARTING_CAPITAL + realized_pnl, 2)
+    live_equity = round(equity + unrealized_pnl, 2)
+    available_cash = round(equity - open_risk, 2)
+    return {
+        "starting": round(STARTING_CAPITAL, 2),
+        "realized_pnl": round(realized_pnl, 2),
+        "unrealized_pnl": round(unrealized_pnl, 2),
+        "equity": equity,
+        "live_equity": live_equity,
+        "open_risk": round(open_risk, 2),
+        "available_cash": available_cash,
+        "open_cnt": open_cnt,
+    }
+
+
+def format_capital_line(unrealized_pnl: float = 0.0) -> str:
+    cap = get_capital_snapshot(unrealized_pnl=unrealized_pnl)
+    if cap["open_cnt"] > 0:
+        return (
+            f"Capital: <b>${cap['live_equity']:.2f}</b> "
+            f"(Closed: ${cap['equity']:.2f} | Open P&amp;L: ${cap['unrealized_pnl']:+.2f} | Avail: ${cap['available_cash']:.2f})"
+        )
+    return (
+        f"Capital: <b>${cap['equity']:.2f}</b> "
+        f"(Start: ${cap['starting']:.2f} | Net P&amp;L: ${cap['realized_pnl']:+.2f})"
+    )
+
+
+def log_trade_event(
+    conn: sqlite3.Connection,
+    trade_id: int,
+    now_est: datetime,
+    event_type: str,
+    spot: float,
+    option_price: float,
+    stop_price: float,
+    pnl_usd: float,
+    equity_snapshot: float,
+    note: str = "",
+):
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO trade_events (
+            trade_id, event_time, event_type, spot, option_price, stop_price, pnl_usd, equity_snapshot, note
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            trade_id,
+            now_est.strftime("%Y-%m-%d %H:%M:%S"),
+            event_type,
+            round(spot, 2),
+            round(option_price, 2),
+            round(stop_price, 2),
+            round(pnl_usd, 2),
+            round(equity_snapshot, 2),
+            note,
+        ),
+    )
 
 
 def get_account_state(today_str: str, now_est: datetime) -> dict:
@@ -135,7 +241,7 @@ def get_account_state(today_str: str, now_est: datetime) -> dict:
 
     cur.execute(
         """
-        SELECT exit_time, pnl_usd
+        SELECT exit_time, exit_reason
         FROM paper_trades
         WHERE trade_date = ? AND status = 'CLOSED' AND exit_time IS NOT NULL
         ORDER BY id DESC LIMIT 1
@@ -145,7 +251,7 @@ def get_account_state(today_str: str, now_est: datetime) -> dict:
     last_closed = cur.fetchone()
     in_cooldown = False
     cooldown_left_mins = 0.0
-    if last_closed and float(last_closed["pnl_usd"]) < 0:
+    if last_closed and last_closed["exit_reason"] in STOP_OUT_REASONS:
         try:
             exit_dt = datetime.strptime(f"{today_str} {last_closed['exit_time']}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=EST)
             elapsed_mins = (now_est - exit_dt).total_seconds() / 60.0
@@ -197,6 +303,40 @@ def get_win_stats() -> dict:
         "win_rate": round(win_rate, 1),
         "net_pnl": round(net_pnl, 2),
     }
+
+
+def get_exit_reason_stats() -> list[dict]:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT
+            COALESCE(exit_reason, 'UNKNOWN') AS reason,
+            COUNT(*) AS cnt,
+            SUM(CASE WHEN pnl_usd > 0 THEN 1 ELSE 0 END) AS wins,
+            COALESCE(SUM(pnl_usd), 0.0) AS pnl
+        FROM paper_trades
+        WHERE status = 'CLOSED'
+        GROUP BY COALESCE(exit_reason, 'UNKNOWN')
+        ORDER BY cnt DESC, reason ASC
+        """
+    )
+    rows = cur.fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        cnt = int(r["cnt"] or 0)
+        wins = int(r["wins"] or 0)
+        wr = round((wins / cnt * 100.0), 1) if cnt > 0 else 0.0
+        out.append({
+            "reason": str(r["reason"]),
+            "count": cnt,
+            "wins": wins,
+            "win_rate": wr,
+            "pnl": round(float(r["pnl"] or 0.0), 2),
+        })
+    return out
 
 
 # ==========================================
@@ -410,7 +550,6 @@ def select_expiry_1_to_5_dte(now_est: datetime) -> tuple[str | None, int]:
         except Exception:
             continue
 
-    # Fallback to nearest weekday 1..5 days ahead
     for offset in range(1, 6):
         cand = today_date + timedelta(days=offset)
         if cand.weekday() < 5:
@@ -496,6 +635,26 @@ def price_ten_point_structure(
 # ==========================================
 # REGIME CLASSIFICATION, AI GATE & SIGNAL BUILDER
 # ==========================================
+def format_leg_breakdown(
+    sp: float | None,
+    lp: float | None,
+    sc: float | None,
+    lc: float | None,
+    closing: bool = False,
+) -> str:
+    open_sell, open_buy = ("BUY TO CLOSE", "SELL TO CLOSE") if closing else ("SELL", "BUY")
+    legs: list[str] = []
+    if sc is not None:
+        legs.append(f"{open_sell} {sc:.0f} CALL")
+    if lc is not None:
+        legs.append(f"{open_buy} {lc:.0f} CALL")
+    if sp is not None:
+        legs.append(f"{open_sell} {sp:.0f} PUT")
+    if lp is not None:
+        legs.append(f"{open_buy} {lp:.0f} PUT")
+    return " | ".join(legs) if legs else "N/A"
+
+
 def evaluate_gemini_signal(
     candidate_strategy: str,
     regime: str,
@@ -619,10 +778,8 @@ def build_spx_signal(df: pd.DataFrame, vix: float, equity: float, now_est: datet
 
     if is_debit:
         max_risk_per_contract = entry_price * CONTRACT_MULTIPLIER
-        stop_price = round(entry_price * (1.0 - DEBIT_SL_PCT), 2)
     else:
         max_risk_per_contract = max(100.0, (w - entry_price) * CONTRACT_MULTIPLIER)
-        stop_price = round(entry_price * CREDIT_SL_MULT, 2)
 
     risk_cap = min(MAX_RISK_PER_TRADE_USD, equity * MAX_RISK_PER_TRADE_PCT)
     if max_risk_per_contract > risk_cap:
@@ -630,13 +787,15 @@ def build_spx_signal(df: pd.DataFrame, vix: float, equity: float, now_est: datet
         return None
 
     tag = f"SPXW_CAL_{exp_str or dte}" if used_fallback else f"SPX_{exp_str or dte}"
+    legs_text = format_leg_breakdown(sp, lp, sc, lc, closing=False)
 
-    # Stage 1 Alert: Setup + Chart
     stage1_caption = (
         f"<b>[Stage 1 Setup] {html.escape(strategy)}</b> (<code>{html.escape(regime)}</code>)\n"
         f"Spot: <b>{spot:.2f}</b> | VIX: <b>{vix:.2f}</b> | DTE: <b>{dte}</b> (<code>{html.escape(tag)}</code>)\n"
+        f"Legs: <code>{html.escape(legs_text)}</code>\n"
         f"VWAP: {vwap:.2f} | EMA9/21: {ema9:.2f}/{ema21:.2f} | RSI: {rsi14:.1f} | ADX: {adx14:.1f}\n"
         f"Conf: <b>{confidence}%</b> | Est {'Debit' if is_debit else 'Credit'}: <b>${entry_price:.2f}</b> | Risk: <b>${max_risk_per_contract:.2f}</b>\n"
+        f"{format_capital_line()}\n"
         f"<i>{html.escape(rationale)}</i>"
     )
     if chart_file:
@@ -653,6 +812,7 @@ def build_spx_signal(df: pd.DataFrame, vix: float, equity: float, now_est: datet
         spot=round(spot, 2),
         vix=vix,
         dte=dte,
+        exp_date=exp_str,
         contract_symbol=tag,
         short_put=sp,
         long_put=lp,
@@ -671,12 +831,13 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
     strategy = trade["strategy"]
     is_debit = bool(trade["is_debit"])
     entry_price = float(trade["entry_price"])
-    stop_price = float(trade["stop_price"])
+    prev_stop = float(trade["stop_price"])
+    stop_price = prev_stop
+    be_locked = int(trade.get("be_locked") or 0)
     contracts = int(trade["contracts"])
     sp, lp, sc, lc = trade["short_put"], trade["long_put"], trade["short_call"], trade["long_call"]
     dte = int(trade["dte"])
-    tag = str(trade["contract_symbol"])
-    exp_str = tag.split("_")[-1] if "-" in tag.split("_")[-1] else None
+    exp_str = trade.get("exp_date")
 
     current_price, _ = price_ten_point_structure(strategy, spot, vix, dte, exp_str, sp, lp, sc, lc)
     peak_profit_pct = float(trade["peak_profit_pct"] or 0.0)
@@ -691,7 +852,9 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
         peak_profit_pct = max(peak_profit_pct, profit_pct)
 
         if peak_profit_pct >= BREAKEVEN_LOCK_PCT:
-            stop_price = max(stop_price, entry_price)
+            if stop_price < entry_price:
+                stop_price = entry_price
+                be_locked = 1
 
         if peak_profit_pct >= TRAIL_TRIGGER_PCT:
             trail_pct_floor = peak_profit_pct - TRAIL_STEP_PCT
@@ -701,83 +864,131 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
         if profit_pct >= DEBIT_TARGET_PCT:
             exit_reason = "DEBIT_TARGET_35PCT"
         elif current_price <= stop_price:
-            exit_reason = "DEBIT_STOP_OR_TRAIL"
+            exit_reason = "DEBIT_BREAKEVEN_EXIT" if (be_locked == 1 and abs(stop_price - entry_price) < 0.01) else "DEBIT_STOP_OR_TRAIL"
     else:
         best_low_credit = min(best_low_credit, current_price)
         decay_pct = (entry_price - current_price) / entry_price if entry_price > 0 else 0.0
         best_decay_pct = (entry_price - best_low_credit) / entry_price if entry_price > 0 else 0.0
         peak_profit_pct = max(peak_profit_pct, decay_pct)
 
+        locked_stop = round(entry_price * (1.0 - CREDIT_BE_LOCK_DECAY_PCT), 2)
         if best_decay_pct >= CREDIT_BE_DECAY_PCT:
-            stop_price = min(stop_price, entry_price)
+            if stop_price > locked_stop:
+                stop_price = locked_stop
+                be_locked = 1
 
         if decay_pct >= CREDIT_TARGET_DECAY_PCT:
             exit_reason = "CREDIT_TARGET_50PCT_DECAY"
         elif current_price >= stop_price:
-            exit_reason = "CREDIT_STOP_OR_BE"
+            exit_reason = "CREDIT_BREAKEVEN_EXIT" if (be_locked == 1 and abs(stop_price - locked_stop) < 0.01) else "CREDIT_STOP_OR_BE"
 
     if exit_reason is None and now_est.time() >= FORCE_EXIT_TIME:
         exit_reason = "SESSION_CUTOFF_1550"
 
+    raw_points = (current_price - entry_price) if is_debit else (entry_price - current_price)
+    est_gross_pnl = round(raw_points * CONTRACT_MULTIPLIER * contracts, 2)
+
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON")
     cur = conn.cursor()
     cur.execute(
         """
         UPDATE paper_trades
-        SET best_low_credit = ?, peak_debit_price = ?, peak_profit_pct = ?, stop_price = ?
+        SET best_low_credit = ?, peak_debit_price = ?, peak_profit_pct = ?, stop_price = ?, be_locked = ?
         WHERE id = ?
         """,
-        (best_low_credit, peak_debit_price, round(peak_profit_pct, 4), round(stop_price, 2), trade_id),
+        (best_low_credit, peak_debit_price, round(peak_profit_pct, 4), round(stop_price, 2), be_locked, trade_id),
     )
 
     if exit_reason:
         legs = (2 if sp is not None else 0) + (2 if sc is not None else 0)
         fees_usd = round(legs * FEE_PER_LEG_ROUNDTRIP * contracts, 2)
-        raw_points = (current_price - entry_price) if is_debit else (entry_price - current_price)
         pnl_usd = round(raw_points * CONTRACT_MULTIPLIER * contracts - fees_usd, 2)
+
+        cur.execute("SELECT COALESCE(SUM(pnl_usd), 0.0) FROM paper_trades WHERE status = 'CLOSED'")
+        prior_realized = float(cur.fetchone()[0])
+        new_equity = round(STARTING_CAPITAL + prior_realized + pnl_usd, 2)
 
         cur.execute(
             """
             UPDATE paper_trades
-            SET exit_time = ?, spot_exit = ?, exit_price = ?, fees_usd = ?, pnl_usd = ?, status = 'CLOSED', exit_reason = ?
+            SET exit_time = ?, spot_exit = ?, exit_price = ?, fees_usd = ?, pnl_usd = ?, equity_after = ?, status = 'CLOSED', exit_reason = ?
             WHERE id = ?
             """,
-            (now_est.strftime("%H:%M:%S"), round(spot, 2), current_price, fees_usd, pnl_usd, exit_reason, trade_id),
+            (now_est.strftime("%H:%M:%S"), round(spot, 2), current_price, fees_usd, pnl_usd, new_equity, exit_reason, trade_id),
+        )
+        log_trade_event(
+            conn,
+            trade_id,
+            now_est,
+            "CLOSED",
+            spot,
+            current_price,
+            stop_price,
+            pnl_usd,
+            new_equity,
+            note=f"{exit_reason} | fees=${fees_usd:.2f}",
         )
         conn.commit()
         conn.close()
 
         stats = get_win_stats()
+        reason_stats = get_exit_reason_stats()
+        reason_line = next((r for r in reason_stats if r["reason"] == exit_reason), None)
+        reason_wr_str = (
+            f"Reason Win Rate (<code>{html.escape(exit_reason)}</code>): <b>{reason_line['win_rate']}%</b> "
+            f"({reason_line['wins']}/{reason_line['count']}, ${reason_line['pnl']:+.2f})"
+            if reason_line
+            else ""
+        )
+        closing_legs = format_leg_breakdown(sp, lp, sc, lc, closing=True)
+
         msg = (
-            f"<b>[CLOSED by multilleg #{trade_id}] {html.escape(strategy)}</b> — <code>{html.escape(exit_reason)}</code>\n"
+            f"<b>[CLOSED by multileg #{trade_id}] {html.escape(strategy)}</b> — <code>{html.escape(exit_reason)}</code>\n"
+            f"Action: <code>{html.escape(closing_legs)}</code>\n"
             f"Spot: {trade['spot_entry']:.2f} -> <b>{spot:.2f}</b> | Price: ${entry_price:.2f} -> <b>${current_price:.2f}</b>\n"
             f"Net P&amp;L: <b>${pnl_usd:+.2f}</b> (Fees: ${fees_usd:.2f})\n"
-            f"Win Stats: <b>{stats['wins']}W / {stats['losses']}L</b> ({stats['win_rate']}%) | Cum P&amp;L: <b>${stats['net_pnl']:+.2f}</b>"
+            f"{format_capital_line()}\n"
+            f"Win Stats: <b>{stats['wins']}W / {stats['losses']}L</b> ({stats['win_rate']}%) | Cum P&amp;L: <b>${stats['net_pnl']:+.2f}</b>\n"
+            f"{reason_wr_str}"
         )
-        print(f"[CLOSED #{trade_id}] {exit_reason} | NetPnL=${pnl_usd:+.2f}")
+        print(f"[CLOSED #{trade_id}] {exit_reason} | NetPnL=${pnl_usd:+.2f} | Equity=${new_equity:.2f}")
         send_telegram_message(msg)
     else:
+        cap = get_capital_snapshot(unrealized_pnl=est_gross_pnl)
+        ev_type = "SL_UPDATE" if round(stop_price, 2) != round(prev_stop, 2) else "POLL_UPDATE"
+        log_trade_event(
+            conn,
+            trade_id,
+            now_est,
+            ev_type,
+            spot,
+            current_price,
+            stop_price,
+            est_gross_pnl,
+            cap["live_equity"],
+            note=f"stop {prev_stop:.2f}->{stop_price:.2f}" if ev_type == "SL_UPDATE" else "",
+        )
         conn.commit()
         conn.close()
-        raw_points = (current_price - entry_price) if is_debit else (entry_price - current_price)
-        est_pnl = round(raw_points * CONTRACT_MULTIPLIER * contracts, 2)
         print(
             f"[OPEN #{trade_id}] {strategy} | Spot={spot:.2f} | Px=${current_price:.2f} "
-            f"| Stop=${stop_price:.2f} | EstGross=${est_pnl:+.2f}"
+            f"| Stop=${stop_price:.2f} | EstGross=${est_gross_pnl:+.2f} | LiveCap=${cap['live_equity']:.2f}"
         )
 
 
 def open_new_trade(signal: SPXSignal, today_str: str, now_est: datetime):
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON")
     cur = conn.cursor()
     stop_price = round(signal.entry_price * (1.0 - DEBIT_SL_PCT), 2) if signal.is_debit else round(signal.entry_price * CREDIT_SL_MULT, 2)
     cur.execute(
         """
         INSERT INTO paper_trades (
             trade_date, entry_time, strategy, is_debit, regime, confidence, rationale,
-            dte, contract_symbol, spot_entry, vix_entry, short_put, long_put, short_call, long_call,
-            contracts, entry_price, best_low_credit, peak_debit_price, stop_price, max_risk_usd, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')
+            dte, exp_date, contract_symbol, spot_entry, vix_entry, short_put, long_put, short_call, long_call,
+            contracts, entry_price, best_low_credit, peak_debit_price, stop_price, be_locked, max_risk_usd, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'OPEN')
         """,
         (
             today_str,
@@ -788,6 +999,7 @@ def open_new_trade(signal: SPXSignal, today_str: str, now_est: datetime):
             signal.confidence,
             signal.rationale,
             signal.dte,
+            signal.exp_date,
             signal.contract_symbol,
             signal.spot,
             signal.vix,
@@ -804,17 +1016,31 @@ def open_new_trade(signal: SPXSignal, today_str: str, now_est: datetime):
         ),
     )
     trade_id = cur.lastrowid
+    cap = get_capital_snapshot()
+    log_trade_event(
+        conn,
+        trade_id,
+        now_est,
+        "OPENED",
+        signal.spot,
+        signal.entry_price,
+        stop_price,
+        0.0,
+        cap["equity"],
+        note=f"{signal.strategy} | {signal.contract_symbol}",
+    )
     conn.commit()
     conn.close()
 
-    # Stage 2 Alert: Open Confirmation
+    legs_text = format_leg_breakdown(signal.short_put, signal.long_put, signal.short_call, signal.long_call, closing=False)
     stage2_msg = (
         f"<b>[Stage 2 OPEN multileg #{trade_id}] {html.escape(signal.strategy)}</b>\n"
         f"Contract: <code>{html.escape(signal.contract_symbol)}</code> ({signal.dte} DTE) | Qty: <b>{FIXED_CONTRACTS}</b>\n"
-        f"Puts: <code>{signal.long_put}/{signal.short_put}</code> | Calls: <code>{signal.short_call}/{signal.long_call}</code>\n"
-        f"Entry {'Debit' if signal.is_debit else 'Credit'}: <b>${signal.entry_price:.2f}</b> | Stop: <b>${stop_price:.2f}</b> | Max Risk: <b>${signal.max_risk_usd:.2f}</b>"
+        f"Legs: <code>{html.escape(legs_text)}</code>\n"
+        f"Entry {'Debit' if signal.is_debit else 'Credit'}: <b>${signal.entry_price:.2f}</b> | Stop: <b>${stop_price:.2f}</b> | Max Risk: <b>${signal.max_risk_usd:.2f}</b>\n"
+        f"{format_capital_line()}"
     )
-    print(f"[OPENED #{trade_id}] {signal.strategy} @ ${signal.entry_price:.2f} (Risk=${signal.max_risk_usd:.2f})")
+    print(f"[OPENED #{trade_id}] {signal.strategy} @ ${signal.entry_price:.2f} (Risk=${signal.max_risk_usd:.2f} | Cap=${cap['equity']:.2f})")
     send_telegram_message(stage2_msg)
 
 
