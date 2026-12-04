@@ -10,6 +10,8 @@ from pathlib import Path
 import sqlite3
 import time as pytime
 from typing import Literal
+import urllib.error
+import urllib.request
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -31,6 +33,8 @@ UNDERLYING_TICKER = "^GSPC"
 MIN_SIGNAL_CONFIDENCE = 74.0
 MIN_AI_CONFIDENCE = 80.0
 MIN_ADX_TREND = 20.0
+MAX_EMA9_ATR_EXTENSION = 1.2
+MAX_VWAP_ATR_EXTENSION = 1.6
 RISK_FREE_RATE = 0.045
 IMPLIED_VOL_DEFAULT = 0.16
 
@@ -47,7 +51,6 @@ STALL_MIN_PNL_PCT = 5.0
 
 MAX_CONSECUTIVE_LOSSES_PER_DAY = 2
 SAME_DIRECTION_COOLDOWN_MINUTES = 30.0
-MAX_TRADES_PER_DAY = 3
 
 
 @dataclass
@@ -84,6 +87,35 @@ class DynamicTradeAssessment(BaseModel):
     reason: str = Field(
         description="Concise 1-sentence explanation grounded strictly in the provided indicators."
     )
+
+
+def send_telegram(message: str) -> bool:
+    bot_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not bot_token or not chat_id:
+        return False
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = json.dumps(
+        {
+            "chat_id": chat_id,
+            "text": message,
+            "disable_web_page_preview": True,
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"[WARN] Telegram alert failed: {exc}")
+        return False
 
 
 def _session_now(now_dt: datetime | None = None) -> datetime:
@@ -233,16 +265,6 @@ def get_open_trade(conn: sqlite3.Connection) -> dict | None:
     return trade
 
 
-def count_trades_opened_today(conn: sqlite3.Connection, now: datetime) -> int:
-    today_date = now.date()
-    rows = conn.execute("SELECT opened_at FROM trades WHERE opened_at IS NOT NULL").fetchall()
-    return sum(
-        1
-        for r in rows
-        if (dt := _parse_iso_dt(r["opened_at"])) is not None and dt.date() == today_date
-    )
-
-
 def should_force_close_eod(now: datetime) -> tuple[bool, str | None]:
     if now.time() >= EOD_FORCE_CLOSE_TIME:
         return True, f"EOD_FORCE_CLOSE ({now.strftime('%H:%M %Z')})"
@@ -260,11 +282,11 @@ def can_enter_single_leg(
     candidate_side: str,
     now: datetime,
 ) -> tuple[bool, str]:
+    if get_open_trade(conn) is not None:
+        return False, "OPEN_TRADE_ACTIVE"
+
     today_date = now.date()
     side = normalize_side(candidate_side)
-
-    if count_trades_opened_today(conn, now) >= MAX_TRADES_PER_DAY:
-        return False, f"DAILY_MAX_TRADES_REACHED ({MAX_TRADES_PER_DAY})"
 
     rows = conn.execute(
         """
@@ -444,6 +466,23 @@ def record_trade_rca(
     return rca_code, rca_summary
 
 
+def check_atr_extension_cap(
+    ema9_dist_atr: float,
+    vwap_dist_atr: float,
+) -> tuple[bool, str | None]:
+    if ema9_dist_atr > MAX_EMA9_ATR_EXTENSION:
+        return (
+            False,
+            f"ATR_EXTENSION_CAP (ema9_dist={ema9_dist_atr:.2f} ATR > {MAX_EMA9_ATR_EXTENSION:.2f})",
+        )
+    if vwap_dist_atr > MAX_VWAP_ATR_EXTENSION:
+        return (
+            False,
+            f"ATR_EXTENSION_CAP (vwap_dist={vwap_dist_atr:.2f} ATR > {MAX_VWAP_ATR_EXTENSION:.2f})",
+        )
+    return True, None
+
+
 def check_rca_avoidance_rules(
     conn: sqlite3.Connection,
     candidate_side: str,
@@ -488,7 +527,7 @@ def check_rca_avoidance_rules(
         if conf_ovr is not None:
             required_conf = max(required_conf, float(conf_ovr))
 
-        if r_code == "OVEREXTENDED_CHASE" and ema9_dist_atr > 1.15:
+        if r_code == "OVEREXTENDED_CHASE" and ema9_dist_atr > min(1.15, MAX_EMA9_ATR_EXTENSION):
             return (
                 False,
                 f"RCA_BLOCK ({r_code}): stretched {ema9_dist_atr:.2f} ATR from EMA9",
@@ -523,10 +562,6 @@ def analyze_setup_dynamically(
     rca_warnings: list[str],
     min_confidence: float = MIN_AI_CONFIDENCE,
 ) -> tuple[bool, float, str, str]:
-    """
-    Returns (approved, clamped_confidence, setup_type, summary_reason).
-    Fails closed on missing key, error, side mismatch, or weak/high-risk score.
-    """
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     norm_allowed = normalize_side(allowed_side)
     if norm_allowed not in {"CALL", "PUT"}:
@@ -555,7 +590,7 @@ def analyze_setup_dynamically(
             "allowed_regime_side": norm_allowed,
             "metrics": metrics,
             "today_rca_lessons": rca_warnings[:3],
-            "recent_5m_bars": recent_bars[-10:],
+            "recent_closed_5m_bars": recent_bars[-10:],
         },
         separators=(",", ":"),
     )
@@ -709,7 +744,7 @@ def close_single_leg_trade(
     pnl_pct: float,
     exit_reason: str,
     now: datetime,
-) -> tuple[str | None, str | None]:
+) -> tuple[float, str | None, str | None]:
     entry_price = float(trade["entry_price"])
     qty = int(trade.get("qty") or 1)
     realized_pnl = (float(exit_price) - entry_price) * qty
@@ -741,16 +776,55 @@ def close_single_leg_trade(
     conn.commit()
 
     if realized_pnl < 0:
-        return record_trade_rca(conn, trade, exit_reason=exit_reason, pnl_pct=pnl_pct, now=now)
-    return None, None
+        rca_code, rca_summary = record_trade_rca(
+            conn, trade, exit_reason=exit_reason, pnl_pct=pnl_pct, now=now
+        )
+        return realized_pnl, rca_code, rca_summary
+    return realized_pnl, None, None
+
+
+def format_open_telegram_alert(trade_id: int, signal: TradeSignal, now: datetime) -> str:
+    ctx = signal.entry_context or {}
+    adx = ctx.get("adx", 0.0)
+    ema9_ext = ctx.get("ema9_dist_atr", 0.0)
+    vwap_ext = ctx.get("vwap_dist_atr", 0.0)
+    side = normalize_side(signal.side)
+    return (
+        f"🟢 [OPEN] #{trade_id} | {signal.symbol} ({side})\n"
+        f"Entry: ${signal.entry_price:.2f} | Qty: {signal.qty} | Setup: {signal.setup_type}\n"
+        f"AI Conf: {signal.confidence:.1f}% | ADX: {adx:.1f} | ATR Ext: {ema9_ext:.2f} EMA9 / {vwap_ext:.2f} VWAP\n"
+        f"SL: {BASE_STOP_LOSS_PCT:+.1f}% | Target: {PROFIT_TARGET_PCT:+.1f}% | Time: {now.strftime('%H:%M:%S %Z')}"
+    )
+
+
+def format_close_telegram_alert(
+    trade: dict,
+    exit_price: float,
+    realized_pnl: float,
+    pnl_pct: float,
+    exit_reason: str,
+    now: datetime,
+    rca_code: str | None = None,
+    rca_summary: str | None = None,
+) -> str:
+    icon = "🟢" if realized_pnl >= 0 else "🔴"
+    side = normalize_side(trade.get("side") or "")
+    lines = [
+        f"{icon} [CLOSE] #{trade['id']} | {trade['symbol']} ({side})",
+        f"Reason: {exit_reason} | Exit: ${exit_price:.2f} | PnL: ${realized_pnl:+.2f} ({pnl_pct:+.1f}%)",
+        f"Entry: ${float(trade['entry_price']):.2f} | Time: {now.strftime('%H:%M:%S %Z')}",
+    ]
+    if rca_code and rca_summary:
+        lines.append(f"RCA: [{rca_code}] {rca_summary}")
+    return "\n".join(lines)
 
 
 def compute_chart_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
-    close = out["Close"]
-    high = out["High"]
-    low = out["Low"]
-    vol = out["Volume"].replace(0, np.nan).fillna(1.0)
+    close = out["Close"].astype(float)
+    high = out["High"].astype(float)
+    low = out["Low"].astype(float)
+    vol = out["Volume"].astype(float).replace(0, np.nan).fillna(1.0)
 
     out["ema9"] = close.ewm(span=9, adjust=False).mean()
     out["ema21"] = close.ewm(span=21, adjust=False).mean()
@@ -784,17 +858,13 @@ def compute_chart_indicators(df: pd.DataFrame) -> pd.DataFrame:
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
     minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
 
-    out["plus_di"] = (
-        100.0 * pd.Series(plus_dm, index=out.index).ewm(alpha=1 / 14, adjust=False).mean() / atr
-    )
-    out["minus_di"] = (
-        100.0 * pd.Series(minus_dm, index=out.index).ewm(alpha=1 / 14, adjust=False).mean() / atr
-    )
-    dx = (
-        100.0
-        * (out["plus_di"] - out["minus_di"]).abs()
-        / (out["plus_di"] + out["minus_di"]).replace(0, np.nan)
-    ).fillna(0.0)
+    plus_di = 100.0 * pd.Series(plus_dm, index=out.index).ewm(alpha=1 / 14, adjust=False).mean() / atr
+    minus_di = 100.0 * pd.Series(minus_dm, index=out.index).ewm(alpha=1 / 14, adjust=False).mean() / atr
+    out["plus_di"] = plus_di
+    out["minus_di"] = minus_di
+
+    di_sum = (plus_di + minus_di).replace(0, np.nan)
+    dx = (100.0 * (plus_di - minus_di).abs() / di_sum).fillna(0.0)
     out["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
     return out
 
@@ -804,13 +874,17 @@ def detect_moving_signal(
     df: pd.DataFrame,
     now: datetime,
 ) -> TradeSignal | None:
-    if len(df) < 55:
+    if len(df) < 56:
         return None
 
     ind = compute_chart_indicators(df)
-    last = ind.iloc[-1]
-    prev = ind.iloc[-2]
-    recent = ind.iloc[-13:-1]
+    closed = ind.iloc[:-1]
+    if len(closed) < 55:
+        return None
+
+    last = closed.iloc[-1]
+    prev = closed.iloc[-2]
+    recent = closed.iloc[-13:-1]
 
     spot = float(last["Close"])
     ema9 = float(last["ema9"])
@@ -823,11 +897,12 @@ def detect_moving_signal(
     minus_di = float(last["minus_di"])
     adx = float(last["adx"])
     ema9_dist_atr = abs(spot - ema9) / atr
+    vwap_dist_atr = abs(spot - vwap) / atr
 
-    if ind.index.tzinfo is not None:
-        today_bars = ind[ind.index.tz_convert(SESSION_TZ).date == now.date()]
+    if closed.index.tzinfo is not None:
+        today_bars = closed[closed.index.tz_convert(SESSION_TZ).date == now.date()]
     else:
-        today_bars = ind[ind.index.date == now.date()]
+        today_bars = closed[closed.index.date == now.date()]
     session_open = float(today_bars["Open"].iloc[0]) if not today_bars.empty else spot
 
     bullish_regime = (
@@ -849,10 +924,15 @@ def detect_moving_signal(
 
     if not bullish_regime and not bearish_regime:
         print(
-            f"[TREND FILTER] Mixed/counter-trend regime "
+            f"[TREND FILTER] Mixed/counter-trend regime on closed 5m candle "
             f"(spot={spot:.2f}, open={session_open:.2f}, ema50={ema50:.2f}, "
             f"vwap={vwap:.2f}, +DI={plus_di:.1f}, -DI={minus_di:.1f}, ADX={adx:.1f}); skipping."
         )
+        return None
+
+    ext_ok, ext_reason = check_atr_extension_cap(ema9_dist_atr=ema9_dist_atr, vwap_dist_atr=vwap_dist_atr)
+    if not ext_ok and ext_reason:
+        print(f"[SKIP ENTRY] {ext_reason}")
         return None
 
     allowed_side = "CALL" if bullish_regime else "PUT"
@@ -893,7 +973,6 @@ def detect_moving_signal(
     if tech_score < MIN_SIGNAL_CONFIDENCE:
         return None
 
-    # Pre-check RCA rules before invoking Gemini
     allowed_rca, rca_reason, rca_warnings = check_rca_avoidance_rules(
         conn=conn,
         candidate_side=allowed_side,
@@ -915,7 +994,7 @@ def detect_moving_signal(
             "c": round(float(r["Close"]), 2),
             "v": int(r["Volume"] or 0),
         }
-        for _, r in ind.tail(10).iterrows()
+        for _, r in closed.tail(10).iterrows()
     ]
     metrics = {
         "spot": round(spot, 2),
@@ -929,6 +1008,7 @@ def detect_moving_signal(
         "plus_di": round(plus_di, 1),
         "minus_di": round(minus_di, 1),
         "ema9_dist_atr": round(ema9_dist_atr, 2),
+        "vwap_dist_atr": round(vwap_dist_atr, 2),
         "tech_score": tech_score,
         "tech_setup": tech_setup,
     }
@@ -1004,17 +1084,16 @@ def fetch_mark_and_signal(
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    spot = float(df["Close"].iloc[-1])
-    close_dt = now.replace(
-        hour=MARKET_CLOSE_TIME.hour,
-        minute=MARKET_CLOSE_TIME.minute,
-        second=0,
-        microsecond=0,
-    )
-    dte_mins = max((close_dt - now).total_seconds() / 60.0, 1.0)
-
     if open_trade is not None:
+        spot = float(df["Close"].iloc[-1])
         strike = _extract_strike_from_symbol(str(open_trade["symbol"]), spot)
+        close_dt = now.replace(
+            hour=MARKET_CLOSE_TIME.hour,
+            minute=MARKET_CLOSE_TIME.minute,
+            second=0,
+            microsecond=0,
+        )
+        dte_mins = max((close_dt - now).total_seconds() / 60.0, 1.0)
         mark_price = black_scholes_option_price(
             spot=spot,
             strike=strike,
@@ -1036,20 +1115,15 @@ def compute_pnl_pct(trade: dict, current_mark_price: float) -> float:
 def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mode: bool = False) -> None:
     now = _session_now(now_dt)
     open_trade = get_open_trade(conn)
-    mark_price, signal = fetch_mark_and_signal(conn=conn, open_trade=open_trade, now=now, test_mode=test_mode)
+    mark_price, _ = fetch_mark_and_signal(conn=conn, open_trade=open_trade, now=now, test_mode=test_mode)
 
     if open_trade is not None and mark_price is not None:
         pnl_pct = compute_pnl_pct(open_trade, mark_price)
+        exit_reason: str | None = None
 
         eod_close, eod_reason = should_force_close_eod(now)
         if eod_close and eod_reason:
-            rca_code, rca_summary = close_single_leg_trade(
-                conn, open_trade, mark_price, pnl_pct, eod_reason, now
-            )
-            print(f"[CLOSE] id={open_trade['id']} reason={eod_reason} pnl={pnl_pct:+.1f}%")
-            if rca_code:
-                print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-            open_trade = None
+            exit_reason = eod_reason
         else:
             active_stop_pct, unlocked_event = update_profit_lock(
                 open_trade,
@@ -1068,13 +1142,7 @@ def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mod
             stall_exit, stall_reason = should_exit_on_stall(open_trade, pnl_pct, now)
 
             if pnl_pct >= PROFIT_TARGET_PCT:
-                rca_code, rca_summary = close_single_leg_trade(
-                    conn, open_trade, mark_price, pnl_pct, "TARGET_HIT", now
-                )
-                print(f"[CLOSE] id={open_trade['id']} reason=TARGET_HIT pnl={pnl_pct:+.1f}%")
-                if rca_code:
-                    print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-                open_trade = None
+                exit_reason = "TARGET_HIT"
             elif pnl_pct <= active_stop_pct:
                 exit_reason = (
                     "PROFIT_LOCK_EXIT"
@@ -1083,21 +1151,30 @@ def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mod
                     if active_stop_pct == 0
                     else "STOP_LOSS_EXIT"
                 )
-                rca_code, rca_summary = close_single_leg_trade(
-                    conn, open_trade, mark_price, pnl_pct, exit_reason, now
-                )
-                print(f"[CLOSE] id={open_trade['id']} reason={exit_reason} pnl={pnl_pct:+.1f}%")
-                if rca_code:
-                    print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-                open_trade = None
             elif stall_exit and stall_reason:
-                rca_code, rca_summary = close_single_leg_trade(
-                    conn, open_trade, mark_price, pnl_pct, stall_reason, now
+                exit_reason = stall_reason
+
+        if exit_reason:
+            realized_pnl, rca_code, rca_summary = close_single_leg_trade(
+                conn, open_trade, mark_price, pnl_pct, exit_reason, now
+            )
+            print(f"[CLOSE] id={open_trade['id']} reason={exit_reason} pnl={pnl_pct:+.1f}%")
+            if rca_code:
+                print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
+            if not test_mode:
+                send_telegram(
+                    format_close_telegram_alert(
+                        trade=open_trade,
+                        exit_price=mark_price,
+                        realized_pnl=realized_pnl,
+                        pnl_pct=pnl_pct,
+                        exit_reason=exit_reason,
+                        now=now,
+                        rca_code=rca_code,
+                        rca_summary=rca_summary,
+                    )
                 )
-                print(f"[CLOSE] id={open_trade['id']} reason={stall_reason} pnl={pnl_pct:+.1f}%")
-                if rca_code:
-                    print(f"[RCA] id={open_trade['id']} {rca_code}: {rca_summary}")
-                open_trade = None
+            open_trade = None
 
     if open_trade is not None:
         return
@@ -1107,6 +1184,7 @@ def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mod
         print(f"[SKIP ENTRY] {cutoff_reason}")
         return
 
+    _, signal = fetch_mark_and_signal(conn=conn, open_trade=None, now=now, test_mode=test_mode)
     if signal is None:
         return
 
@@ -1121,6 +1199,7 @@ def run_cycle(conn: sqlite3.Connection, now_dt: datetime | None = None, test_mod
             f"[OPEN] id={trade_id} {signal.symbol} {normalize_side(signal.side)} "
             f"@ {signal.entry_price} (conf={signal.confidence:.1f}, setup={signal.setup_type})"
         )
+        send_telegram(format_open_telegram_alert(trade_id=trade_id, signal=signal, now=now))
     else:
         print(
             f"[TEST SIGNAL] {signal.symbol} {normalize_side(signal.side)} "
