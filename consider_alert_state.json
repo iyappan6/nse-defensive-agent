@@ -1,126 +1,126 @@
 {
   "WIPRO.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 1,
-    "rate_status": "UNDER 1-2SH (<= 206.23)",
-    "price": 190.55
+    "rate_status": "UNDER 1-2SH (<= 228.57)",
+    "price": 199.3
   },
   "HDFCBANK.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 355.36)",
-    "price": 862.0
+    "price": 866.4
   },
   "ICICIBANK.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 1077.49)",
-    "price": 1643.0
+    "price": 1654.0
   },
   "KARURVYSYA.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 315.35)",
-    "price": 332.0
+    "price": 331.75
   },
   "MUTHOOTFIN.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 2166.50)",
-    "price": 2524.7
+    "price": 2570.8
   },
   "RECLTD.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 2,
     "rate_status": "UNDER BULK (<= 596.65)",
-    "price": 295.8
+    "price": 297.05
   },
   "MOTHERSON.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 72.58)",
-    "price": 167.2
+    "price": 162.66
   },
   "EXIDEIND.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 144.03)",
-    "price": 381.95
+    "price": 373.85
   },
   "TATASTEEL.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 108.81)",
-    "price": 161.0
+    "price": 162.02
   },
   "DRREDDY.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 393.00)",
-    "price": 1405.0
+    "price": 1410.3
   },
   "APOLLOHOSP.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 1832.57)",
-    "price": 9384.0
+    "price": 9237.0
   },
   "NATCOPHARM.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 743.42)",
-    "price": 811.55
+    "price": 817.0
   },
   "ZYDUSLIFE.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 677.97)",
-    "price": 1205.8
+    "price": 1190.2
   },
   "ITC.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 2,
     "rate_status": "UNDER BULK (<= 322.22)",
-    "price": 299.0
+    "price": 302.6
   },
   "DIVISLAB.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 1482.74)",
-    "price": 12681.0
+    "price": 12797.0
   },
   "GESHIP.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 2,
     "rate_status": "UNDER BULK (<= 2621.19)",
-    "price": 1647.0
+    "price": 1675.4
   },
   "RELIANCE.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 0,
     "rate_status": "ABOVE RATE (<= 983.02)",
-    "price": 1335.7
+    "price": 1327.5
   },
   "ONGC.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 2,
     "rate_status": "UNDER BULK (<= 530.95)",
-    "price": 223.44
+    "price": 222.93
   },
   "OIL.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 2,
     "rate_status": "UNDER BULK (<= 766.39)",
-    "price": 437.7
+    "price": 430.2
   },
   "PGINVIT.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 1,
     "rate_status": "UNDER 1-2SH (<= 104.35)",
     "price": 95.96
   },
   "BIRET.NS": {
-    "date": "2026-12-04",
+    "date": "2026-12-07",
     "tier_rank": 2,
     "rate_status": "UNDER BULK (<= 269.09)",
     "price": 263.49
