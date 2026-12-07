@@ -1,64 +1,127 @@
-name: SPX Multi-Leg Paper Agent
+name: SPX 0-DTE Multi-Leg Paper Agent
 
 on:
   schedule:
-    # Every 10 minutes Mon-Fri from 14:30 to 21:00 UTC (09:30-16:00 EST)
-    - cron: "30,40,50 14 * * 1-5"
-    - cron: "*/10 15-20 * * 1-5"
-    - cron: "0 21 * * 1-5"
+    # Seed triggers covering EDT (13:32-20:02 UTC) and EST (14:32-21:02 UTC), Mon-Fri
+    - cron: '32 13 * * 1-5'
+    - cron: '2,32 14-20 * * 1-5'
   workflow_dispatch:
     inputs:
-      burst_mins:
-        description: "Burst duration in minutes"
+      test_mode:
+        description: 'Force single test scan and send Telegram report now'
         required: false
-        default: "10"
+        default: 'false'
+        type: boolean
+      chain_next:
+        description: 'Automatically trigger next 15m burst during US market hours'
+        required: false
+        default: 'true'
+        type: boolean
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
-  group: spx-multileg-paper-agent
+  group: spx-multileg-agent-chain
   cancel-in-progress: false
 
 jobs:
   run-spx-multileg:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
 
-      - name: Install dependencies
+      - name: Install dependencies and verify imports
         run: |
           python -m pip install --upgrade pip
-          pip install mplfinance numpy pandas requests yfinance six
+          pip install --upgrade -r requirements.txt
+          python -c "import six, mplfinance, yfinance, pandas, numpy, requests; print('Dependencies verified')"
 
-      - name: Run SPX Multi-Leg Agent (--burst)
+      - name: Run SPX 0-DTE Multi-Leg Scanner (3x 5-Min Cycles)
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
         run: |
-          BURST_MINS="${{ inputs.burst_mins || '10' }}"
-          python us/spx_multileg_agent.py --burst "${BURST_MINS}"
+          set -u
+          if [ "${{ github.event.inputs.test_mode }}" == "true" ]; then
+            python -u spx_multileg_agent.py --test
+          else
+            for i in 1 2 3; do
+              echo "=== Cycle $i/3 at $(date -u '+%H:%M:%S UTC') ==="
+              if ! python -u spx_multileg_agent.py; then
+                echo "Warning: Cycle $i exited with non-zero status; continuing loop."
+              fi
+              if [ "$i" -lt 3 ]; then
+                sleep 300
+              fi
+            done
+          fi
 
-      - name: Commit and push SQLite DB state
+      - name: Commit and push spx_trades.db safely
+        id: db_commit
         if: always()
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f us/spx_multileg_paper.db us/spx_multileg_chart.png 2>/dev/null || git add -f us/spx_multileg_paper.db
-          if ! git diff --staged --quiet; then
-            git commit -m "chore(spx): persist paper trade state [skip ci]"
-            for attempt in 1 2 3; do
-              git pull --rebase origin "${GITHUB_REF#refs/heads/}" && git push origin "${GITHUB_REF#refs/heads/}" && break
-              sleep 2
-            done
+          if [ ! -f "spx_trades.db" ]; then
+            echo "db_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+
+          git add -f spx_trades.db
+          if git diff --staged --quiet; then
+            echo "No changes in spx_trades.db."
+            echo "db_changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "db_changed=true" >> "$GITHUB_OUTPUT"
+          git commit -m "chore(spx): update spx_trades.db [skip ci]"
+
+          for i in 1 2 3 4; do
+            if git push origin HEAD:"${{ github.ref_name }}"; then
+              echo "Successfully pushed spx_trades.db."
+              exit 0
+            fi
+            echo "Push conflict detected (attempt $i/4). Rebasing and retrying..."
+            git pull --rebase --autostash origin "${{ github.ref_name }}" || {
+              git rebase --abort || true
+              git fetch origin "${{ github.ref_name }}"
+              git reset --soft "origin/${{ github.ref_name }}"
+              git add -f spx_trades.db
+              git commit -m "chore(spx): update spx_trades.db [skip ci]"
+            }
+            sleep $((i * 2))
+          done
+
+          echo "Failed to push spx_trades.db after 4 attempts."
+          exit 1
+
+      - name: Chain next 15m burst if US market is still open
+        if: always() && github.event.inputs.test_mode != 'true' && github.event.inputs.chain_next != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_WORKFLOW_PAT || github.token }}
+        run: |
+          NY_DAY=$(TZ="America/New_York" date +%u)
+          NY_HHMM=$(TZ="America/New_York" date +%H%M)
+          WORKFLOW_FILE=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+
+          if [ "$NY_DAY" -le 5 ] && [ "$NY_HHMM" -ge "0930" ] && [ "$NY_HHMM" -lt "1600" ]; then
+            echo "US options market is open. Dispatching next 15m SPX 0-DTE multi-leg burst..."
+            gh workflow run "$WORKFLOW_FILE" --ref "${{ github.ref_name }}" -f chain_next=true -f test_mode=false
+          else
+            echo "US options market is closed. Ending SPX 0-DTE multi-leg chain for today."
           fi
