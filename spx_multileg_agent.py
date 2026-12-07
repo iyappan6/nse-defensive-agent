@@ -23,6 +23,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "spx_multileg_paper.db")
 CHART_PATH = os.path.join(BASE_DIR, "spx_multileg_chart.png")
 EST = ZoneInfo("America/New_York")
+MARKET_CLOSE_TIME = time(16, 0)
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -241,7 +242,7 @@ def get_account_state(today_str: str, now_est: datetime) -> dict:
 
     cur.execute(
         """
-        SELECT exit_time, exit_reason
+        SELECT id, exit_time, exit_reason
         FROM paper_trades
         WHERE trade_date = ? AND status = 'CLOSED' AND exit_time IS NOT NULL
         ORDER BY id DESC LIMIT 1
@@ -251,13 +252,16 @@ def get_account_state(today_str: str, now_est: datetime) -> dict:
     last_closed = cur.fetchone()
     in_cooldown = False
     cooldown_left_mins = 0.0
+    cooldown_until_str = ""
     if last_closed and last_closed["exit_reason"] in STOP_OUT_REASONS:
         try:
             exit_dt = datetime.strptime(f"{today_str} {last_closed['exit_time']}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=EST)
-            elapsed_mins = (now_est - exit_dt).total_seconds() / 60.0
-            if elapsed_mins < POST_SL_COOLDOWN_MINS:
+            cooldown_end_dt = exit_dt + timedelta(minutes=POST_SL_COOLDOWN_MINS)
+            remaining_secs = (cooldown_end_dt - now_est).total_seconds()
+            if remaining_secs > 0:
                 in_cooldown = True
-                cooldown_left_mins = round(POST_SL_COOLDOWN_MINS - elapsed_mins, 1)
+                cooldown_left_mins = round(remaining_secs / 60.0, 2)
+                cooldown_until_str = cooldown_end_dt.strftime("%H:%M:%S EST")
         except Exception:
             pass
 
@@ -270,6 +274,8 @@ def get_account_state(today_str: str, now_est: datetime) -> dict:
         "trades_today": trades_today,
         "in_cooldown": in_cooldown,
         "cooldown_left_mins": cooldown_left_mins,
+        "cooldown_until_str": cooldown_until_str,
+        "last_stop_trade_id": int(last_closed["id"]) if last_closed and last_closed["exit_reason"] in STOP_OUT_REASONS else None,
         "open_trade": dict(open_trade) if open_trade else None,
     }
 
@@ -519,13 +525,40 @@ def _norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def bs_price(spot: float, strike: float, dte: int, iv: float, opt_type: str, r: float = 0.042) -> float:
-    t_years = max(dte, 1) / 365.0
+def intraday_time_to_expiry_years(
+    dte: int, exp_str: str | None = None, now_est: datetime | None = None
+) -> float:
+    ref_now = now_est or datetime.now(EST)
+    if exp_str:
+        try:
+            exp_date = datetime.strptime(exp_str, "%Y-%m-%d").date()
+            exp_dt = datetime.combine(exp_date, MARKET_CLOSE_TIME, tzinfo=EST)
+        except Exception:
+            exp_dt = datetime.combine((ref_now + timedelta(days=max(dte, 1))).date(), MARKET_CLOSE_TIME, tzinfo=EST)
+    else:
+        exp_dt = datetime.combine((ref_now + timedelta(days=max(dte, 1))).date(), MARKET_CLOSE_TIME, tzinfo=EST)
+
+    remaining_secs = max(60.0, (exp_dt - ref_now).total_seconds())
+    return remaining_secs / (365.0 * 24.0 * 3600.0)
+
+
+def bs_price(
+    spot: float,
+    strike: float,
+    dte: int,
+    iv: float,
+    opt_type: str,
+    r: float = 0.042,
+    exp_str: str | None = None,
+    now_est: datetime | None = None,
+) -> float:
+    t_years = intraday_time_to_expiry_years(dte=dte, exp_str=exp_str, now_est=now_est)
     sigma = max(iv, 0.08)
     if opt_type.upper() == "P" and strike < spot:
         sigma *= 1.12
-    d1 = (math.log(spot / strike) + (r + 0.5 * sigma ** 2) * t_years) / (sigma * math.sqrt(t_years))
-    d2 = d1 - sigma * math.sqrt(t_years)
+    sqrt_t = math.sqrt(t_years)
+    d1 = (math.log(spot / strike) + (r + 0.5 * sigma ** 2) * t_years) / (sigma * sqrt_t)
+    d2 = d1 - sigma * sqrt_t
     if opt_type.upper() == "C":
         val = spot * _norm_cdf(d1) - strike * math.exp(-r * t_years) * _norm_cdf(d2)
     else:
@@ -574,7 +607,14 @@ def _lookup_chain_mid(calls_df: pd.DataFrame, puts_df: pd.DataFrame, strike: flo
 
 
 def get_option_quote(
-    spot: float, vix: float, dte: int, exp_str: str | None, strike: float, opt_type: str, chain_cache: dict
+    spot: float,
+    vix: float,
+    dte: int,
+    exp_str: str | None,
+    strike: float,
+    opt_type: str,
+    chain_cache: dict,
+    now_est: datetime | None = None,
 ) -> tuple[float, bool]:
     cache_key = exp_str or f"dte_{dte}"
     if cache_key not in chain_cache and exp_str:
@@ -590,7 +630,7 @@ def get_option_quote(
     if live_mid is not None and live_mid > 0:
         return live_mid, False
 
-    fallback_px = bs_price(spot, strike, dte, vix / 100.0, opt_type)
+    fallback_px = bs_price(spot, strike, dte, vix / 100.0, opt_type, exp_str=exp_str, now_est=now_est)
     return fallback_px, True
 
 
@@ -604,6 +644,7 @@ def price_ten_point_structure(
     lp: float | None,
     sc: float | None,
     lc: float | None,
+    now_est: datetime | None = None,
 ) -> tuple[float, bool]:
     cache: dict = {}
     used_fallback = False
@@ -612,7 +653,7 @@ def price_ten_point_structure(
         nonlocal used_fallback
         if k is None:
             return 0.0
-        px, fb = get_option_quote(spot, vix, dte, exp_str, k, t, cache)
+        px, fb = get_option_quote(spot, vix, dte, exp_str, k, t, cache, now_est=now_est)
         if fb:
             used_fallback = True
         return px
@@ -774,7 +815,9 @@ def build_spx_signal(df: pd.DataFrame, vix: float, equity: float, now_est: datet
         sc, lc = round_to_5(spot + offset), round_to_5(spot + offset + w)
 
     exp_str, dte = select_expiry_1_to_5_dte(now_est)
-    entry_price, used_fallback = price_ten_point_structure(strategy, spot, vix, dte, exp_str, sp, lp, sc, lc)
+    entry_price, used_fallback = price_ten_point_structure(
+        strategy, spot, vix, dte, exp_str, sp, lp, sc, lc, now_est=now_est
+    )
 
     if is_debit:
         max_risk_per_contract = entry_price * CONTRACT_MULTIPLIER
@@ -839,7 +882,11 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
     dte = int(trade["dte"])
     exp_str = trade.get("exp_date")
 
-    current_price, _ = price_ten_point_structure(strategy, spot, vix, dte, exp_str, sp, lp, sc, lc)
+    current_price, used_fallback = price_ten_point_structure(
+        strategy, spot, vix, dte, exp_str, sp, lp, sc, lc, now_est=now_est
+    )
+    t_yrs = intraday_time_to_expiry_years(dte=dte, exp_str=exp_str, now_est=now_est)
+    rem_days = round(t_yrs * 365.0, 2)
     peak_profit_pct = float(trade["peak_profit_pct"] or 0.0)
     best_low_credit = float(trade["best_low_credit"] if trade["best_low_credit"] is not None else entry_price)
     peak_debit_price = float(trade["peak_debit_price"] if trade["peak_debit_price"] is not None else entry_price)
@@ -865,6 +912,7 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
             exit_reason = "DEBIT_TARGET_35PCT"
         elif current_price <= stop_price:
             exit_reason = "DEBIT_BREAKEVEN_EXIT" if (be_locked == 1 and abs(stop_price - entry_price) < 0.01) else "DEBIT_STOP_OR_TRAIL"
+        prog_str = f"P={profit_pct*100:+.1f}% (Tgt +{DEBIT_TARGET_PCT*100:.0f}%)"
     else:
         best_low_credit = min(best_low_credit, current_price)
         decay_pct = (entry_price - current_price) / entry_price if entry_price > 0 else 0.0
@@ -881,6 +929,7 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
             exit_reason = "CREDIT_TARGET_50PCT_DECAY"
         elif current_price >= stop_price:
             exit_reason = "CREDIT_BREAKEVEN_EXIT" if (be_locked == 1 and abs(stop_price - locked_stop) < 0.01) else "CREDIT_STOP_OR_BE"
+        prog_str = f"Decay={decay_pct*100:+.1f}% (Tgt +{CREDIT_TARGET_DECAY_PCT*100:.0f}%)"
 
     if exit_reason is None and now_est.time() >= FORCE_EXIT_TIME:
         exit_reason = "SESSION_CUTOFF_1550"
@@ -927,7 +976,7 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
             stop_price,
             pnl_usd,
             new_equity,
-            note=f"{exit_reason} | fees=${fees_usd:.2f}",
+            note=f"{exit_reason} | fees=${fees_usd:.2f} | remDTE={rem_days}",
         )
         conn.commit()
         conn.close()
@@ -967,13 +1016,14 @@ def manage_open_trade(trade: dict, df: pd.DataFrame, spot: float, vix: float, no
             stop_price,
             est_gross_pnl,
             cap["live_equity"],
-            note=f"stop {prev_stop:.2f}->{stop_price:.2f}" if ev_type == "SL_UPDATE" else "",
+            note=f"stop {prev_stop:.2f}->{stop_price:.2f} | remDTE={rem_days} | bs={used_fallback}",
         )
         conn.commit()
         conn.close()
         print(
-            f"[OPEN #{trade_id}] {strategy} | Spot={spot:.2f} | Px=${current_price:.2f} "
-            f"| Stop=${stop_price:.2f} | EstGross=${est_gross_pnl:+.2f} | LiveCap=${cap['live_equity']:.2f}"
+            f"[HOLD_OPEN #{trade_id}] {strategy} (new trades blocked until closed) | Spot={spot:.2f} "
+            f"| Px=${current_price:.2f} (entry ${entry_price:.2f}) | Stop=${stop_price:.2f} (BE={be_locked}) "
+            f"| {prog_str} | remDTE={rem_days}d | EstGross=${est_gross_pnl:+.2f} | LiveCap=${cap['live_equity']:.2f}"
         )
 
 
@@ -1066,18 +1116,24 @@ def run_cycle():
         return
 
     if not (ENTRY_START <= now_est.time() <= ENTRY_CUTOFF):
-        print(f"[IDLE] Outside entry hours ({now_est.strftime('%H:%M')} EST).")
+        print(f"[IDLE] Outside entry hours ({now_est.strftime('%H:%M')} EST; window {ENTRY_START.strftime('%H:%M')}-{ENTRY_CUTOFF.strftime('%H:%M')}).")
         return
 
     if state["trades_today"] >= MAX_TRADES_PER_DAY:
-        print(f"[CAP] Daily trade limit reached ({state['trades_today']}/{MAX_TRADES_PER_DAY}).")
+        print(f"[CAP_BLOCK] Daily trade limit reached ({state['trades_today']}/{MAX_TRADES_PER_DAY} on {today_str}).")
         return
 
     if state["in_cooldown"]:
-        print(f"[COOLDOWN] Post-SL cooldown active ({state['cooldown_left_mins']}m remaining).")
+        print(
+            f"[COOLDOWN_BLOCK] Post-SL cooldown active after trade #{state['last_stop_trade_id']}: "
+            f"{state['cooldown_left_mins']}m left (until {state['cooldown_until_str']}; trades_today={state['trades_today']}/{MAX_TRADES_PER_DAY})."
+        )
         return
 
-    print(f"[SCAN] Source={data_src} | Spot={spot:.2f} | VIX={vix:.2f} | Equity=${state['equity']:.2f}")
+    print(
+        f"[SCAN] Source={data_src} | Spot={spot:.2f} | VIX={vix:.2f} | Equity=${state['equity']:.2f} "
+        f"| TradesToday={state['trades_today']}/{MAX_TRADES_PER_DAY}"
+    )
     signal = build_spx_signal(df, vix, state["equity"], now_est)
     if signal:
         open_new_trade(signal, today_str, now_est)
