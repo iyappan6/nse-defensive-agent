@@ -20,7 +20,7 @@ import yfinance as yf
 # CONFIGURATION & CAPITAL PROTECTION LIMITS
 # ==========================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "spx_multileg_paper.db")
+DB_PATH = os.path.join(BASE_DIR, "spx_trades.db")
 CHART_PATH = os.path.join(BASE_DIR, "spx_multileg_chart.png")
 EST = ZoneInfo("America/New_York")
 MARKET_CLOSE_TIME = time(16, 0)
@@ -84,6 +84,7 @@ class SPXSignal:
 # DATABASE INITIALIZATION & STATE QUERIES
 # ==========================================
 def init_db():
+    existed = os.path.exists(DB_PATH)
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("PRAGMA foreign_keys = ON")
@@ -148,7 +149,21 @@ def init_db():
     if "be_locked" not in cols:
         cur.execute("ALTER TABLE paper_trades ADD COLUMN be_locked INTEGER DEFAULT 0")
     conn.commit()
+
+    cur.execute("SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END), 0) FROM paper_trades")
+    total_trades, open_trades = cur.fetchone()
+    open_rows = cur.execute(
+        "SELECT id, strategy, entry_time, entry_price FROM paper_trades WHERE status = 'OPEN' ORDER BY id ASC"
+    ).fetchall()
     conn.close()
+
+    open_summary = (
+        ", ".join(f"#{r[0]} {r[1]} @ ${r[3]:.2f} ({r[2]})" for r in open_rows) if open_rows else "none"
+    )
+    print(
+        f"[DB] path={DB_PATH} | existed={existed} | total_trades={total_trades} "
+        f"| open_trades={open_trades} [{open_summary}]"
+    )
 
 
 def get_capital_snapshot(unrealized_pnl: float = 0.0) -> dict:
@@ -1094,12 +1109,12 @@ def open_new_trade(signal: SPXSignal, today_str: str, now_est: datetime):
     send_telegram_message(stage2_msg)
 
 
-def run_cycle():
+def run_cycle(test_mode: bool = False):
     init_db()
     now_est = datetime.now(EST)
     today_str = now_est.strftime("%Y-%m-%d")
 
-    if now_est.weekday() >= 5:
+    if not test_mode and now_est.weekday() >= 5:
         print("[IDLE] Weekend — market closed.")
         return
 
@@ -1115,34 +1130,38 @@ def run_cycle():
         manage_open_trade(state["open_trade"], df, spot, vix, now_est)
         return
 
-    if not (ENTRY_START <= now_est.time() <= ENTRY_CUTOFF):
-        print(f"[IDLE] Outside entry hours ({now_est.strftime('%H:%M')} EST; window {ENTRY_START.strftime('%H:%M')}-{ENTRY_CUTOFF.strftime('%H:%M')}).")
+    if not test_mode and not (ENTRY_START <= now_est.time() <= ENTRY_CUTOFF):
+        print(
+            f"[IDLE] Outside entry hours ({now_est.strftime('%H:%M')} EST; "
+            f"window {ENTRY_START.strftime('%H:%M')}-{ENTRY_CUTOFF.strftime('%H:%M')})."
+        )
         return
 
-    if state["trades_today"] >= MAX_TRADES_PER_DAY:
+    if not test_mode and state["trades_today"] >= MAX_TRADES_PER_DAY:
         print(f"[CAP_BLOCK] Daily trade limit reached ({state['trades_today']}/{MAX_TRADES_PER_DAY} on {today_str}).")
         return
 
-    if state["in_cooldown"]:
+    if not test_mode and state["in_cooldown"]:
         print(
             f"[COOLDOWN_BLOCK] Post-SL cooldown active after trade #{state['last_stop_trade_id']}: "
-            f"{state['cooldown_left_mins']}m left (until {state['cooldown_until_str']}; trades_today={state['trades_today']}/{MAX_TRADES_PER_DAY})."
+            f"{state['cooldown_left_mins']}m left (until {state['cooldown_until_str']}; "
+            f"trades_today={state['trades_today']}/{MAX_TRADES_PER_DAY})."
         )
         return
 
     print(
         f"[SCAN] Source={data_src} | Spot={spot:.2f} | VIX={vix:.2f} | Equity=${state['equity']:.2f} "
-        f"| TradesToday={state['trades_today']}/{MAX_TRADES_PER_DAY}"
+        f"| TradesToday={state['trades_today']}/{MAX_TRADES_PER_DAY} | TestMode={test_mode}"
     )
     signal = build_spx_signal(df, vix, state["equity"], now_est)
     if signal:
         open_new_trade(signal, today_str, now_est)
 
 
-def run_burst(duration_mins: int = 10):
+def run_burst(duration_mins: int = 10, test_mode: bool = False):
     deadline = datetime.now(EST) + timedelta(minutes=duration_mins)
     while True:
-        run_cycle()
+        run_cycle(test_mode=test_mode)
         init_db()
         now_est = datetime.now(EST)
         state = get_account_state(now_est.strftime("%Y-%m-%d"), now_est)
@@ -1157,8 +1176,11 @@ def run_burst(duration_mins: int = 10):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="SPX 1-5 DTE 10-Point Multi-Leg Paper Agent")
     parser.add_argument("--burst", type=int, default=0, help="Run loop in minutes polling open trades every 60s")
+    parser.add_argument("--test", action="store_true", help="Run a single scan bypassing time/cooldown/cap gates")
     args = parser.parse_args()
-    if args.burst > 0:
-        run_burst(duration_mins=args.burst)
+    if args.test:
+        run_cycle(test_mode=True)
+    elif args.burst > 0:
+        run_burst(duration_mins=args.burst, test_mode=False)
     else:
-        run_cycle()
+        run_cycle(test_mode=False)
