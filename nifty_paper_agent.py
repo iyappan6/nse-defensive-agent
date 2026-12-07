@@ -157,6 +157,8 @@ def init_db():
             opt_type TEXT,
             qty INTEGER,
             entry_price REAL,
+            entry_delta REAL,
+            entry_theta REAL,
             peak_price REAL,
             stop_loss REAL,
             target_price REAL,
@@ -172,6 +174,10 @@ def init_db():
     cols = [row[1] for row in c.fetchall()]
     if "strategy" not in cols:
         c.execute("ALTER TABLE trades ADD COLUMN strategy TEXT DEFAULT 'DETERMINISTIC'")
+    if "entry_delta" not in cols:
+        c.execute("ALTER TABLE trades ADD COLUMN entry_delta REAL")
+    if "entry_theta" not in cols:
+        c.execute("ALTER TABLE trades ADD COLUMN entry_theta REAL")
 
     conn.commit()
     conn.close()
@@ -388,7 +394,6 @@ def plan_trade_with_rca(
                     plan_notes=f"Blocked by active [{code}] on {opt_type}/{strategy} ({lesson['mins_left']}m left): {lesson['rca_summary']}",
                 )
 
-        # Even after cooldown (or for related same-day mistakes), tighten dynamically
         if same_side and same_strat:
             required_conf = max(required_conf, MIN_ENTRY_CONFIDENCE + 6)
             chosen_strike_pref = "ITM"
@@ -414,7 +419,8 @@ def plan_trade_with_rca(
 
 def log_open_trade(
     symbol: str, strike: float, opt_type: str, qty: int,
-    entry_price: float, stop_loss: float, target_price: float,
+    entry_price: float, entry_delta: float, entry_theta: float,
+    stop_loss: float, target_price: float,
     strategy: str, reasoning: str
 ) -> int:
     now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
@@ -423,12 +429,14 @@ def log_open_trade(
     c.execute("""
         INSERT INTO trades (
             timestamp, symbol, strike, opt_type, qty, entry_price,
-            peak_price, stop_loss, target_price, status, strategy, ai_reasoning
+            entry_delta, entry_theta, peak_price, stop_loss, target_price,
+            status, strategy, ai_reasoning
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
     """, (
         now_ist, symbol, strike, opt_type, qty, entry_price,
-        entry_price, stop_loss, target_price, strategy, reasoning
+        entry_delta, entry_theta, entry_price, stop_loss, target_price,
+        strategy, reasoning
     ))
     trade_id = c.lastrowid
     conn.commit()
@@ -460,7 +468,7 @@ def log_close_trade(trade_id: int, exit_price: float, pnl: float, reason: str):
 
 
 # ==========================================
-# 4. SYNTHETIC OPTION PRICER (BLACK-SCHOLES)
+# 4. SYNTHETIC OPTION PRICER & GREEKS (BLACK-SCHOLES)
 # ==========================================
 def get_days_to_weekly_expiry() -> float:
     """Calculates fractional years until next Tuesday 15:30 IST (Nifty weekly expiry day)."""
@@ -473,21 +481,37 @@ def get_days_to_weekly_expiry() -> float:
     return seconds_left / (365.0 * 24 * 3600)
 
 
-def black_scholes_option_price(spot: float, strike: float, vix: float, option_type: str) -> float:
-    """Computes CE/PE option premium from Nifty Spot and India VIX."""
+def black_scholes_option_metrics(spot: float, strike: float, vix: float, option_type: str) -> dict:
+    """Computes CE/PE option premium, Delta, and daily Theta (per calendar day) from Spot and India VIX."""
     T = get_days_to_weekly_expiry()
     sigma = max(vix / 100.0, 0.08)
     r = RISK_FREE_RATE
+    sqrt_T = np.sqrt(T)
 
-    d1 = (np.log(spot / strike) + (r + 0.5 * sigma ** 2) * T) / (sigma * np.sqrt(T))
-    d2 = d1 - sigma * np.sqrt(T)
+    d1 = (np.log(spot / strike) + (r + 0.5 * sigma ** 2) * T) / (sigma * sqrt_T)
+    d2 = d1 - sigma * sqrt_T
+    pdf_d1 = norm.pdf(d1)
 
     if option_type == "CE":
         price = spot * norm.cdf(d1) - strike * np.exp(-r * T) * norm.cdf(d2)
+        delta = float(norm.cdf(d1))
+        annual_theta = -(spot * pdf_d1 * sigma) / (2.0 * sqrt_T) - r * strike * np.exp(-r * T) * norm.cdf(d2)
     else:
         price = strike * np.exp(-r * T) * norm.cdf(-d2) - spot * norm.cdf(-d1)
+        delta = float(norm.cdf(d1) - 1.0)
+        annual_theta = -(spot * pdf_d1 * sigma) / (2.0 * sqrt_T) + r * strike * np.exp(-r * T) * norm.cdf(-d2)
 
-    return round(max(float(price), 1.0), 2)
+    daily_theta = float(annual_theta / 365.0)
+    return {
+        "price": round(max(float(price), 1.0), 2),
+        "delta": round(delta, 3),
+        "theta": round(daily_theta, 2),  # Expected daily decay in ₹ per option unit
+    }
+
+
+def black_scholes_option_price(spot: float, strike: float, vix: float, option_type: str) -> float:
+    """Backward-compatible helper returning only the Black-Scholes option price."""
+    return black_scholes_option_metrics(spot, strike, vix, option_type)["price"]
 
 
 # ==========================================
@@ -1149,15 +1173,20 @@ def compute_tiered_win_lock_stop(
 
 
 def evaluate_open_trade(trade: dict, snapshot: dict):
-    """Evaluates an open CE or PE paper trade with tiered win-lock, giveback guard, and RCA capture."""
-    current_premium = black_scholes_option_price(
+    """Evaluates an open CE or PE paper trade with tiered win-lock, giveback guard, live Greeks, and RCA capture."""
+    metrics = black_scholes_option_metrics(
         spot=snapshot["spot_price"],
         strike=trade["strike"],
         vix=snapshot["india_vix"],
         option_type=trade["opt_type"],
     )
+    current_premium = metrics["price"]
+    cur_delta = metrics["delta"]
+    cur_theta = metrics["theta"]
 
     entry_price = float(trade["entry_price"])
+    entry_delta = trade.get("entry_delta")
+    entry_theta = trade.get("entry_theta")
     peak_price = max(float(trade["peak_price"]), current_premium)
     stop_loss, lock_stage = compute_tiered_win_lock_stop(
         entry_price=entry_price,
@@ -1201,12 +1230,21 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
 
         status_icon = "✅" if pnl >= 0 else "❌"
         rca_line = f"\n<b>RCA Lesson:</b> [{rca_info[0]}] {rca_info[1]}" if rca_info else ""
+        if entry_delta is not None and entry_theta is not None:
+            greeks_line = (
+                f"\n<b>Greeks (Entry → Exit):</b> Δ {float(entry_delta):+.2f} → {cur_delta:+.2f} | "
+                f"Θ ₹{float(entry_theta):+.2f} → ₹{cur_theta:+.2f}/day"
+            )
+        else:
+            greeks_line = f"\n<b>Exit Greeks:</b> Δ {cur_delta:+.2f} | Θ ₹{cur_theta:+.2f}/day"
+
         sell_msg = (
             f"{status_icon} <b>[PAPER ORDER - SELL]</b>\n"
             f"<b>Contract:</b> {trade['symbol']} ({trade.get('strategy', 'N/A')})\n"
             f"<b>Reason:</b> {exit_reason}\n"
             f"<b>Buy Price:</b> ₹{entry_price:.2f} | <b>Peak:</b> ₹{peak_price:.2f}\n"
-            f"<b>Sell Price:</b> ₹{current_premium:.2f} ({pnl_pct:+.2f}%)\n"
+            f"<b>Sell Price:</b> ₹{current_premium:.2f} ({pnl_pct:+.2f}%)"
+            f"{greeks_line}\n"
             f"<b>Qty:</b> {qty} | <b>Realized P&L:</b> ₹{pnl:,.2f}\n"
             f"<b>Today Realized P&L:</b> ₹{today_realized:+,.2f} (Win Lock: ₹{DAILY_WIN_LOCK_INR:,.0f})\n"
             f"<b>Updated Virtual Balance:</b> ₹{new_balance:,.2f}{rca_line}"
@@ -1218,7 +1256,8 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
         hold_pos_msg = (
             f"📊 Holding {trade['symbol']} [{trade.get('strategy')}] | Buy: ₹{entry_price:.2f} | "
             f"Peak: ₹{peak_price:.2f} | LTP: ₹{current_premium:.2f} | SL: ₹{stop_loss:.2f} ({lock_stage}) | "
-            f"Target: ₹{target_price:.2f} | Unrealized P&L: ₹{unrealized_pnl:,.2f}"
+            f"Target: ₹{target_price:.2f} | Δ {cur_delta:+.2f}, Θ ₹{cur_theta:+.2f}/d | "
+            f"Unrealized P&L: ₹{unrealized_pnl:,.2f}"
         )
         print(hold_pos_msg, flush=True)
         if SEND_HOLD_ALERTS:
@@ -1289,10 +1328,15 @@ def run_single_cycle(test_mode: bool = False) -> bool:
     )
 
     if test_mode:
+        atm_strike = select_option_strike(snapshot["spot_price"], "CE", "ATM")
+        ce_preview = black_scholes_option_metrics(snapshot["spot_price"], atm_strike, snapshot["india_vix"], "CE")
+        pe_preview = black_scholes_option_metrics(snapshot["spot_price"], atm_strike, snapshot["india_vix"], "PE")
         test_msg = (
             f"🧪 <b>[GITHUB TEST SCAN - DETERMINISTIC CE/PE]</b>\n"
             f"<b>Signal:</b> {signal.action} (TechScore: {signal.confidence}/100) | <b>Strategy:</b> {signal.strategy} ({signal.strike_preference})\n"
             f"<b>Nifty Spot:</b> {snapshot['spot_price']} | <b>Gap:</b> {snapshot['opening_gap_pts']:+.1f} pts | <b>VIX:</b> {snapshot['india_vix']}\n"
+            f"<b>ATM {int(atm_strike)} Greeks:</b> CE ₹{ce_preview['price']:.2f} (Δ {ce_preview['delta']:+.2f}, Θ ₹{ce_preview['theta']:+.2f}/d) | "
+            f"PE ₹{pe_preview['price']:.2f} (Δ {pe_preview['delta']:+.2f}, Θ ₹{pe_preview['theta']:+.2f}/d)\n"
             f"<b>15m Trend:</b> {snapshot['trend_15m']} | <b>Supertrend:</b> {snapshot['supertrend_signal']} ({snapshot['supertrend_level']})\n"
             f"<b>RSI:</b> {snapshot['rsi_14_5m']} ({snapshot['rsi_divergence']}) | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']}\n"
             f"<b>Chart Read:</b> {signal.chart_pattern_read}\n"
@@ -1329,12 +1373,16 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         symbol = f"NIFTY_{int(selected_strike)}_{opt_type}"
         qty = LOT_SIZE * NUM_LOTS
 
-        entry_price = black_scholes_option_price(
+        opt_metrics = black_scholes_option_metrics(
             spot=snapshot["spot_price"],
             strike=selected_strike,
             vix=snapshot["india_vix"],
             option_type=opt_type,
         )
+        entry_price = opt_metrics["price"]
+        entry_delta = opt_metrics["delta"]
+        entry_theta = opt_metrics["theta"]
+        lot_daily_theta = round(entry_theta * qty, 2)
         total_cost = entry_price * qty
 
         if total_cost > balance:
@@ -1350,6 +1398,8 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             opt_type=opt_type,
             qty=qty,
             entry_price=entry_price,
+            entry_delta=entry_delta,
+            entry_theta=entry_theta,
             stop_loss=stop_loss,
             target_price=target_price,
             strategy=signal.strategy,
@@ -1362,6 +1412,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
             f"<b>Contract:</b> {symbol}\n"
             f"<b>Buy Price:</b> ₹{entry_price:.2f} | <b>Qty:</b> {qty}\n"
             f"<b>Order Value:</b> ₹{total_cost:,.2f}\n"
+            f"<b>Entry Greeks:</b> Δ {entry_delta:+.2f} | Θ ₹{entry_theta:+.2f}/day (₹{lot_daily_theta:+,.2f}/lot)\n"
             f"<b>Target (+{int(TARGET_PROFIT_PCT*100)}%):</b> ₹{target_price:.2f}\n"
             f"<b>Initial SL (-{int(INITIAL_SL_PCT*100)}%):</b> ₹{stop_loss:.2f}\n"
             f"<b>Win-Lock Tiers:</b> +8%→+3% | +13%→+8% | +17%→+13%\n"
@@ -1390,8 +1441,8 @@ def run_single_cycle(test_mode: bool = False) -> bool:
 def run_burst_loop(burst_minutes: int = 15):
     """
     Runs inside a `burst_minutes` window before exiting to commit paper_trades.db:
-- When an OPEN trade exists: polls every 60 seconds so win-lock & target exits trigger fast.
-- When flat (no open trade): sleeps until the next 5-minute candle boundary (+3s buffer).
+    - When an OPEN trade exists: polls every 60 seconds so win-lock & target exits trigger fast.
+    - When flat (no open trade): sleeps until the next 5-minute candle boundary (+3s buffer).
     """
     deadline = time.monotonic() + (burst_minutes * 60) - 20
     check_num = 0
