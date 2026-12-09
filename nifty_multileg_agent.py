@@ -228,11 +228,12 @@ def check_daily_guardrails() -> tuple[bool, str]:
     today_prefix = datetime.now(IST).strftime("%Y-%m-%d")
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
+        # Filter by exit_timestamp so any stop-loss closed today triggers cooldown
         last_closed = conn.execute("""
             SELECT exit_timestamp, exit_reason, pnl
             FROM trades
-            WHERE status = 'CLOSED' AND timestamp LIKE ?
-            ORDER BY id DESC LIMIT 1
+            WHERE status = 'CLOSED' AND exit_timestamp LIKE ?
+            ORDER BY exit_timestamp DESC, id DESC LIMIT 1
         """, (f"{today_prefix}%",)).fetchone()
 
     if last_closed and last_closed["exit_timestamp"]:
@@ -302,6 +303,20 @@ def get_days_to_weekly_expiry() -> float:
     expiry = (now + timedelta(days=days_ahead)).replace(hour=15, minute=30, second=0, microsecond=0)
     secs_left = max((expiry - now).total_seconds(), 300.0)
     return secs_left / (365.0 * 24.0 * 3600.0)
+
+
+def get_live_nifty_spot(fallback_price: float) -> float:
+    """Fetch latest live/intraday spot price from yfinance fast_info, falling back cleanly."""
+    try:
+        ticker = yf.Ticker("^NSEI")
+        fi = getattr(ticker, "fast_info", None)
+        for attr in ("last_price", "regularMarketPrice", "previous_close"):
+            val = getattr(fi, attr, None) if fi is not None else None
+            if val is not None and not pd.isna(val) and float(val) > 1000.0:
+                return round(float(val), 2)
+    except Exception:
+        pass
+    return round(float(fallback_price), 2)
 
 
 def black_scholes_option_price(spot: float, strike: float, vix: float, option_type: str) -> float:
@@ -406,7 +421,8 @@ def compute_spread_width_pts(legs: list[dict]) -> float:
     pe_strikes = [l["strike"] for l in legs if l["opt_type"] == "PE"]
     ce_width = (max(ce_strikes) - min(ce_strikes)) if len(ce_strikes) >= 2 else 0.0
     pe_width = (max(pe_strikes) - min(pe_strikes)) if len(pe_strikes) >= 2 else 0.0
-    return max(ce_width, pe_width, 200.0)
+    widths = [w for w in (ce_width, pe_width) if w > 0]
+    return max(widths) if widths else 200.0
 
 
 def price_multi_leg_structure(spot: float, vix: float, legs: list[dict], is_credit: bool) -> float:
@@ -418,7 +434,10 @@ def price_multi_leg_structure(spot: float, vix: float, legs: list[dict], is_cred
         else:
             net_long_minus_short -= prem
 
-    return round(max(-net_long_minus_short if is_credit else net_long_minus_short, 0.5), 2)
+    if is_credit:
+        # Net credit received when entering (positive), or cost-to-close if adverse
+        return round(max(-net_long_minus_short, 0.5), 2)
+    return round(max(net_long_minus_short, 0.5), 2)
 
 
 # ==========================================
@@ -547,10 +566,9 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     keep_cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in nifty.columns]
     nifty = nifty[keep_cols].dropna(subset=["Open", "High", "Low", "Close"])
 
-    # Live tick price from latest bar (for open-position mark-to-market)
-    live_spot = round(float(nifty["Close"].iloc[-1]), 2)
+    bar_close_spot = round(float(nifty["Close"].iloc[-1]), 2)
+    live_spot = get_live_nifty_spot(bar_close_spot)
 
-    # Drop the actively forming 5m candle if current IST time is inside its 5-minute window
     now_ist = datetime.now(IST)
     last_bar_start = nifty.index[-1]
     if last_bar_start <= now_ist < (last_bar_start + timedelta(minutes=5)) and len(nifty) > 60:
@@ -617,7 +635,6 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
     confirmed_nifty["ATR_SMA_20"] = confirmed_nifty["ATR_14"].rolling(window=20).mean()
     confirmed_nifty["ADX_14"], confirmed_nifty["PLUS_DI"], confirmed_nifty["MINUS_DI"] = compute_adx(confirmed_nifty, period=14)
 
-    # 15m confirmed bars
     df_15m = confirmed_nifty[["Open", "High", "Low", "Close"]].resample("15min").agg({
         "Open": "first",
         "High": "max",
@@ -625,7 +642,7 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
         "Close": "last",
     }).dropna()
     last_15m_start = df_15m.index[-1]
-    if last_15m_start <= now_ist < (last_15m_start + timedelta(minutes=15)) and len(df_15m) > 25:
+    if last_15m_start <= now_ist < (last_15m_start + timedelta(minutes=15)) and len(df_15m) > 1:
         df_15m = df_15m.iloc[:-1]
 
     df_15m["EMA_9_15M"] = df_15m["Close"].ewm(span=9, adjust=False).mean()
@@ -645,9 +662,9 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
 
     vwap_val = round(float(latest["VWAP"]), 2)
     ema21_val = round(float(latest["EMA_21"]), 2)
-    vwap_dist_pts = round(confirmed_close - vwap_val, 2)
+    vwap_dist_pts = round(live_spot - vwap_val, 2)
     vwap_atr_stretch = round(abs(vwap_dist_pts) / max(atr_val, 1.0), 2)
-    ema21_atr_stretch = round(abs(confirmed_close - ema21_val) / max(atr_val, 1.0), 2)
+    ema21_atr_stretch = round(abs(live_spot - ema21_val) / max(atr_val, 1.0), 2)
     is_overextended = bool(
         vwap_atr_stretch > MAX_VWAP_ATR_STRETCH or ema21_atr_stretch > MAX_EMA21_ATR_STRETCH
     )
@@ -691,9 +708,9 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
 
     if not orb_ready:
         orb_status = "FORMING_WAIT_UNTIL_0930"
-    elif confirmed_close > orb_high:
+    elif live_spot > orb_high:
         orb_status = "BULLISH_BREAKOUT_ABOVE_ORB_HIGH"
-    elif confirmed_close < orb_low:
+    elif live_spot < orb_low:
         orb_status = "BEARISH_BREAKDOWN_BELOW_ORB_LOW"
     else:
         orb_status = "INSIDE_OPENING_RANGE"
@@ -704,16 +721,17 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
         "current_ist_time": now_ist.strftime("%H:%M IST"),
         "confirmed_bar_time": latest.name.strftime("%H:%M IST"),
         "live_spot_price": live_spot,
-        "spot_price": confirmed_close,
+        "confirmed_close_price": confirmed_close,
+        "spot_price": live_spot,
         "today_open": today_open,
         "prev_day_close": pdc,
         "opening_gap_pts": opening_gap_pts,
-        "atm_strike": int(round(confirmed_close / 50.0) * 50),
+        "atm_strike": int(round(live_spot / 50.0) * 50),
         "india_vix": round(current_vix, 2),
         "days_to_weekly_expiry": round(get_days_to_weekly_expiry() * 365.0, 2),
         "latest_candle_structure": candle_info,
         "vwap": vwap_val,
-        "vwap_position": "ABOVE_VWAP" if confirmed_close > vwap_val else "BELOW_VWAP",
+        "vwap_position": "ABOVE_VWAP" if live_spot > vwap_val else "BELOW_VWAP",
         "vwap_dist_pts": vwap_dist_pts,
         "vwap_atr_stretch": vwap_atr_stretch,
         "ema21_atr_stretch": ema21_atr_stretch,
@@ -762,8 +780,8 @@ def fetch_market_data() -> tuple[dict, pd.DataFrame]:
         "day_high": day_high,
         "day_low": day_low,
         "intraday_fibonacci": fib_levels,
-        "points_to_pdh": round(pdh - confirmed_close, 2),
-        "points_above_pdl": round(confirmed_close - pdl, 2),
+        "points_to_pdh": round(pdh - live_spot, 2),
+        "points_above_pdl": round(live_spot - pdl, 2),
         "recent_candles": recent.to_dict(orient="records"),
     }
     return snapshot, confirmed_nifty
@@ -913,6 +931,7 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes, adaptation: di
     adx = snapshot["adx_trend_strength"]["adx_14"]
     trend_15m = snapshot["trend_15m"]
     is_overextended = snapshot["is_overextended"]
+    bb_state = snapshot["bollinger_bands"]["state"]
 
     if (
         not is_overextended
@@ -946,7 +965,17 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes, adaptation: di
             chart_pattern_read="Confirmed 5m & 15m bearish EMA stack below VWAP.",
             reasoning="Aligned 15m/5m bearish trend below VWAP with healthy ADX and no ATR overextension.",
         )
-    elif adx < 18.0 and trend_15m == "NEUTRAL_OR_CHOPPY" and snapshot["bollinger_bands"]["state"] != "SQUEEZE_RELEASE_BREAKOUT":
+    elif bb_state in ("TIGHT_SQUEEZE", "SQUEEZE_RELEASE_BREAKOUT") and not is_overextended:
+        fallback = TradeSignal(
+            action="LONG_STRANGLE",
+            setup_trigger="BB_SQUEEZE_EXPANSION",
+            strike_preference="MULTI_LEG",
+            confidence=69,
+            market_regime="SQUEEZE_VOLATILE",
+            chart_pattern_read=f"Bollinger state is {bb_state}, signaling volatility expansion.",
+            reasoning="Volatility compression/release supports defined-debit strangle.",
+        )
+    elif adx < 18.0 and trend_15m == "NEUTRAL_OR_CHOPPY" and bb_state != "SQUEEZE_RELEASE_BREAKOUT":
         fallback = TradeSignal(
             action="IRON_CONDOR",
             setup_trigger="LOW_ADX_RANGE_DECAY",
@@ -971,12 +1000,13 @@ def analyze_chart_with_ai(snapshot: dict, chart_png_bytes: bytes, adaptation: di
         return fallback
 
     prompt = (
-        "You are a disciplined Nifty 50 options strategist. Analyze ONLY confirmed closed candles.\n"
+        "You are a disciplined Nifty 50 options strategist. Analyze confirmed 5m/15m candles and live spot.\n"
         "Strict Rules:\n"
         "1. Directional trades (BULL_CALL_SPREAD, BEAR_PUT_SPREAD, BUY_CE, BUY_PE) require ADX >= 20, "
-        "15m trend alignment, spot on the right side of VWAP, and is_overextended == false.\n"
+        "15m trend alignment, live spot on the right side of VWAP, and is_overextended == false.\n"
         "2. Range credit trades (IRON_CONDOR, IRON_BUTTERFLY) require ADX <= 24.5 and no BB squeeze breakout.\n"
-        "3. If filters conflict or price is overextended from VWAP/EMA21, return HOLD.\n"
+        "3. LONG_STRANGLE requires bollinger_bands.state in TIGHT_SQUEEZE or SQUEEZE_RELEASE_BREAKOUT.\n"
+        "4. If filters conflict or price is overextended from VWAP/EMA21, return HOLD.\n"
         f"Historical Strategy Win Rates: {json.dumps(adaptation.get('strat_win_rates', {}))}\n"
         f"Metrics:\n{json.dumps(snapshot, indent=2)}"
     )
@@ -1028,13 +1058,18 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
     exit_reason = None
 
     if is_credit:
+        # For credit trades, lower current_val means favorable decay (profit).
         best_low = min(float(trade["peak_price"]), current_val)
         stop_loss = float(trade["stop_loss"])
         target_price = float(trade["target_price"])
         decay_pct = (entry_price - best_low) / max(entry_price, 0.01)
+
         if decay_pct >= CREDIT_TRAIL_TRIGGER_PCT:
-            locked_debit_cap = round(entry_price * (1.0 - decay_pct * TRAIL_LOCK_RATIO), 2)
-            stop_loss = min(stop_loss, locked_debit_cap)
+            actual_gain_pts = max(0.0, entry_price - best_low)
+            locked_debit_cap = round(entry_price - (actual_gain_pts * TRAIL_LOCK_RATIO), 2)
+            # Only tighten stop_loss downward (toward target_price)
+            stop_loss = min(stop_loss, max(target_price, locked_debit_cap))
+
         if best_low != float(trade["peak_price"]) or stop_loss != float(trade["stop_loss"]):
             update_trailing_levels(trade["id"], best_low, stop_loss)
 
@@ -1052,8 +1087,11 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
         stop_loss = float(trade["stop_loss"])
         target_price = float(trade["target_price"])
         peak_gain_pct = (peak_price - entry_price) / max(entry_price, 0.01)
+
         if peak_gain_pct >= TRAIL_TRIGGER_PCT:
-            stop_loss = max(stop_loss, round(entry_price + ((peak_price - entry_price) * TRAIL_LOCK_RATIO), 2))
+            locked_sl = round(entry_price + ((peak_price - entry_price) * TRAIL_LOCK_RATIO), 2)
+            stop_loss = max(stop_loss, min(target_price, locked_sl))
+
         if peak_price != float(trade["peak_price"]) or stop_loss != float(trade["stop_loss"]):
             update_trailing_levels(trade["id"], peak_price, stop_loss)
 
@@ -1082,8 +1120,8 @@ def evaluate_open_trade(trade: dict, snapshot: dict):
         send_telegram(msg)
     else:
         hold_msg = (
-            f"📊 Holding {trade['symbol']} | Entry: ₹{entry_price:.2f} | Current: ₹{current_val:.2f} "
-            f"| Target: ₹{target_price:.2f} | SL: ₹{stop_loss:.2f}"
+            f"📊 Holding {trade['symbol']} | Live Spot: {mark_spot:.2f} | Entry: ₹{entry_price:.2f} "
+            f"| Current: ₹{current_val:.2f} | Target: ₹{target_price:.2f} | SL: ₹{stop_loss:.2f}"
         )
         print(hold_msg, flush=True)
         if SEND_HOLD_ALERTS:
@@ -1134,7 +1172,7 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         msg = (
             f"🧪 <b>[MULTI-LEG TEST SCAN]</b>\n"
             f"<b>Action:</b> {signal.action} ({signal.confidence}% vs {req_conf}%) | <b>Lot:</b> {LOT_SIZE}\n"
-            f"<b>Confirmed Spot:</b> {snapshot['spot_price']} | <b>VWAP:</b> {snapshot['vwap']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']}\n"
+            f"<b>Live Spot:</b> {snapshot['live_spot_price']} (5m Close: {snapshot['confirmed_close_price']}) | <b>VWAP:</b> {snapshot['vwap']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']}\n"
             f"<b>15m Trend:</b> {snapshot['trend_15m']} | <b>Overextended:</b> {snapshot['is_overextended']}\n"
             f"<b>Reason:</b> {signal.reasoning}"
         )
@@ -1146,12 +1184,20 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         "LONG_STRANGLE", "BULL_CALL_SPREAD", "BEAR_PUT_SPREAD"
     }
     if signal.action in valid_actions and signal.confidence >= req_conf:
-        symbol, legs, is_credit, margin_per_lot = build_strategy_legs(
-            snapshot["spot_price"], signal.action, signal.strike_preference
+        live_spot = float(snapshot["live_spot_price"])
+        symbol, legs, is_credit, _ = build_strategy_legs(
+            live_spot, signal.action, signal.strike_preference
         )
         qty = LOT_SIZE * NUM_LOTS
-        entry_price = price_multi_leg_structure(snapshot["spot_price"], snapshot["india_vix"], legs, is_credit)
-        capital_needed = (margin_per_lot * NUM_LOTS) if is_credit else (entry_price * qty)
+        entry_price = price_multi_leg_structure(live_spot, snapshot["india_vix"], legs, is_credit)
+        spread_width_pts = compute_spread_width_pts(legs)
+
+        if is_credit:
+            margin_per_lot = spread_width_pts * LOT_SIZE
+            capital_needed = margin_per_lot * NUM_LOTS
+        else:
+            capital_needed = entry_price * qty
+
         if capital_needed > balance:
             print(f"Insufficient balance ₹{balance:,.2f} for ₹{capital_needed:,.2f}.", flush=True)
             return False
@@ -1159,15 +1205,14 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         if is_credit:
             t_pct = adaptation["credit_target_pct"]
             risk_sl_pct = adaptation["credit_risk_sl_pct"]
-            spread_width_pts = compute_spread_width_pts(legs)
             max_risk_per_share = max(spread_width_pts - entry_price, entry_price * 0.5)
             max_loss_per_share = round(max_risk_per_share * risk_sl_pct, 2)
-            target_price = round(entry_price * (1.0 - t_pct), 2)
+            target_price = round(max(entry_price * (1.0 - t_pct), 0.5), 2)
             stop_loss = round(entry_price + max_loss_per_share, 2)
         else:
             t_pct, sl_pct = adaptation["debit_target_pct"], adaptation["debit_sl_pct"]
             target_price = round(entry_price * (1.0 + t_pct), 2)
-            stop_loss = round(entry_price * (1.0 - sl_pct), 2)
+            stop_loss = round(max(entry_price * (1.0 - sl_pct), 0.5), 2)
 
         log_open_trade(
             symbol=symbol,
@@ -1186,8 +1231,8 @@ def run_single_cycle(test_mode: bool = False) -> bool:
         msg = (
             f"🟢 <b>[MULTI-LEG ORDER - {signal.action} PLACED]</b>\n"
             f"<b>Structure:</b> {symbol} | <b>Qty:</b> {qty}\n"
-            f"<b>Legs:</b> {format_legs_summary(legs, snapshot['spot_price'], snapshot['india_vix'])}\n"
-            f"<b>Entry:</b> ₹{entry_price:.2f} | <b>Target:</b> ₹{target_price:.2f} | <b>SL:</b> ₹{stop_loss:.2f}\n"
+            f"<b>Legs:</b> {format_legs_summary(legs, live_spot, snapshot['india_vix'])}\n"
+            f"<b>Live Spot:</b> {live_spot:.2f} | <b>Entry:</b> ₹{entry_price:.2f} | <b>Target:</b> ₹{target_price:.2f} | <b>SL:</b> ₹{stop_loss:.2f}\n"
             f"<b>VWAP:</b> {snapshot['vwap']} | <b>ADX:</b> {snapshot['adx_trend_strength']['adx_14']} | <b>15m:</b> {snapshot['trend_15m']}\n"
             f"<b>Confidence:</b> {signal.confidence}% | <b>Reason:</b> {signal.reasoning}"
         )
